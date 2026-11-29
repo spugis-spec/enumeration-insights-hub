@@ -3,7 +3,7 @@ import * as XLSX from "xlsx";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import type { CaptureRow } from "@/lib/field/captureEngine";
-import { addAppearedRows, buildAppearedWrites, createAppearedAcc, matchAppeared, type AppearedAcc, type AppearedMatch } from "@/lib/field/appeared";
+import { addAppearedRows, buildAppearedWrites, createAppearedAcc, matchAppeared, missingDtsCsv, type AppearedAcc, type AppearedMatch } from "@/lib/field/appeared";
 import type { Model } from "@/lib/field/data";
 import { addMany, patchMany } from "@/lib/field/db";
 import { auth } from "@/lib/field/firebase";
@@ -155,6 +155,19 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
 
   const result = useMemo(() => (acc && feeder ? matchAppeared(m, feeder, acc) : null), [m, feeder, acc]);
   const matches: AppearedMatch[] = result?.matches ?? [];
+  const missing = result?.missing ?? [];
+  const missingByStatus = result?.missingByStatus ?? { unassigned: 0, assigned: 0, completed: 0, other: 0 };
+  // Only meaningful once the file actually yielded DT IDs: with none, "not in the file" says nothing.
+  const showMissing = !!result && !!acc && acc.size > 0;
+  const downloadMissingCsv = () => {
+    const blob = new Blob([missingDtsCsv(missing)], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `missing-dts-${feeder}-${localToday()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
   const chosen = matches.filter((x) => picked.has(x.dt.dt_id));
   const preview = useMemo(
     () => (chosen.length ? buildAppearedWrites(m, chosen, { authorize, uid: null, today: localToday() }) : null),
@@ -196,6 +209,9 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
           <p className="text-xs text-muted-foreground">
             Pick a Customer Enumeration or LT Pole file from this device and the feeder. Every DT that appears in the file
             even once but is still <b>Unassigned</b> on that feeder is listed below, with <b>everyone who captured on it</b>.
+            Below that, <b>Not in the file — nothing captured yet</b> lists every DT on the feeder that does <b>not</b> appear in
+            the file at all, grouped by its live status — unassigned, assigned and completed DTs all keep their status, and
+            nothing in that list can be assigned or completed from here.
             <b> Nothing is saved until you confirm</b>, and only the DTs you tick are saved. All capturers&apos; names are attached
             to each DT for reference (the DT&apos;s workers record), and a <b>self-assigned allocation</b> is created for each capturer
             who is on staff — never just one person when several captured. You can also authorize the self-assigned DTs in the same step.
@@ -251,8 +267,11 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
             {result && !working && rows && (
               <p className="text-sm">
                 <b>{rows.length.toLocaleString()}</b> rows read from <b>{fileName}</b>; <b>{acc!.size.toLocaleString()}</b> DT{acc!.size === 1 ? "" : "s"} appear in the file.
-                On <b>{feederName}</b>: <b>{result.appearedOnFeeder}</b> appeared, of which <b>{matches.length}</b> {matches.length === 1 ? "is" : "are"} still unassigned (listed below)
+                On <b>{feederName}</b>: <b>{result.totalOnFeeder}</b> DT{result.totalOnFeeder === 1 ? "" : "s"} in total, <b>{result.appearedOnFeeder}</b> appeared, of which <b>{matches.length}</b> {matches.length === 1 ? "is" : "are"} still unassigned (listed below)
                 and <b>{result.appearedOnFeeder - matches.length}</b> already assigned or completed.
+                <b> {missing.length}</b> {missing.length === 1 ? "is" : "are"} not in the file at all
+                ({missingByStatus.unassigned} unassigned, {missingByStatus.assigned} assigned, {missingByStatus.completed} completed
+                {missingByStatus.other ? `, ${missingByStatus.other} other` : ""}).
                 <b> {result.appearedElsewhere}</b> appeared DT{result.appearedElsewhere === 1 ? "" : "s"} belong{result.appearedElsewhere === 1 ? "s" : ""} to other feeders or are not in the lookup.
               </p>
             )}
@@ -323,6 +342,40 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
                   </div>
                 )}
               </>
+            )}
+            {showMissing && !working && missing.length > 0 && (
+              <div className="space-y-2 border-t pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-extrabold">Not in the file — nothing captured yet ({missing.length})</h3>
+                  <Button variant="outline" className="h-9" onClick={downloadMissingCsv}>⬇ Download CSV</Button>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Every DT on {feederName} whose DT ID never appears in this file, by its live status:
+                  <b> {missingByStatus.unassigned} unassigned, {missingByStatus.assigned} assigned, {missingByStatus.completed} completed</b>.
+                  Reference only — nothing here changes any DT&apos;s status. Assigned and Completed DTs stay as they are, and an
+                  unassigned DT that <i>does</i> appear in the file is in the list above, ready to assign — never here.
+                </p>
+                <div className="min-h-0 max-h-72 space-y-2 overflow-y-auto pr-1">
+                  {missing.map((x) => (
+                    <div key={x.dt.dt_id} className="rounded-lg border bg-card p-3">
+                      <div className="font-extrabold">
+                        {x.dt.dt_name || "(no name)"}{" "}
+                        <span className={"ml-1 rounded-full border px-2 py-0.5 align-middle text-[10px] font-bold " + (x.dt.status === "unassigned" ? "border-muted-foreground text-muted-foreground" : x.dt.status === "completed" ? "border-primary text-primary" : "border-success text-success")}>
+                          {x.dt.status === "unassigned" ? "Unassigned" : x.dt.status === "completed" ? "Completed" : "Assigned"}
+                        </span>
+                      </div>
+                      <div className="text-xs text-muted-foreground">{x.dt.dt_id} · {x.dt.dt_type ?? "—"} · {x.dt.feeder_id}</div>
+                      {x.dt.lat != null && x.dt.lng != null && (
+                        <div className="text-xs text-muted-foreground">{x.dt.lng}, {x.dt.lat}</div>
+                      )}
+                      <div className="text-xs font-semibold text-destructive">Never captured in this file</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {showMissing && !working && !missing.length && (
+              <p className="rounded border bg-muted/50 p-3 text-sm">Every DT on {feederName} appears in this file — nothing is missing.</p>
             )}
             {result && !working && acc && acc.size > 0 && !matches.length && (
               <p className="rounded border bg-muted/50 p-3 text-sm">No DT that appears in the file is still unassigned on {feederName} — everything that appeared is already assigned or completed there.</p>

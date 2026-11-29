@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addAppearedRows, buildAppearedWrites, createAppearedAcc, matchAppeared, type AppearedAcc } from "@/lib/field/appeared";
+import { addAppearedRows, buildAppearedWrites, createAppearedAcc, findMissingDts, matchAppeared, missingDtsCsv, type AppearedAcc } from "@/lib/field/appeared";
 import type { CaptureRow } from "@/lib/field/captureEngine";
 import { buildModel } from "@/lib/field/data";
 
@@ -84,6 +84,59 @@ describe("matchAppeared", () => {
     expect(ada).toMatchObject({ fullName: "Ada", enumeratorId: "e1" });
     const ghost = r.matches.find((x) => x.dt.dt_id === "D3")!.capturers[0]!;
     expect(ghost).toMatchObject({ username: "ghost", fullName: null, enumeratorId: null });
+  });
+});
+
+describe("findMissingDts / matchAppeared missing list", () => {
+  // M1 unassigned + appears (as ="M1", the Excel text-forcing format), M2 unassigned + missing,
+  // M3 assigned + missing, M4 completed + missing, M5 assigned + appears.
+  const model5 = () =>
+    buildModel({
+      feeders: [feeder("F1")],
+      dts: [
+        dt("M1", "F1", { dt_name: "Zulu One" }),
+        dt("M2", "F1", { dt_name: "Alpha Two", dt_type: "PRIVATE", lng: 7.46, lat: 9.08 }),
+        dt("M3", "F1", { dt_name: "Mike Three", status: "assigned" }),
+        dt("M4", "F1", { dt_name: "Bravo Four", status: "completed" }),
+        dt("M5", "F1", { dt_name: "Yankee Five", status: "assigned" }),
+      ],
+      enumerators: [], allocations: [], submissions: [], vehicles: [], trips: [],
+    });
+  const rows = [row("ada", '="M1"'), row("ada", "M5")];
+
+  it("lists only the DTs that never appear, grouped by live status, sorted by name", () => {
+    const r = matchAppeared(model5(), "F1", accOf(rows));
+    expect(r.totalOnFeeder).toBe(5);
+    expect(r.appearedOnFeeder).toBe(2);
+    expect(r.missing.map((x) => x.dt.dt_id)).toEqual(["M2", "M4", "M3"]); // Alpha, Bravo, Mike
+    expect(r.missingByStatus).toEqual({ unassigned: 1, assigned: 1, completed: 1, other: 0 });
+  });
+
+  it("an unassigned DT that appears is in the appeared list, never in the missing list", () => {
+    const r = matchAppeared(model5(), "F1", accOf(rows));
+    expect(r.matches.map((x) => x.dt.dt_id)).toEqual(["M1"]);
+    expect(r.missing.map((x) => x.dt.dt_id)).not.toContain("M1");
+    expect(r.missing.map((x) => x.dt.dt_id)).not.toContain("M5"); // assigned + appearing: in neither list
+  });
+
+  it("a completed DT that never appears is listed as missing but never offered for assignment", () => {
+    const r = matchAppeared(model5(), "F1", accOf(rows));
+    expect(r.missing.find((x) => x.dt.dt_id === "M4")!.dt.status).toBe("completed");
+    expect(r.matches.map((x) => x.dt.dt_id)).not.toContain("M4");
+  });
+
+  it("the =\"...\" DT ID format in the file still matches", () => {
+    const m = model5();
+    expect(findMissingDts(m, "F1", accOf(rows)).map((x) => x.dt.dt_id)).not.toContain("M1");
+    expect(findMissingDts(m, "F1", accOf([]))).toHaveLength(5); // empty file: everything is missing
+  });
+
+  it("missingDtsCsv exports DT ID, name, type, status, longitude, latitude, feeder", () => {
+    const csv = missingDtsCsv(matchAppeared(model5(), "F1", accOf(rows)).missing);
+    const lines = csv.trim().split("\n");
+    expect(lines[0]).toBe("DT ID,DT name,DT type,Status,Longitude,Latitude,Feeder");
+    expect(lines).toContain("M2,Alpha Two,PRIVATE,unassigned,7.46,9.08,F1");
+    expect(lines).toHaveLength(4); // header + 3 missing
   });
 });
 

@@ -210,9 +210,11 @@ export function StaleSection({ stale, m, onCompleted }: { stale: StaleResult; m:
   async function complete() {
     setBusy(true);
     try {
-      const n = await completeDts(m, chosen.map((x) => x.dt));
+      const res = await completeDts(m, chosen.map((x) => x.dt));
       setDone((p) => new Set([...p, ...chosen.map((x) => x.dt.dt_id)]));
-      toast.success(`${n} DT${n === 1 ? "" : "s"} marked completed`);
+      toast.success(`${res.completed} DT${res.completed === 1 ? "" : "s"} marked completed`, {
+        description: res.skipped ? `${res.skipped} DT${res.skipped === 1 ? "" : "s"} skipped — no holder or capture on record.` : undefined,
+      });
       onCompleted?.();
     } catch (e: any) {
       toast.error(e?.message ?? "Couldn't mark them complete");

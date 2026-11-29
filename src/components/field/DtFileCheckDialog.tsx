@@ -3,18 +3,17 @@ import * as XLSX from "xlsx";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { readRow, type CaptureRow } from "@/lib/field/captureEngine";
-import { activeAllocs, type DT, type Model } from "@/lib/field/data";
+import { type CaptureRow } from "@/lib/field/captureEngine";
+import { type DT, type Model } from "@/lib/field/data";
+import { createFileCheckScan, mergeFileCheckScan, missingAssignedDts, scanFileCheckRows, type FileCheckScan } from "@/lib/field/fileCheck";
 import { localToday } from "@/lib/field/stale";
 import { selectCls } from "./common";
 import { cellText } from "./UploadsTab";
 
-const keyOf = (s: string) => s.toUpperCase().replace(/[^A-Z0-9]/g, "");
 const short = (d: string) => new Date(d + "T00:00:00").toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 const tick = () => new Promise<void>((r) => setTimeout(r, 0));
 
 type Progress = { label: string; pct: number };
-type Scan = { dts: Set<string>; onDate: number; withDt: number };
 
 /** Fallback parser (main thread) — same raw-value handling as the Uploads tab. */
 async function readSheetMainThread(file: File): Promise<CaptureRow[]> {
@@ -70,13 +69,11 @@ async function readSheetWithProgress(file: File, onProgress: (p: Progress) => vo
   return out;
 }
 
-type Missing = { dt: DT; holders: string[]; kind: string };
-
 /**
  * Check ongoing DTs against a file picked from this device (nothing is uploaded or saved from the file):
- * pick the file, the feeder and the date. Ongoing DTs — assigned, self-assigned or authorized —
- * whose DT ID does not appear in the file on that date are listed so they can be marked complete.
- * Only the DTs actually ticked are completed; DTs found in the file stay ongoing.
+ * pick the file, the feeder and one or more dates. Ongoing DTs — assigned, self-assigned or authorized —
+ * whose DT ID does not appear in the file on ANY of the chosen dates are listed so they can be marked complete.
+ * A DT found on any chosen date stays ongoing. Only the DTs actually ticked are completed; DTs found in the file stay ongoing.
  * Completed DTs stay on record as Completed, with the completion date kept on their allocations.
  * Reading and checking run in chunks with a progress bar, so the page never sits frozen.
  */
@@ -88,13 +85,19 @@ export function DtFileCheckDialog({ m, feederId, open, onOpenChange, onComplete,
   const [rows, setRows] = useState<CaptureRow[] | null>(null);
   const [parseErr, setParseErr] = useState("");
   const [progress, setProgress] = useState<Progress | null>(null);
-  const [scan, setScan] = useState<Scan | null>(null);
+  const [scan, setScan] = useState<FileCheckScan | null>(null);
   const [feeder, setFeeder] = useState(feederId || m.feeders[0]?.feeder_id || "");
-  const [date, setDate] = useState(today);
+  // One or more dates (default: today only, so single-date use still works). A DT counts as found
+  // if it appears on ANY of these dates — mirroring "🔎 Check DTs by date".
+  const [dates, setDates] = useState<string[]>([today]);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [confirming, setConfirming] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const runRef = useRef(0);
+
+  const addDate = (v: string) => { if (v && !dates.includes(v)) setDates((p) => [...p, v].sort()); };
+  const removeDate = (v: string) => setDates((p) => p.filter((d) => d !== v));
+  const chipCls = (on: boolean) => "min-h-10 rounded-full border px-3 text-sm font-bold " + (on ? "border-foreground bg-foreground text-background" : "bg-card hover:bg-muted");
 
   async function onFile(file: File | undefined) {
     if (!file) return;
@@ -112,47 +115,32 @@ export function DtFileCheckDialog({ m, feederId, open, onOpenChange, onComplete,
     }
   }
 
-  // Chunked scan of the parsed rows for the chosen date, with progress — never one long freeze.
+  // Chunked scan of the parsed rows for the chosen dates, with progress — never one long freeze.
   useEffect(() => {
     if (!rows || !open) return;
     const run = ++runRef.current;
     setScan(null); setPicked(new Set()); setConfirming(false);
     (async () => {
-      const dts = new Set<string>();
-      let onDate = 0, withDt = 0;
+      const acc = createFileCheckScan(dates);
       const CHUNK = 2000;
       for (let i = 0; i < rows.length; i += CHUNK) {
         const end = Math.min(rows.length, i + CHUNK);
-        for (let j = i; j < end; j++) {
-          const f = readRow(rows[j]!);
-          if (f.day !== date) continue;
-          onDate++;
-          if (f.dt) { withDt++; dts.add(keyOf(f.dt)); }
-        }
+        mergeFileCheckScan(acc, scanFileCheckRows(rows.slice(i, end), dates));
         if (runRef.current !== run) return;
-        setProgress({ label: `Checking rows against ${short(date)} — ${end.toLocaleString()} of ${rows.length.toLocaleString()} rows`, pct: 40 + Math.round((end / Math.max(1, rows.length)) * 60) });
+        setProgress({ label: `Checking rows against ${dates.map(short).join(", ")} — ${end.toLocaleString()} of ${rows.length.toLocaleString()} rows`, pct: 40 + Math.round((end / Math.max(1, rows.length)) * 60) });
         await tick();
       }
       if (runRef.current !== run) return;
-      setScan({ dts, onDate, withDt });
+      setScan(acc);
       setProgress(null);
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rows, date, open]);
+  }, [rows, dates, open]);
 
-  const missing = useMemo<Missing[]>(() => {
-    if (!scan || !feeder) return [];
-    return m.dts
-      .filter((d) => d.feeder_id === feeder && d.status === "assigned" && !scan.dts.has(keyOf(d.dt_id)))
-      .map((d) => {
-        const live = activeAllocs(m, d.dt_id);
-        const holders = live.map((a) => m.enumById.get(a.enumerator_id)).filter((e): e is NonNullable<typeof e> => !!e).map((e) => e.full_name || e.username);
-        const self = live.some((a) => a.self_assigned);
-        const kind = self ? (live.some((a) => a.self_assigned && a.authorized === true) ? "Self-assigned · Authorized" : "Self-assigned · awaiting authorization") : "Assigned";
-        return { dt: d, holders, kind };
-      })
-      .sort((a, b) => (a.dt.dt_name ?? a.dt.dt_id).localeCompare(b.dt.dt_name ?? b.dt.dt_id));
-  }, [m, scan, feeder]);
+  const missing = useMemo(() => {
+    if (!scan || !feeder || !dates.length) return [];
+    return missingAssignedDts(m, feeder, scan.dts);
+  }, [m, scan, feeder, dates]);
 
   const ongoingCount = useMemo(() => (feeder ? m.dts.filter((d) => d.feeder_id === feeder && d.status === "assigned").length : 0), [m, feeder]);
   const foundCount = scan ? ongoingCount - missing.length : 0;
@@ -167,9 +155,9 @@ export function DtFileCheckDialog({ m, feederId, open, onOpenChange, onComplete,
         <DialogHeader>
           <DialogTitle>Check ongoing DTs against a file</DialogTitle>
           <p className="text-xs text-muted-foreground">
-            Pick a Customer Enumeration or LT Pole file from this device, choose the feeder and the date, and every ongoing DT
-            (assigned, self-assigned or authorized) that does <b>not</b> appear in that file on that date is listed below to mark complete.
-            DTs that <b>are</b> found in the file stay ongoing, and <b>only the DTs you tick</b> are marked complete — nothing is completed automatically.
+            Pick a Customer Enumeration or LT Pole file from this device, choose the feeder and the date(s), and every ongoing DT
+            (assigned, self-assigned or authorized) that does <b>not</b> appear in that file on <b>any</b> of the chosen dates is listed below to mark complete.
+            A DT found on any chosen date stays ongoing, and <b>only the DTs you tick</b> are marked complete — nothing is completed automatically.
             The file itself is only read here — nothing from it is uploaded or saved. Completed DTs stay on record as Completed.
           </p>
         </DialogHeader>
@@ -205,26 +193,43 @@ export function DtFileCheckDialog({ m, feederId, open, onOpenChange, onComplete,
             </select>
           </div>
           <div className="space-y-2">
-            <div className="text-xs font-bold uppercase tracking-wide text-muted-foreground">3 · Date to check</div>
-            <Input type="date" max={today} className="h-10" value={date} disabled={working} onChange={(e) => setDate(e.target.value)} />
+            <div className="text-xs font-bold uppercase tracking-wide text-muted-foreground">3 · Date(s) to check</div>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className={chipCls(dates.length === 1 && dates[0] === today)} disabled={working} onClick={() => setDates([today])}>Today</button>
+              <button type="button" className="min-h-10 px-2 text-sm text-muted-foreground underline" disabled={working} onClick={() => setDates([])}>Clear</button>
+            </div>
+            {dates.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {dates.map((d) => (
+                  <button key={d} type="button" className={chipCls(true) + " shrink-0"} disabled={working} onClick={() => removeDate(d)} title="Tap to remove this date">
+                    ✓ {short(d)}{d === today ? " (today)" : ""} ✕
+                  </button>
+                ))}
+              </div>
+            )}
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              Add another date
+              <Input type="date" max={today} className="h-10 w-auto" disabled={working} onChange={(e) => { addDate(e.target.value); e.currentTarget.value = ""; }} />
+            </label>
+            {!dates.length && <p className="text-xs text-muted-foreground">Pick at least one date above.</p>}
           </div>
         </div>
 
-        {scan && !working && (
+        {scan && !working && dates.length > 0 && (
           <p className="text-sm">
-            In <b>{fileName}</b>: <b>{scan.onDate.toLocaleString()}</b> rows dated <b>{short(date)}</b>, covering <b>{scan.dts.size}</b> DT{scan.dts.size === 1 ? "" : "s"}.
-            Of the <b>{ongoingCount}</b> ongoing DT{ongoingCount === 1 ? "" : "s"} on <b>{feederName}</b>, <b>{foundCount}</b> {foundCount === 1 ? "was" : "were"} found in the file (stays ongoing)
-            and <b>{missing.length}</b> {missing.length === 1 ? "was" : "were"} not found (listed below). Only the ones you tick will be marked complete.
+            In <b>{fileName}</b>: <b>{scan.totalRows.toLocaleString()}</b> rows on the chosen date{dates.length === 1 ? "" : "s"} (<b>{dates.map(short).join(", ")}</b>), covering <b>{scan.dts.size}</b> DT{scan.dts.size === 1 ? "" : "s"}.
+            Of the <b>{ongoingCount}</b> ongoing DT{ongoingCount === 1 ? "" : "s"} on <b>{feederName}</b>, <b>{foundCount}</b> {foundCount === 1 ? "was" : "were"} found in the file on at least one chosen date (stays ongoing)
+            and <b>{missing.length}</b> {missing.length === 1 ? "was" : "were"} not found on any chosen date (listed below). Only the ones you tick will be marked complete.
           </p>
         )}
-        {scan && scan.onDate === 0 && (
-          <p className="rounded border border-warning bg-warning/15 p-2 text-xs font-bold">
-            ⚠ No rows in that file are dated {short(date)}. Check the date — if the file uses a different date column or order, every ongoing DT will look missing.
+        {scan && scan.perDate.filter((p) => p.rows === 0).map((p) => (
+          <p key={p.date} className="rounded border border-warning bg-warning/15 p-2 text-xs font-bold">
+            ⚠ No rows in that file are dated {short(p.date)}. That date was not checked — if the file uses a different date column or order, every ongoing DT will look missing for it.
           </p>
-        )}
-        {scan && scan.onDate > 0 && scan.withDt === 0 && (
+        ))}
+        {scan && scan.totalRows > 0 && scan.dts.size === 0 && (
           <p className="rounded border border-warning bg-warning/15 p-2 text-xs font-bold">
-            ⚠ Rows were found for {short(date)} but none carried a DT ID (a <b>DT ID</b> column, or one starting with <b>dss_</b>), so nothing can be matched.
+            ⚠ Rows were found for the chosen date{dates.length === 1 ? "" : "s"} but none carried a DT ID (a <b>DT ID</b> column, or one starting with <b>dss_</b>), so nothing can be matched.
           </p>
         )}
 
@@ -242,7 +247,7 @@ export function DtFileCheckDialog({ m, feederId, open, onOpenChange, onComplete,
                     <div className="font-extrabold">{x.dt.dt_name || "(no name)"} <span className="ml-1 rounded-full border border-success px-2 py-0.5 align-middle text-[10px] font-bold text-success">Ongoing</span></div>
                     <div className="text-xs text-muted-foreground">{x.dt.dt_id} · {x.dt.feeder_id}</div>
                     <div className="text-xs">{x.kind}{x.holders.length ? ` — ${x.holders.join(", ")}` : ""}</div>
-                    <div className="text-xs font-semibold text-destructive">Not in the file on {short(date)}</div>
+                    <div className="text-xs font-semibold text-destructive">Not in the file on any of {dates.map(short).join(", ")}</div>
                   </div>
                 </label>
               ))}
@@ -270,8 +275,8 @@ export function DtFileCheckDialog({ m, feederId, open, onOpenChange, onComplete,
             )}
           </>
         )}
-        {scan && !working && scan.onDate > 0 && scan.withDt > 0 && !missing.length && (
-          <p className="rounded border bg-muted/50 p-3 text-sm">No ongoing DT on {feederName} is missing from the file on {short(date)} — either every one appears in the file, or the missing ones have just been completed.</p>
+        {scan && !working && dates.length > 0 && scan.totalRows > 0 && scan.dts.size > 0 && !missing.length && (
+          <p className="rounded border bg-muted/50 p-3 text-sm">No ongoing DT on {feederName} is missing from the file on any of the chosen dates ({dates.map(short).join(", ")}) — either every one appears in the file, or the missing ones have just been completed.</p>
         )}
       </DialogContent>
     </Dialog>
