@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
   buildDownloadFilename,
@@ -6,6 +7,8 @@ import {
   dashboardSlotForJob,
   DEFAULT_GIS_CLOUD_JOBS,
   extractCsvFromZip,
+  gisCloudFormatLinkText,
+  groupGisCloudJobsByProject,
   layerSourceName,
   loadGisCloudJobs,
   makeMockZip,
@@ -82,6 +85,62 @@ describe("buildRunFilenames", () => {
       a: "aedc-feeder-asset-registration-issue_log-csv-20260102-0304.zip",
       b: "aedc-customer-enumeration-map-issue_log-csv-20260102-0304.zip",
     });
+  });
+});
+
+describe("groupGisCloudJobsByProject", () => {
+  it("groups the 5 default jobs into 2 projects (2 + 3), in order", () => {
+    const groups = groupGisCloudJobsByProject(DEFAULT_GIS_CLOUD_JOBS);
+    expect(groups).toHaveLength(2);
+    expect(groups.map((g) => g.length)).toEqual([2, 3]);
+    expect(groups[0].map((j) => j.layer)).toEqual(["Distribution Substation", "HT Pole"]);
+    expect(groups[1].map((j) => j.layer)).toEqual(["customer_enumeration", "LT Pole", "Issue Log"]);
+  });
+  it("keeps first-appearance order when jobs are interleaved", () => {
+    const groups = groupGisCloudJobsByProject([
+      job({ id: "a", project: "P1", layer: "L1" }),
+      job({ id: "b", project: "P2", layer: "L2" }),
+      job({ id: "c", project: "P1", layer: "L3" }),
+    ]);
+    expect(groups.map((g) => g.map((j) => j.id))).toEqual([["a", "c"], ["b"]]);
+  });
+});
+
+describe("gisCloudFormatLinkText", () => {
+  it("is the exact link text in the Export dialog — CSV is a link, not a button", () => {
+    expect(gisCloudFormatLinkText("CSV")).toBe("CSV");
+    expect(gisCloudFormatLinkText("SHP")).toBe("ESRI ShapeFile");
+    expect(gisCloudFormatLinkText("KML")).toBe("KML");
+    expect(gisCloudFormatLinkText("DXF")).toBe("DXF");
+  });
+});
+
+describe("runner live flow (v5 fixes for the 2026-11-29 live run, 0/5)", () => {
+  const runner = readFileSync("server/giscloud/runner.mjs", "utf8");
+  it("clicks the format as an exact link — never searches for `format \"CSV\"`", () => {
+    expect(runner).toContain("clickFormatLink");
+    expect(runner).toContain('getByRole("link", { name: linkRe, exact: true })');
+    expect(runner).not.toContain('`format "${job.format}"`');
+    expect(runner).toContain('"1. Select output format:"');
+  });
+  it("waits for Step 2 (\"2. Download file...\") after clicking the format — it is not instant", () => {
+    expect(runner).toContain('"2. Download file..."');
+    expect(runner).toContain("Exporting layer");
+  });
+  it("returns home before looking for \"Maps Shared With Me\" — that link is not in the map viewer", () => {
+    expect(runner).toContain("goToSharedMaps");
+    expect(runner).toContain('name: /^Home$/i');
+    expect(runner).toContain("page.goto(baseUrl");
+    // The v4 bug: looking for the shared link while still inside the map.
+    expect(runner).not.toContain('"Maps shared with me"');
+    expect(runner).not.toContain("no search box found");
+  });
+  it("groups jobs by project so a project is opened once, and isolates failures", () => {
+    expect(runner).toContain("groupJobsByProject(run.jobs)");
+    expect(runner).toContain("closeExportDialog(page)");
+    // One failure must not cascade: the per-job catch closes the dialog
+    // and the loop continues with the next job.
+    expect(runner).toContain("Continue with the next job instead of aborting the whole run.");
   });
 });
 

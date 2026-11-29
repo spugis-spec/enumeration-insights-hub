@@ -209,9 +209,17 @@ const SELECTORS = {
     'button:has-text("Log in")',
     'button:has-text("Sign in")',
   ],
-  // Header link, live: "Maps Shared With Me" (alongside All Maps / My Maps / Public Maps).
+  // Header link, live: "Maps Shared With Me" (exact case — alongside
+  // All Maps / My Maps / Public Maps). Only visible on the home page: while
+  // inside a map viewer the header shows only "Home" and "Map", and this
+  // link is not in the page at all — see goToSharedMaps().
   sharedWithMe: [/^maps shared with me$/i, /shared with me/i, /shared/i],
-  // Live: a "Search maps" box above the shared-maps list.
+  // "Home" tab in the map-viewer header — the way back to the home page
+  // from inside a map (route A in goToSharedMaps()).
+  home: [/^home$/i],
+  // Live: a "Search maps" box above the shared-maps list. It IS present,
+  // but the project name can be clicked directly, so the runner prefers
+  // that and only uses the box as a fallback (see openProject()).
   search: [
     'input[placeholder*="Search maps" i]',
     'input[placeholder*="Search" i]',
@@ -223,10 +231,44 @@ const SELECTORS = {
   // Cookie banner, live: an "Accept cookies" button that can cover the
   // download link in the Export dialog. Best-effort only (see dismissCookieBanner).
   cookieAccept: [/^accept cookies$/i, /^accept all$/i, /^accept$/i],
-  // Export dialog, live: heading "Export", "1. Select output format:"
-  // (ESRI ShapeFile, GeoJSON, MapInfo, KML, DXF, CSV, XLSX), then
-  // "2. Download file..." with a link like "issue_log-csv.zip, 276 kB".
+  // Export dialog, live (re-checked 2026-11-29 after the v4 live run
+  // failed on the format step): heading "Export", "1. Select output
+  // format:" then "2. Download file..." with a link like
+  // "distribution_substation-csv.zip, 2 MB". The formats are LINKS with
+  // exactly these texts — "ESRI ShapeFile", "GeoJSON", "MapInfo", "KML",
+  // "DXF", "CSV", "XLSX" — NOT buttons, radios or dropdown items, and the
+  // literal string `format "CSV"` never appears anywhere. See
+  // formatLinkText() and clickFormatLink().
   downloadLink: [/-csv\.zip/i, /-csv/i, /download/i],
+};
+
+/** Exact link text for a format in the Export dialog (see formatLinkText in src/lib/giscloud.ts). */
+const formatLinkText = (format) => {
+  switch (String(format ?? "CSV").toUpperCase()) {
+    case "SHP":
+      return "ESRI ShapeFile";
+    case "CSV":
+      return "CSV";
+    case "KML":
+      return "KML";
+    case "DXF":
+      return "DXF";
+    case "GPX":
+      return "GPX";
+    default:
+      return String(format).toUpperCase();
+  }
+};
+const escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** Group jobs by project, keeping first-appearance order (mirrors groupGisCloudJobsByProject in src/lib/giscloud.ts). */
+const groupJobsByProject = (jobs) => {
+  const groups = new Map();
+  for (const job of jobs) {
+    const list = groups.get(job.project) ?? [];
+    list.push(job);
+    groups.set(job.project, list);
+  }
+  return [...groups.values()];
 };
 
 /** Fill the first selector in the list that exists and is visible. */
@@ -311,6 +353,194 @@ async function dismissCookieBanner(page) {
     /* no banner — fine */
   }
   return false;
+}
+
+/**
+ * Close the Export dialog, best-effort only — never throws, never fails a
+ * job. Live (2026-11-29): the dialog's "Close" button (bottom-right) and
+ * "X" (top-right) do NOT appear as a named button/link in the accessibility
+ * tree, so getByRole/getByText('Close') is unreliable. Try Escape first,
+ * then a CSS/text locator for Close, and leave it at that — the caller
+ * navigates home anyway, which also closes the dialog.
+ */
+async function closeExportDialog(page) {
+  try {
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(400);
+    if ((await page.getByText("1. Select output format:", { exact: true }).count()) === 0) return true;
+  } catch {
+    /* fall through to the click attempts */
+  }
+  for (const make of [
+    (p) => p.locator('button:has-text("Close")').first(),
+    (p) => p.locator('a:has-text("Close")').first(),
+    (p) => p.getByText("Close", { exact: true }).first(),
+    (p) => p.locator('[aria-label="Close"], [title="Close"]').first(),
+  ]) {
+    try {
+      const loc = make(page).first();
+      if ((await loc.count()) > 0 && (await loc.isVisible({ timeout: 1000 }).catch(() => false))) {
+        await loc.click();
+        await page.waitForTimeout(400);
+        return true;
+      }
+    } catch {
+      /* try the next locator */
+    }
+  }
+  return false;
+}
+
+/** True when the "Maps Shared With Me" link is visible right now (home page only). */
+async function isSharedMapsVisible(page) {
+  try {
+    const loc = page.getByRole("link", { name: /^Maps Shared With Me$/i }).first();
+    return (await loc.count()) > 0 && (await loc.isVisible({ timeout: 2000 }).catch(() => false));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Get back to the "Maps Shared With Me" list — the step the v4 live run
+ * got wrong. While inside a map viewer "Maps Shared With Me" is NOT in the
+ * page at all (header shows only "Home" and "Map"), so searching for it
+ * there always fails instantly, and that failure cascaded to every later
+ * job. Sequence (live-verified 2026-11-29):
+ *   Route A: click "Home" in the viewer header -> the GIS Cloud App
+ *     Homepage overlay opens, "Maps Shared With Me" is visible again
+ *     (shared selection is preserved), click it.
+ *   Route B (fallback): navigate to https://viewer.giscloud.com/ — still
+ *     signed in, but it defaults to "All Maps", so click
+ *     "Maps Shared With Me" again after the reload.
+ * Throws only if both routes fail to show the shared list.
+ */
+async function goToSharedMaps(page, baseUrl, run, logLine) {
+  const logIt = logLine ?? ((m) => log(run, m));
+  // Already on the home page? Click it directly, no Home / reload needed.
+  if (await isSharedMapsVisible(page)) {
+    await clickFirst(page, [roleLink(/^Maps Shared With Me$/i)], "Maps Shared With Me");
+    await page.waitForTimeout(800);
+    return;
+  }
+  // Route A: Home in the viewer header.
+  try {
+    const home = page.getByRole("link", { name: /^Home$/i }).first();
+    const homeBtn = (await home.count()) > 0 ? home : page.getByText("Home", { exact: true }).first();
+    if ((await homeBtn.count()) > 0 && (await homeBtn.isVisible({ timeout: 5000 }).catch(() => false))) {
+      await homeBtn.click();
+      await page.waitForTimeout(1000);
+      if (await isSharedMapsVisible(page)) {
+        await clickFirst(page, [roleLink(/^Maps Shared With Me$/i)], "Maps Shared With Me");
+        await page.waitForTimeout(800);
+        return;
+      }
+      logIt("Home did not show the shared-maps list — reloading the viewer home page instead.");
+    }
+  } catch {
+    /* fall through to route B */
+  }
+  // Route B: reload the home page, then click "Maps Shared With Me".
+  await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  await page.waitForTimeout(1000);
+  if (!(await isSharedMapsVisible(page))) {
+    throw new Error(
+      'Could not find "Maps Shared With Me" on the GISCloud page — the viewer layout may have changed (see GIS_CLOUD_AUTOMATION.md).',
+    );
+  }
+  await clickFirst(page, [roleLink(/^Maps Shared With Me$/i)], "Maps Shared With Me");
+  await page.waitForTimeout(800);
+}
+
+/**
+ * Open a project from the shared-maps list. Assumes goToSharedMaps() has
+ * just run (or the page is already on that list). Prefers clicking the
+ * project name directly — the "Search maps" box is present, but waiting
+ * 30s for it (as v4 did) wasted time when the name is right there; the
+ * box is only a fallback, checked for at most 2s. Waits for
+ * "Loading map! Please wait..." to disappear before returning, because
+ * the top toolbar (including Export Layer) is disabled until the map loads.
+ */
+async function openProject(page, project) {
+  const projectRe = new RegExp(`^${escapeRegExp(project)}$`);
+  let opened = false;
+  for (const make of [roleLink(projectRe), textClick(projectRe)]) {
+    try {
+      const loc = make(page).first();
+      if ((await loc.count()) > 0 && (await loc.isVisible({ timeout: 5000 }).catch(() => false))) {
+        await loc.click();
+        opened = true;
+        break;
+      }
+    } catch {
+      /* try the next locator, then the search-box fallback */
+    }
+  }
+  if (!opened) {
+    for (const sel of SELECTORS.search) {
+      const loc = page.locator(sel).first();
+      if ((await loc.count()) > 0 && (await loc.isVisible({ timeout: 2000 }).catch(() => false))) {
+        await loc.fill(project);
+        await page.keyboard.press("Enter");
+        await page.waitForTimeout(1000);
+        break;
+      }
+    }
+    await clickFirst(page, [roleLink(projectRe), textClick(projectRe)], `project "${project}"`).catch((e) => {
+      throw new Error(`Project not found: "${project}". Check the exact name under Maps Shared With Me. (${e.message})`);
+    });
+  }
+  await page
+    .getByText(/Loading map/i)
+    .waitFor({ state: "detached", timeout: 30_000 })
+    .catch(() => {});
+  await page.waitForLoadState("networkidle", { timeout: 30_000 }).catch(() => {});
+}
+
+/**
+ * Click the format in the Export dialog. ROOT CAUSE 1 of the v4 live run:
+ * the formats are LINKS with exact text ("CSV", "ESRI ShapeFile", ...),
+ * not buttons/radios, and the literal string `format "CSV"` never appears
+ * — so the old `format "CSV"` search always failed. First priority is
+ * getByRole('link', { name: 'CSV', exact: true }) scoped to the dialog
+ * (via the "1. Select output format:" heading), then the same link
+ * unscoped, then a plain `a` locator with the exact text.
+ */
+async function clickFormatLink(page, format) {
+  const linkText = formatLinkText(format);
+  const linkRe = new RegExp(`^${escapeRegExp(linkText)}$`);
+  // Wait for step 1 of the dialog — the format links are clickable as
+  // soon as the dialog opens, but without this a stale page can be
+  // mistaken for a missing format.
+  await page
+    .getByText("1. Select output format:", { exact: true })
+    .waitFor({ timeout: 15_000 })
+    .catch(() => {});
+  // Scope to the dialog when we can find its step-1 heading: the format
+  // links sit in the same block as that heading.
+  const candidates = [
+    () => page.getByRole("link", { name: linkRe, exact: true }),
+    () => page.getByRole("link", { name: linkText, exact: true }),
+    () => page.locator(`a:text-is("${linkText}")`),
+    () => page.locator("a", { hasText: linkRe }),
+    () => page.getByText(linkRe),
+  ];
+  // Scope to the dialog when we can find its step-1 heading: the format
+  // links sit in the same block as that heading. Guarded — a selector
+  // that the viewer does not support must never fail the export itself.
+  try {
+    const dialogScope = page.locator("div:has(> h3:text-is(\"1. Select output format:\"))").first();
+    if ((await dialogScope.count()) > 0) {
+      candidates.unshift(() => dialogScope.getByRole("link", { name: linkRe, exact: true }));
+    }
+  } catch {
+    /* unscoped candidates below are enough */
+  }
+  await clickFirst(page, candidates, `format "${format}"`).catch((e) => {
+    throw new Error(
+      `Could not find the "${linkText}" format link in the Export dialog — the viewer layout may have changed (see GIS_CLOUD_AUTOMATION.md). (${e.message})`,
+    );
+  });
 }
 
 /** Start listening for a download, run fn, and return the Download or null if none started. */
@@ -416,148 +646,164 @@ async function runLive(run, body) {
       return;
     }
 
-    // --- one job at a time (GISCloud exports one layer at a time) ---
-    // One timestamp for the whole run, shared by every file name.
+    // --- grouped by project: open a project once, export all its layers
+    // in sequence, and only return home when switching projects. His 5
+    // jobs are 2 in Feeder Asset Registration + 3 in Customer Enumeration
+    // Map, so this cuts 5 map-opens to 2. One timestamp for the whole run,
+    // shared by every file name.
     const filenames = buildRunFilenames(run.jobs, run.runStamp);
-    for (const job of run.jobs) {
-      const src = body.jobs.find((j) => (j.id ?? job.jobId) === job.jobId) ?? {};
+    const groups = groupJobsByProject(run.jobs);
+    for (const group of groups) {
+      const project = group[0].project;
+      // Open this project once for the whole group.
       try {
-        setJob(run, job, "opening-project");
-        log(run, `[${job.project}] opening project…`);
-        // Live header link: "Maps Shared With Me" (exact text, then fallbacks).
-        await clickFirst(
-          page,
-          [roleLink(/^maps shared with me$/i), ...SELECTORS.sharedWithMe.map((re) => textClick(re))],
-          "Maps shared with me",
-        );
-        await page.waitForLoadState("networkidle", { timeout: 30_000 }).catch(() => {});
-        // Live: a "Search maps" box above the shared-maps list; fall back to clicking it directly.
-        let opened = false;
-        for (const sel of SELECTORS.search) {
-          const loc = page.locator(sel).first();
-          if ((await loc.count()) > 0 && (await loc.isVisible({ timeout: 2000 }).catch(() => false))) {
-            await loc.fill(job.project);
-            await page.keyboard.press("Enter");
-            opened = true;
-            break;
-          }
-        }
-        if (!opened) log(run, `[${job.project}] no search box found — looking for the project name directly.`);
-        await clickFirst(
-          page,
-          [roleLink(new RegExp(`^${job.project.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`)), textClick(new RegExp(`^${job.project.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`))],
-          `project "${job.project}"`,
-        ).catch((e) => {
-          throw new Error(`Project not found: "${job.project}". Check the exact name under Maps shared with me. (${e.message})`);
-        });
-        await page.waitForLoadState("networkidle", { timeout: 30_000 }).catch(() => {});
-
-        setJob(run, job, "finding-layer");
-        log(run, `[${job.project} / ${job.layer}] finding layer…`);
-        // Live: layers are listed in the left-sidebar "Layer List" panel.
-        // Wait for it if it is there (best-effort — do not fail without it).
-        await page
-          .waitForSelector("text=/Layer List/i", { timeout: 10_000 })
-          .catch(() => {});
-        await clickFirst(
-          page,
-          [roleButton(new RegExp(`^${job.layer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`)), textClick(new RegExp(`^${job.layer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`))],
-          `layer "${job.layer}"`,
-        ).catch((e) => {
-          throw new Error(`Layer not found: "${job.layer}" in project "${job.project}". Check the exact layer name. (${e.message})`);
-        });
-
-        setJob(run, job, "exporting");
-        log(run, `[${job.project} / ${job.layer}] exporting as ${job.format}…`);
-        // Live: top toolbar "Export Layer" opens the Export dialog
-        // ("Layer(s) chosen for export: <layer>", "1. Select output format:").
-        await clickFirst(
-          page,
-          [roleButton(/^export layer$/i), ...SELECTORS.exportButton.map((re) => roleButton(re)).concat(SELECTORS.exportButton.map((re) => textClick(re)))],
-          "Export Layer",
-        );
-        await page.waitForSelector("text=/^Export$/", { timeout: 15_000 }).catch(() => {});
-        // Choosing the format sometimes starts the download itself; otherwise
-        // the dialog shows "2. Download file..." with a *-csv.zip link.
-        // Handle both.
-        let download = await downloadDuring(
-          page,
-          () =>
-            clickFirst(
-              page,
-              [
-                roleButton(new RegExp(`^${job.format}$`, "i")),
-                (p) => p.getByRole("radio", { name: new RegExp(`^${job.format}$`, "i") }),
-                textClick(new RegExp(`^${job.format}$`, "i")),
-              ],
-              `format "${job.format}"`,
-            ),
-          30_000,
-        );
-        if (!download) {
-          // Wait for step 2 of the dialog, then clear the cookie banner —
-          // live, it covered the download link and blocked the first click.
-          await page.waitForSelector("text=/Download file/i", { timeout: 30_000 }).catch(() => {});
-          if (await dismissCookieBanner(page)) log(run, `[${job.project} / ${job.layer}] cookie banner accepted before download.`);
-          download = await downloadDuring(
-            page,
-            () =>
-              clickFirst(
-                page,
-                [
-                  roleLink(/-csv\.zip/i),
-                  textClick(/-csv\.zip/i),
-                  roleButton(/download/i),
-                  roleLink(/download/i),
-                  textClick(/download/i),
-                ],
-                "Download link",
-              ),
-            120_000,
-          );
-          if (!download) {
-            // One retry after dismissing the banner again (it can reappear).
-            if (await dismissCookieBanner(page)) {
-              log(run, `[${job.project} / ${job.layer}] cookie banner accepted — retrying download click.`);
-              download = await downloadDuring(
-                page,
-                () => clickFirst(page, [roleLink(/-csv\.zip/i), textClick(/-csv\.zip/i)], "Download link"),
-                60_000,
-              );
-            }
-          }
-        }
-        if (!download) throw new Error(`Export timed out: no download started within 2 minutes for layer "${job.layer}". The export may still be generating in GISCloud — try again.`);
-
-        // The download is a zip (live: issue_log-csv.zip) — save it as a
-        // .zip under the run's shared timestamp, not as .csv.
-        const filename = filenames[job.jobId];
-        const dir = path.join(OUTPUT_DIR, safeFolder(src.outputFolder ?? ""));
-        await fs.mkdir(dir, { recursive: true });
-        const filePath = path.join(dir, filename);
-        await download.saveAs(filePath);
-        const stat = await fs.stat(filePath);
-        // Row count comes from the CSV inside the zip, not from the zip bytes.
-        let rows = null;
-        if (job.format === "CSV") {
-          try {
-            const csvText = await extractCsvText(await fs.readFile(filePath));
-            rows = csvText == null ? 0 : countCsvRows(csvText);
-          } catch {
-            rows = 0;
-            log(run, `[${job.project} / ${job.layer}] warning: could not read the CSV inside ${filename}, row count unknown.`);
-          }
-        }
-        if (rows != null) run.files.push({ filename, size: stat.size, rows });
-        else run.files.push({ filename, size: stat.size, rows: 0 });
-        setJob(run, job, "downloaded", { filename, rows: rows ?? undefined });
-        log(run, `[${job.project} / ${job.layer}] downloaded: ${filename} (${stat.size} bytes)`);
+        setJob(run, group[0], "opening-project");
+        log(run, `[${project}] opening project…`);
+        await goToSharedMaps(page, baseUrl, run);
+        await openProject(page, project);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        setJob(run, job, "failed", { error: message });
-        log(run, `[${job.project} / ${job.layer}] FAILED: ${message}`);
-        // Continue with the next job instead of aborting the whole run.
+        for (const job of group) {
+          setJob(run, job, "failed", { error: message });
+          log(run, `[${job.project} / ${job.layer}] FAILED: ${message}`);
+        }
+        // Failure isolation: get back to the home page before the next
+        // project, so one bad project does not make the next group's jobs
+        // fail instantly on "Maps Shared With Me".
+        try {
+          await goToSharedMaps(page, baseUrl, run);
+        } catch {
+          await closeExportDialog(page);
+          await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
+        }
+        continue;
       }
+
+      for (const job of group) {
+        const src = body.jobs.find((j) => (j.id ?? job.jobId) === job.jobId) ?? {};
+        try {
+          setJob(run, job, "finding-layer");
+          log(run, `[${job.project} / ${job.layer}] finding layer…`);
+          // Live: layers are listed in the left-sidebar "Layer List" panel.
+          // The layer is a treeitem with a link of the same text; clicking
+          // it selects it (highlighted blue). Wait for the panel if it is
+          // there (best-effort — do not fail without it).
+          await page.waitForSelector("text=/Layer List/i", { timeout: 10_000 }).catch(() => {});
+          const layerRe = new RegExp(`^${escapeRegExp(job.layer)}$`);
+          await clickFirst(
+            page,
+            [
+              (p) => p.getByRole("treeitem", { name: layerRe }),
+              roleLink(layerRe),
+              textClick(layerRe),
+            ],
+            `layer "${job.layer}"`,
+          ).catch((e) => {
+            throw new Error(`Layer not found: "${job.layer}" in project "${job.project}". Check the exact layer name. (${e.message})`);
+          });
+
+          setJob(run, job, "exporting");
+          log(run, `[${job.project} / ${job.layer}] exporting as ${job.format}…`);
+          // Live: top toolbar "Export Layer" opens the Export dialog
+          // ("Layer(s) chosen for export: <layer>", "1. Select output format:").
+          // The toolbar is disabled until the map finishes loading, which
+          // openProject() already waited for.
+          await clickFirst(
+            page,
+            [roleButton(/^export layer$/i), ...SELECTORS.exportButton.map((re) => roleButton(re)).concat(SELECTORS.exportButton.map((re) => textClick(re)))],
+            "Export Layer",
+          );
+          await page.waitForSelector("text=/^Export$/", { timeout: 15_000 }).catch(() => {});
+
+          // Click the format LINK (see clickFormatLink — the v4 code
+          // searched for `format "CSV"`, which never appears). A fast
+          // download can also start right here, so listen briefly first.
+          let download = await downloadDuring(page, () => clickFormatLink(page, job.format), 5_000);
+          if (!download) {
+            // Step 2 is NOT instant: a green "Exporting layer..." toast
+            // shows first, and "2. Download file..." only appears after
+            // GISCloud has generated the file (a few seconds). Wait up to
+            // 60s for it, then clear the cookie banner — live, it covered
+            // the download link and blocked the first click.
+            await page
+              .getByText("2. Download file...", { exact: true })
+              .waitFor({ timeout: 60_000 })
+              .catch(() => {});
+            await page.waitForSelector("text=/Download file/i", { timeout: 10_000 }).catch(() => {});
+            if (await dismissCookieBanner(page)) log(run, `[${job.project} / ${job.layer}] cookie banner accepted before download.`);
+            const zipRe = new RegExp(`-${escapeRegExp(String(job.format).toLowerCase())}\\.zip`, "i");
+            download = await downloadDuring(
+              page,
+              () =>
+                clickFirst(
+                  page,
+                  [
+                    roleLink(zipRe),
+                    textClick(zipRe),
+                    roleLink(/-\w+\.zip/i),
+                    textClick(/-\w+\.zip/i),
+                    roleButton(/download/i),
+                    roleLink(/download/i),
+                    textClick(/download/i),
+                  ],
+                  "Download link",
+                ),
+              120_000,
+            );
+            if (!download) {
+              // One retry after dismissing the banner again (it can reappear).
+              if (await dismissCookieBanner(page)) {
+                log(run, `[${job.project} / ${job.layer}] cookie banner accepted — retrying download click.`);
+                download = await downloadDuring(
+                  page,
+                  () => clickFirst(page, [roleLink(zipRe), textClick(zipRe)], "Download link"),
+                  60_000,
+                );
+              }
+            }
+          }
+          if (!download) throw new Error(`Export timed out: no download started within 2 minutes for layer "${job.layer}". The export may still be generating in GISCloud — try again.`);
+
+          // The download is a zip (live: issue_log-csv.zip) — save it as a
+          // .zip under the run's shared timestamp, not as .csv.
+          const filename = filenames[job.jobId];
+          const dir = path.join(OUTPUT_DIR, safeFolder(src.outputFolder ?? ""));
+          await fs.mkdir(dir, { recursive: true });
+          const filePath = path.join(dir, filename);
+          await download.saveAs(filePath);
+          const stat = await fs.stat(filePath);
+          // Row count comes from the CSV inside the zip, not from the zip bytes.
+          let rows = null;
+          if (job.format === "CSV") {
+            try {
+              const csvText = await extractCsvText(await fs.readFile(filePath));
+              rows = csvText == null ? 0 : countCsvRows(csvText);
+            } catch {
+              rows = 0;
+              log(run, `[${job.project} / ${job.layer}] warning: could not read the CSV inside ${filename}, row count unknown.`);
+            }
+          }
+          if (rows != null) run.files.push({ filename, size: stat.size, rows });
+          else run.files.push({ filename, size: stat.size, rows: 0 });
+          setJob(run, job, "downloaded", { filename, rows: rows ?? undefined });
+          log(run, `[${job.project} / ${job.layer}] downloaded: ${filename} (${stat.size} bytes)`);
+          // Close the Export dialog before the next layer in this project,
+          // best-effort only — a stuck dialog must not block the next job.
+          await closeExportDialog(page);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          setJob(run, job, "failed", { error: message });
+          log(run, `[${job.project} / ${job.layer}] FAILED: ${message}`);
+          // Failure isolation: close the Export dialog (best-effort) so
+          // the next layer in this same project starts from a clean map
+          // view instead of inheriting a stuck dialog.
+          await closeExportDialog(page);
+          // Continue with the next job instead of aborting the whole run.
+        }
+      }
+      // End of this project group — the next group's openProject() calls
+      // goToSharedMaps() (Home, then reload fallback), so there is no
+      // need to navigate home here.
     }
     run.state = run.jobs.some((j) => j.status === "downloaded") || run.jobs.length === 0 ? "done" : "error";
     if (run.state === "error") run.error = "All jobs failed — see the per-job errors and the run log.";
