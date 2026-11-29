@@ -115,7 +115,7 @@ export const DEFAULT_GIS_CLOUD_JOBS: GisCloudJob[] = [
 
 export interface GisCloudJob {
   id: string;
-  /** Exact project name as shown under "Maps shared with me". */
+  /** Exact project name as shown under "Maps Shared With Me". */
   project: string;
   /** Exact layer name as shown in the project's layer list. */
   layer: string;
@@ -288,6 +288,51 @@ export function buildRunFilenames(
     out[job.id] = `${prefix}${key}-${stamp}.zip`;
   }
   return out;
+}
+
+/**
+ * Group jobs by project, keeping the order projects first appear in and
+ * the order jobs appear in within each project. The runner opens a project
+ * once and exports all its layers in sequence (his 5 jobs are 2 + 3, so
+ * 2 map-opens instead of 5), and only returns home when switching projects.
+ * A failed export must not make the next job fail instantly: the runner
+ * closes the Export dialog / returns home before the next job, so a failure
+ * is isolated to the one job that failed.
+ */
+export function groupGisCloudJobsByProject<T extends Pick<GisCloudJob, "project">>(jobs: T[]): T[][] {
+  const groups = new Map<string, T[]>();
+  for (const job of jobs) {
+    const list = groups.get(job.project) ?? [];
+    list.push(job);
+    groups.set(job.project, list);
+  }
+  return [...groups.values()];
+}
+
+/**
+ * Exact text of the format in the GISCloud Export dialog, step
+ * "1. Select output format:". The formats are LINKS, not buttons, radios
+ * or dropdown items — live (2026-11-29): "ESRI ShapeFile", "GeoJSON",
+ * "MapInfo", "KML", "DXF", "CSV", "XLSX", each a link with exactly that
+ * text. The runner must click the link with this exact text (e.g.
+ * getByRole('link', { name: 'CSV', exact: true }) scoped to the dialog);
+ * searching for `format "CSV"` never matches anything.
+ */
+export function gisCloudFormatLinkText(format: string): string {
+  switch (String(format).toUpperCase()) {
+    case "SHP":
+      return "ESRI ShapeFile";
+    case "CSV":
+      return "CSV";
+    case "KML":
+      return "KML";
+    case "DXF":
+      return "DXF";
+    case "GPX":
+      return "GPX";
+    default:
+      return String(format).toUpperCase();
+  }
 }
 
 export function validateJobs(jobs: GisCloudJob[]): string[] {

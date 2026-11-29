@@ -5,7 +5,7 @@ Pull layers straight from GISCloud into the Dashboard's Data Upload — no API k
 The GISCloud admin will not issue an API key, so this drives the real viewer
 (`https://viewer.giscloud.com/`) with **Playwright** (a real Chromium browser)
 instead of the REST API. It logs in with the details you type in, opens each
-project under **Maps shared with me**, exports the layer you named, and puts
+project under **Maps Shared With Me**, exports the layer you named, and puts
 the download straight into the Dashboard's **Upload Data Files** boxes — so
 you can open the **Merge Feeders tool** in that same card and continue with
 report generation, without switching sections.
@@ -99,7 +99,7 @@ downloads folder (blank output folder):
 There is deliberately **no** "AEDC Feeder Asset Registration / Issue Log"
 job — Immanuel's list has Issue Log only under the Enumeration Map.
 
-- **Project** — the exact project name under Maps shared with me.
+- **Project** — the exact project name under Maps Shared With Me.
 - **Layer** — the exact layer name in that project.
 - **File type** — CSV (default), SHP, KML, GPX or DXF.
 - **Dashboard box** — which Dashboard "Upload Data Files" box the file goes
@@ -124,14 +124,32 @@ shown as "GIS Supervisor", no one-time code). No data was changed.
    including both projects, owner Uche_Anyalewechi:
    `AEDC Feeder Asset Registration` and `AEDC Customer Enumeration Map`.
 3. All 5 layers were found with exactly the names in the table above.
-4. In a project, select the layer in the left-sidebar **Layer List**,
-   click the top toolbar **Export Layer**, and in the Export dialog
+4. In a project, select the layer in the left-sidebar **Layer List**
+   (it is a tree item with a link of the same name; clicking it selects
+   it), click the top toolbar **Export Layer**, and in the Export dialog
    ("Layer(s) chosen for export: …", "1. Select output format:")
-   choose **CSV**. The dialog then shows "2. Download file..." with a
-   link like `issue_log-csv.zip, 276 kB` — clicking it downloads the
-   file. Tested live for Issue Log in AEDC Feeder Asset Registration:
-   277 KB downloaded.
-5. **Cookie banner:** the banner covered the download link on the first
+   click the **CSV link** — the formats are links with exactly the texts
+   "ESRI ShapeFile", "GeoJSON", "MapInfo", "KML", "DXF", "CSV", "XLSX",
+   not buttons or radio buttons. A green "Exporting layer..." toast
+   appears first; "2. Download file..." only shows after GISCloud has
+   generated the file (a few seconds — the runner waits up to 60s for
+   it), with a link like `issue_log-csv.zip, 276 kB` — clicking it
+   downloads the file. Tested live for Issue Log in AEDC Feeder Asset
+   Registration: 277 KB downloaded; and for Distribution Substation on
+   2026-11-29: `distribution_substation-csv.zip, 2 MB`.
+5. **Returning home between projects (v5 fix):** while inside a map
+   viewer, "Maps Shared With Me" is NOT in the page at all — the header
+   shows only "Home" and "Map" — so the runner never looks for it there.
+   Between projects it clicks **Home** in the viewer header (which
+   re-opens the home page with "Maps Shared With Me" visible), and if
+   that does not work it reloads `https://viewer.giscloud.com/` and
+   clicks "Maps Shared With Me" again. Jobs are grouped by project, so
+   a project is opened once and all its layers are exported in sequence
+   before returning home (5 jobs = 2 map-opens). If one job fails, the
+   runner closes the Export dialog (Escape, then Close — best-effort,
+   never fatal) and carries on with the next job instead of letting the
+   failure cascade into the rest.
+6. **Cookie banner:** the banner covered the download link on the first
    attempt, so the click was blocked until **Accept cookies** was
    clicked. The runner now accepts/dismisses the banner (best-effort —
    it never fails the run if there is no banner) before clicking the
@@ -272,7 +290,9 @@ section switch.
 | **Runner starts then exits / port in use** | Another copy is already running, or port 8787 is taken. Look at Terminal 1's output. To use another port: `GIS_PORT=8790 npm run giscloud` and set the Runner URL in the section to `http://localhost:8790`. |
 | **"Playwright is not installed" / runner health says Playwright: false** | Run `npm install` and then `npm run giscloud:install`. |
 | **"Login failed: GISCloud rejected the email/password"** | Check the email/password (try logging in manually in a browser first). If GISCloud asks for a captcha or two-factor code, the automation cannot pass it — log in manually once in the headed browser (tick **Show the browser window**) and try again. |
-| **"Project not found" / "Layer not found"** | The names must match *exactly* — including capitals and spaces — what you see under Maps shared with me / in the layer list. Copy-paste them from the viewer. A project shared with you but not under "Maps shared with me" will not be found. |
+| **"Project not found" / "Layer not found"** | The names must match *exactly* — including capitals and spaces — what you see under Maps Shared With Me / in the layer list. Copy-paste them from the viewer. A project shared with you but not under "Maps Shared With Me" will not be found. |
+| **Could not find the "CSV" format link in the Export dialog / "Could not find format \"CSV\""** | Fixed in v5: the formats in the Export dialog are links, not buttons — the runner now clicks the link with the exact text "CSV" (`getByRole('link', { name: 'CSV', exact: true })` inside the dialog). If you still see this on the v4 build, use the v5 zip. |
+| **Could not find "Maps Shared With Me" on the second / later job (jobs after the first fail in 1 second)** | Fixed in v5: while inside a map viewer that link is not in the page at all, so the runner now clicks **Home** first (falling back to reloading `https://viewer.giscloud.com/`) before looking for it. If you still see this on the v4 build, use the v5 zip. |
 | **"Export timed out: no download started within 2 minutes"** | The layer may be large and still generating in GISCloud. Try again, or export it manually once to check how long it takes. Very large layers can also exceed the browser file-store limit — the file is still in the runner's downloads folder and in Upload history. |
 | **Download link does not respond / click seems blocked in the Export dialog** | The cookie banner can cover the download link (seen live on 2026-11-29). The runner now clicks "Accept cookies" before the download and retries once. If it still happens, run headed (**Show the browser window**) and click "Accept cookies" yourself, then re-run. |
 | **File is in the section's list but not in a Dashboard box** | Only CSV files go into the boxes. Check the status next to the file: if it says the file could not be put in the box, the reason is shown there. If the Dashboard iframe reloaded after the run, press **Send to Dashboard** next to the file. |
