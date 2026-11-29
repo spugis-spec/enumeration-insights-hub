@@ -42,6 +42,7 @@ import { lookupStatusFor } from "@/lib/field/lookupStatus";
 import { Button } from "@/components/ui/button";
 import { Section } from "./common";
 import { ConfirmDialog, type ConfirmReq } from "./ConfirmDialog";
+import { GisCloudSection } from "./GisCloudSection";
 
 /**
  * Reads the first sheet. Values come back RAW (not Excel's display text) and are turned into clean strings here.
@@ -111,6 +112,7 @@ export function UploadsTab({ m, goTo }: { m: Model; goTo?: (tab: string) => void
     staff: "Enumerators",
     captures: "Captures",
     points: "Customer points",
+    giscloud: "GISCloud export",
   };
   const totalCaptures = m.customerSubmissions.reduce((n, x) => n + x.count, 0);
   const [snaps, setSnaps] = useState<SnapshotMeta[] | null>(null);
@@ -904,6 +906,10 @@ export function UploadsTab({ m, goTo }: { m: Model; goTo?: (tab: string) => void
         () => download(() => downloadPoints(m), "feeders"),
         clearPointsAsk,
       )}
+
+      <div className="md:col-span-2">
+        <GisCloudSection onUploadsChanged={loadUploads} />
+      </div>
 
       <div className="md:col-span-2">
         <Section
