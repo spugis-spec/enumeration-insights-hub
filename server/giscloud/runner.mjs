@@ -1,0 +1,501 @@
+#!/usr/bin/env node
+/**
+ * GISCloud automation runner — Playwright browser automation for
+ * https://viewer.giscloud.com/ (no API key needed).
+ *
+ * Why a separate process? The web app is a TanStack Start / Nitro app, and
+ * Playwright (a real Chromium browser) cannot run in the browser or in the
+ * SSR server. So this small Node server runs on the same machine as the app
+ * (default http://localhost:8787) and the Data Upload tab talks to it.
+ *
+ *   npm run giscloud            # start the runner
+ *   npm run giscloud:install    # install Chromium for Playwright (once)
+ *
+ * Endpoints (all JSON unless noted):
+ *   GET  /health                              { ok, playwright, downloadsDir }
+ *   POST /api/giscloud/run                     { baseUrl, email, password, jobs, mock, headed, testLoginOnly }
+ *                                              -> 202 { runId }  (runs async; poll below)
+ *   GET  /api/giscloud/runs/:id               run status, per-job status, log, files
+ *   GET  /api/giscloud/downloads               list of downloaded files
+ *   GET  /api/giscloud/downloads/:filename     the file itself (download)
+ *
+ * Env: GIS_PORT (default 8787), GIS_OUTPUT_DIR (default server/giscloud/downloads)
+ *
+ * Security: the password is kept only in memory for the duration of a run,
+ * is never written to disk or to the run log, and is never logged. The runner
+ * only listens on localhost.
+ */
+import http from "node:http";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.GIS_PORT ?? 8787);
+const OUTPUT_DIR = path.resolve(process.env.GIS_OUTPUT_DIR ?? path.join(__dirname, "downloads"));
+const DEFAULT_BASE_URL = "https://viewer.giscloud.com/";
+
+/* ------------------------------------------------------------------ */
+/* small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const uid = () => `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+const stamp = (d = new Date()) => {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+};
+const slugify = (v) =>
+  String(v ?? "")
+    .trim()
+    .replace(/[^A-Za-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80) || "item";
+const buildFilename = (job) =>
+  `${slugify(job.project)}-${slugify(job.layer)}-${stamp()}.${String(job.format ?? "CSV").toLowerCase()}`;
+const safeFolder = (folder) =>
+  String(folder ?? "")
+    .split(/[\\/]+/)
+    .filter((s) => s && s !== "." && s !== "..")
+    .join(path.sep);
+const countCsvRows = (text) => Math.max(0, text.split(/\r?\n/).filter((l) => l.trim() !== "").length - 1);
+
+function mockCsvForJob(job) {
+  const isIssueLog = /issue/i.test(job.layer ?? "");
+  const headers = isIssueLog
+    ? ["ISSUE_ID", "PROJECT", "FEEDER_ID", "DT_ID", "ISSUE_TYPE", "DESCRIPTION", "STATUS", "REPORTED_BY", "DATE_REPORTED"]
+    : ["ID", "PROJECT", "FEEDER_ID", "DT_ID", "NAME", "STATUS", "DATE"];
+  const rows = isIssueLog
+    ? [
+        ["ISS-001", job.project, "FDR-001", "501101202901", "Missing meter", "Sample issue on feeder FDR-001", "Open", "mock-user", "2026-11-29"],
+        ["ISS-002", job.project, "FDR-001", "501101202902", "Damaged pole", "Sample issue on feeder FDR-001", "Open", "mock-user", "2026-11-29"],
+        ["ISS-003", job.project, "FDR-002", "501101202903", "No access", "Sample issue on feeder FDR-002", "In progress", "mock-user", "2026-11-29"],
+      ]
+    : [
+        ["1", job.project, "FDR-001", "501101202901", "Sample point 1", "Active", "2026-11-29"],
+        ["2", job.project, "FDR-001", "501101202902", "Sample point 2", "Active", "2026-11-29"],
+        ["3", job.project, "FDR-002", "501101202903", "Sample point 3", "Active", "2026-11-29"],
+      ];
+  const esc = (v) => (/[",\n]/.test(v) ? `"${String(v).replace(/"/g, '""')}"` : v);
+  return [headers, ...rows].map((r) => r.map(esc).join(",")).join("\n") + "\n";
+}
+
+/* ------------------------------------------------------------------ */
+/* run store + logging (passwords are NEVER put in the log)            */
+/* ------------------------------------------------------------------ */
+
+/** @type {Map<string, any>} */
+const runs = new Map();
+
+function newRun(body) {
+  const run = {
+    id: uid(),
+    state: "running",
+    mode: body.mock ? "mock" : "live",
+    testLoginOnly: !!body.testLoginOnly,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    jobs: (body.jobs ?? []).map((j) => ({
+      jobId: j.id ?? uid(),
+      project: j.project,
+      layer: j.layer,
+      format: j.format ?? "CSV",
+      status: "queued",
+    })),
+    files: [],
+    log: [],
+    error: null,
+  };
+  runs.set(run.id, run);
+  return run;
+}
+function log(run, msg) {
+  const line = { t: new Date().toISOString(), msg };
+  run.log.push(line);
+  console.log(`[giscloud ${run.id}] ${msg}`);
+}
+function setJob(run, job, status, extra = {}) {
+  Object.assign(job, { status }, extra);
+}
+
+/* ------------------------------------------------------------------ */
+/* Playwright selectors — GISCloud viewer                              */
+/*                                                                     */
+/* The viewer is a single-page app and its markup changes from time    */
+/* to time. Every step below tries several selectors in order and      */
+/* waits for the element to actually appear (auto-wait) instead of     */
+/* sleeping a fixed time. If GISCloud changes the viewer, update the   */
+/* lists in SELECTORS below — that is the first place to look. See     */
+/* GIS_CLOUD_AUTOMATION.md "Troubleshooting: the viewer changed".      */
+/* ------------------------------------------------------------------ */
+
+const SELECTORS = {
+  email: [
+    'input[type="email"]',
+    'input[name="email"]',
+    'input[name="username"]',
+    'input[autocomplete="username"]',
+    '#username',
+    'input[placeholder*="mail" i]',
+    'input[placeholder*="user" i]',
+  ],
+  password: ['input[type="password"]', 'input[name="password"]', 'input[autocomplete="current-password"]'],
+  submit: [
+    'button[type="submit"]',
+    'button:has-text("Log in")',
+    'button:has-text("Sign in")',
+    'button:has-text("Login")',
+  ],
+  sharedWithMe: [/shared with me/i, /shared/i],
+  search: ['input[placeholder*="Search" i]', 'input[type="search"]', 'input[placeholder*="search" i]'],
+  exportButton: [/export layer/i, /export/i],
+};
+
+/** Fill the first selector in the list that exists and is visible. */
+async function fillFirst(page, selectors, value, label) {
+  for (const sel of selectors) {
+    const loc = page.locator(sel).first();
+    try {
+      if ((await loc.count()) > 0 && (await loc.isVisible({ timeout: 2000 }).catch(() => false))) {
+        await loc.fill(value);
+        return sel;
+      }
+    } catch {
+      /* try the next selector */
+    }
+  }
+  throw new Error(`Could not find the ${label} field on the GISCloud page — the viewer layout may have changed (see GIS_CLOUD_AUTOMATION.md).`);
+}
+
+/** Click the first candidate that exists and is visible. Candidates are functions returning a Locator. */
+async function clickFirst(page, candidates, label) {
+  for (const make of candidates) {
+    const loc = make(page).first();
+    try {
+      if ((await loc.count()) > 0 && (await loc.isVisible({ timeout: 3000 }).catch(() => false))) {
+        await loc.click();
+        return;
+      }
+    } catch {
+      /* try the next candidate */
+    }
+  }
+  throw new Error(`Could not find "${label}" on the GISCloud page — the viewer layout may have changed (see GIS_CLOUD_AUTOMATION.md).`);
+}
+
+const textClick = (pattern) => (page) => page.getByText(pattern);
+const roleButton = (pattern) => (page) => page.getByRole("button", { name: pattern });
+const roleLink = (pattern) => (page) => page.getByRole("link", { name: pattern });
+
+/** Start listening for a download, run fn, and return the Download or null if none started. */
+async function downloadDuring(page, fn, timeoutMs = 120_000) {
+  const waiting = page.waitForEvent("download", { timeout: timeoutMs }).catch(() => null);
+  await fn();
+  return waiting;
+}
+
+/* ------------------------------------------------------------------ */
+/* mock run (no browser, no credentials)                               */
+/* ------------------------------------------------------------------ */
+
+async function runMock(run, body) {
+  log(run, "Mock / dry-run mode — no browser, no GISCloud login. Generating sample CSVs.");
+  for (const job of run.jobs) {
+    setJob(run, job, "logging-in");
+    log(run, `[${job.project} / ${job.layer}] mock: skipping login`);
+    await sleep(250);
+    setJob(run, job, "opening-project");
+    await sleep(250);
+    setJob(run, job, "finding-layer");
+    await sleep(250);
+    setJob(run, job, "exporting");
+    const filename = buildFilename(job);
+    const dir = path.join(OUTPUT_DIR, safeFolder(body.jobs.find((j) => (j.id ?? job.jobId) === job.jobId)?.outputFolder ?? ""));
+    await fs.mkdir(dir, { recursive: true });
+    const text = mockCsvForJob(job);
+    const filePath = path.join(dir, filename);
+    await fs.writeFile(filePath, text, "utf8");
+    const rows = countCsvRows(text);
+    const stat = await fs.stat(filePath);
+    run.files.push({ filename, size: stat.size, rows });
+    setJob(run, job, "downloaded", { filename, rows });
+    log(run, `[${job.project} / ${job.layer}] mock file saved: ${filename} (${rows} rows)`);
+    await sleep(150);
+  }
+  run.state = "done";
+  run.finishedAt = new Date().toISOString();
+  log(run, `Mock run finished: ${run.files.length} file(s).`);
+}
+
+/* ------------------------------------------------------------------ */
+/* live run (Playwright)                                               */
+/* ------------------------------------------------------------------ */
+
+async function runLive(run, body) {
+  let playwright;
+  try {
+    playwright = await import("playwright");
+  } catch {
+    run.state = "error";
+    run.error = "Playwright is not installed. Run: npm install && npm run giscloud:install";
+    log(run, run.error);
+    run.finishedAt = new Date().toISOString();
+    return;
+  }
+
+  const baseUrl = (body.baseUrl || DEFAULT_BASE_URL).replace(/\/$/, "") + "/";
+  let browser;
+  try {
+    log(run, `Launching Chromium (headless=${!body.headed})…`);
+    browser = await playwright.chromium.launch({ headless: !body.headed });
+    const context = await browser.newContext({ acceptDownloads: true });
+    const page = await context.newPage();
+
+    // --- login (once, reused for every job) ---
+    const firstJob = run.jobs[0];
+    if (firstJob) setJob(run, firstJob, "logging-in");
+    log(run, `Opening ${baseUrl}`);
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+    await fillFirst(page, SELECTORS.email, body.email, "email / username");
+    await fillFirst(page, SELECTORS.password, body.password, "password");
+    await clickFirst(page, SELECTORS.submit.map((s) => (p) => p.locator(s)), "Log in / Sign in");
+    // Wait for the app shell OR a login error — whichever appears first.
+    const loginOutcome = await Promise.race([
+      page
+        .waitForSelector("text=/Shared with me|My maps|Maps/i", { timeout: 30_000 })
+        .then(() => "ok"),
+      page
+        .waitForSelector("text=/invalid credentials|incorrect password|login failed|wrong email or password/i", { timeout: 30_000 })
+        .then(() => "bad-login"),
+    ]).catch(() => "timeout");
+    if (loginOutcome === "bad-login") throw new Error("Login failed: GISCloud rejected the email/password. Check the login details and try again.");
+    if (loginOutcome === "timeout")
+      throw new Error("Login timed out: after signing in, the GISCloud maps page did not appear within 30 seconds.");
+    log(run, "Logged in to GISCloud.");
+
+    if (body.testLoginOnly) {
+      run.state = "done";
+      run.finishedAt = new Date().toISOString();
+      log(run, "Test login only — login succeeded, no projects opened.");
+      return;
+    }
+
+    // --- one job at a time (GISCloud exports one layer at a time) ---
+    for (const job of run.jobs) {
+      const src = body.jobs.find((j) => (j.id ?? job.jobId) === job.jobId) ?? {};
+      try {
+        setJob(run, job, "opening-project");
+        log(run, `[${job.project}] opening project…`);
+        await clickFirst(
+          page,
+          SELECTORS.sharedWithMe.map((re) => textClick(re)),
+          "Maps shared with me",
+        );
+        await page.waitForLoadState("networkidle", { timeout: 30_000 }).catch(() => {});
+        // Search for the project by exact name; fall back to clicking it directly.
+        let opened = false;
+        for (const sel of SELECTORS.search) {
+          const loc = page.locator(sel).first();
+          if ((await loc.count()) > 0 && (await loc.isVisible({ timeout: 2000 }).catch(() => false))) {
+            await loc.fill(job.project);
+            await page.keyboard.press("Enter");
+            opened = true;
+            break;
+          }
+        }
+        if (!opened) log(run, `[${job.project}] no search box found — looking for the project name directly.`);
+        await clickFirst(
+          page,
+          [roleLink(new RegExp(`^${job.project.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`)), textClick(new RegExp(`^${job.project.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`))],
+          `project "${job.project}"`,
+        ).catch((e) => {
+          throw new Error(`Project not found: "${job.project}". Check the exact name under Maps shared with me. (${e.message})`);
+        });
+        await page.waitForLoadState("networkidle", { timeout: 30_000 }).catch(() => {});
+
+        setJob(run, job, "finding-layer");
+        log(run, `[${job.project} / ${job.layer}] finding layer…`);
+        await clickFirst(
+          page,
+          [roleButton(new RegExp(`^${job.layer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`)), textClick(new RegExp(`^${job.layer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`))],
+          `layer "${job.layer}"`,
+        ).catch((e) => {
+          throw new Error(`Layer not found: "${job.layer}" in project "${job.project}". Check the exact layer name. (${e.message})`);
+        });
+
+        setJob(run, job, "exporting");
+        log(run, `[${job.project} / ${job.layer}] exporting as ${job.format}…`);
+        await clickFirst(
+          page,
+          SELECTORS.exportButton.map((re) => roleButton(re)).concat(SELECTORS.exportButton.map((re) => textClick(re))),
+          "Export Layer",
+        );
+        // Choosing the format sometimes starts the download itself; otherwise a
+        // Download link/button appears afterwards. Handle both.
+        let download = await downloadDuring(
+          page,
+          () => clickFirst(page, [roleButton(new RegExp(`^${job.format}$`, "i")), textClick(new RegExp(`^${job.format}$`, "i"))], `format "${job.format}"`),
+          30_000,
+        );
+        if (!download) {
+          download = await downloadDuring(
+            page,
+            () => clickFirst(page, [roleButton(/download/i), roleLink(/download/i), textClick(/download/i)], "Download"),
+            120_000,
+          );
+        }
+        if (!download) throw new Error(`Export timed out: no download started within 2 minutes for layer "${job.layer}". The export may still be generating in GISCloud — try again.`);
+
+        const filename = buildFilename(job);
+        const dir = path.join(OUTPUT_DIR, safeFolder(src.outputFolder ?? ""));
+        await fs.mkdir(dir, { recursive: true });
+        const filePath = path.join(dir, filename);
+        await download.saveAs(filePath);
+        const stat = await fs.stat(filePath);
+        const rows = job.format === "CSV" ? countCsvRows(await fs.readFile(filePath, "utf8")) : null;
+        if (rows != null) run.files.push({ filename, size: stat.size, rows });
+        else run.files.push({ filename, size: stat.size, rows: 0 });
+        setJob(run, job, "downloaded", { filename, rows: rows ?? undefined });
+        log(run, `[${job.project} / ${job.layer}] downloaded: ${filename} (${stat.size} bytes)`);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setJob(run, job, "failed", { error: message });
+        log(run, `[${job.project} / ${job.layer}] FAILED: ${message}`);
+        // Continue with the next job instead of aborting the whole run.
+      }
+    }
+    run.state = run.jobs.some((j) => j.status === "downloaded") || run.jobs.length === 0 ? "done" : "error";
+    if (run.state === "error") run.error = "All jobs failed — see the per-job errors and the run log.";
+    run.finishedAt = new Date().toISOString();
+    log(run, `Run finished: ${run.jobs.filter((j) => j.status === "downloaded").length}/${run.jobs.length} job(s) downloaded.`);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    run.state = "error";
+    run.error = message;
+    run.finishedAt = new Date().toISOString();
+    log(run, `Run failed: ${message}`);
+  } finally {
+    await browser?.close().catch(() => {});
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP server                                                         */
+/* ------------------------------------------------------------------ */
+
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
+  res.end(body);
+}
+function cors(res) {
+  res.setHeader("access-control-allow-origin", "*");
+  res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
+  res.setHeader("access-control-allow-headers", "content-type");
+}
+async function readJson(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  const text = Buffer.concat(chunks).toString("utf8");
+  if (!text) return {};
+  return JSON.parse(text);
+}
+
+let playwrightAvailable = null;
+async function checkPlaywright() {
+  if (playwrightAvailable === null) {
+    try {
+      await import("playwright");
+      playwrightAvailable = true;
+    } catch {
+      playwrightAvailable = false;
+    }
+  }
+  return playwrightAvailable;
+}
+
+const server = http.createServer(async (req, res) => {
+  cors(res);
+  if (req.method === "OPTIONS") return res.writeHead(204).end();
+  const url = new URL(req.url ?? "/", `http://localhost:${PORT}`);
+  try {
+    if (req.method === "GET" && url.pathname === "/health") {
+      return sendJson(res, 200, { ok: true, service: "giscloud-runner", playwright: await checkPlaywright(), downloadsDir: OUTPUT_DIR });
+    }
+    if (req.method === "GET" && url.pathname === "/api/giscloud/downloads") {
+      const files = [];
+      const walk = async (dir, rel = "") => {
+        let entries = [];
+        try {
+          entries = await fs.readdir(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const e of entries) {
+          if (e.isDirectory()) await walk(path.join(dir, e.name), rel ? `${rel}/${e.name}` : e.name);
+          else if (e.isFile()) {
+            const stat = await fs.stat(path.join(dir, e.name));
+            files.push({ filename: rel ? `${rel}/${e.name}` : e.name, size: stat.size, createdAt: stat.mtime.toISOString() });
+          }
+        }
+      };
+      await walk(OUTPUT_DIR);
+      return sendJson(res, 200, { files: files.sort((a, b) => b.createdAt.localeCompare(a.createdAt)) });
+    }
+    const dlMatch = url.pathname.match(/^\/api\/giscloud\/downloads\/(.+)$/);
+    if (req.method === "GET" && dlMatch) {
+      const name = decodeURIComponent(dlMatch[1]).replace(/^[/\\]+/, "");
+      if (name.includes("..")) return sendJson(res, 400, { error: "Invalid filename." });
+      const filePath = path.join(OUTPUT_DIR, name);
+      if (!filePath.startsWith(OUTPUT_DIR)) return sendJson(res, 400, { error: "Invalid filename." });
+      try {
+        const data = await fs.readFile(filePath);
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "content-disposition": `attachment; filename="${path.basename(filePath)}"`,
+          "content-length": data.length,
+        });
+        return res.end(data);
+      } catch {
+        return sendJson(res, 404, { error: `File not found: ${name}` });
+      }
+    }
+    const runMatch = url.pathname.match(/^\/api\/giscloud\/runs\/([A-Za-z0-9-]+)$/);
+    if (req.method === "GET" && runMatch) {
+      const run = runs.get(runMatch[1]);
+      if (!run) return sendJson(res, 404, { error: "Run not found." });
+      return sendJson(res, 200, run);
+    }
+    if (req.method === "POST" && (url.pathname === "/api/giscloud/run" || url.pathname === "/api/giscloud/test-login")) {
+      const body = await readJson(req);
+      const isTestLogin = url.pathname === "/api/giscloud/test-login" || body.testLoginOnly === true;
+      const jobs = isTestLogin ? [] : Array.isArray(body.jobs) ? body.jobs : [];
+      if (!body.mock && (!body.email || !body.password)) return sendJson(res, 400, { error: "GISCloud email and password are required (unless Mock mode is on)." });
+      if (!isTestLogin && !jobs.length) return sendJson(res, 400, { error: "Add at least one job." });
+      for (const j of jobs) {
+        if (!j.project?.trim() || !j.layer?.trim()) return sendJson(res, 400, { error: "Every job needs a project name and a layer name." });
+      }
+      const run = newRun({ ...body, jobs, testLoginOnly: isTestLogin });
+      log(run, `Run started (${run.mode}${isTestLogin ? ", test login only" : ""}, ${jobs.length} job(s)).`);
+      // Run in the background; the UI polls GET /runs/:id.
+      (body.mock ? runMock(run, { ...body, jobs }) : runLive(run, { ...body, jobs })).catch((err) => {
+        run.state = "error";
+        run.error = err instanceof Error ? err.message : String(err);
+        run.finishedAt = new Date().toISOString();
+        log(run, `Run crashed: ${run.error}`);
+      });
+      return sendJson(res, 202, { runId: run.id });
+    }
+    return sendJson(res, 404, { error: "Not found. See GIS_CLOUD_AUTOMATION.md for the runner API." });
+  } catch (err) {
+    console.error(err);
+    return sendJson(res, 500, { error: err instanceof Error ? err.message : "Runner error." });
+  }
+});
+
+await fs.mkdir(OUTPUT_DIR, { recursive: true });
+server.listen(PORT, "127.0.0.1", () => {
+  console.log(`GISCloud runner listening on http://localhost:${PORT}`);
+  console.log(`Downloads folder: ${OUTPUT_DIR}`);
+  console.log(`Health check: http://localhost:${PORT}/health`);
+});

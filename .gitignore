@@ -10,6 +10,9 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+
+# GISCloud automation runner (see GIS_CLOUD_AUTOMATION.md)
+server/giscloud/downloads/
 .output
 .vinxi
 .tanstack/**
