@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { lookupStatusFor, normaliseLookupStatus } from "@/lib/field/lookupStatus";
+import { buildWorkEvidenceSet, lookupStatusFor, normaliseLookupStatus } from "@/lib/field/lookupStatus";
+import { buildModel } from "@/lib/field/data";
 
 describe("normaliseLookupStatus", () => {
   it("accepts the app's DT statuses, case- and spacing-insensitively", () => {
@@ -29,25 +30,43 @@ describe("normaliseLookupStatus", () => {
 });
 
 describe("lookupStatusFor", () => {
-  it("applies the file status when the DT is new (no current status)", () => {
-    expect(lookupStatusFor(undefined, "completed")).toBe("completed");
-    expect(lookupStatusFor(null, "assigned")).toBe("assigned");
-    expect(lookupStatusFor("", "problematic")).toBe("problematic");
+  it("applies a non-work status when the DT is new (no current status)", () => {
+    expect(lookupStatusFor(undefined, "problematic")).toBe("problematic");
+    expect(lookupStatusFor(null, "unassigned")).toBe("unassigned");
+    expect(lookupStatusFor("", "access_denied")).toBe("access_denied");
   });
 
-  it("applies the file status when the DT is currently unassigned", () => {
-    expect(lookupStatusFor("unassigned", "completed")).toBe("completed");
-    expect(lookupStatusFor("unassigned", "assigned")).toBe("assigned");
+  it("applies a non-work status when the DT is currently unassigned", () => {
     expect(lookupStatusFor("unassigned", "problematic")).toBe("problematic");
+    expect(lookupStatusFor("unassigned", "access_denied")).toBe("access_denied");
   });
 
-  it("never overwrites a status recorded in the app", () => {
-    expect(lookupStatusFor("assigned", "completed")).toBeNull();
-    expect(lookupStatusFor("assigned", "unassigned")).toBeNull();
-    expect(lookupStatusFor("completed", "unassigned")).toBeNull();
-    expect(lookupStatusFor("completed", "problematic")).toBeNull();
-    expect(lookupStatusFor("problematic", "completed")).toBeNull();
-    expect(lookupStatusFor("access_denied", "completed")).toBeNull();
+  it("applies file 'completed'/'assigned' when the DT is new or unassigned AND there is evidence somebody worked on it", () => {
+    const ev = { hasWorkEvidence: true };
+    expect(lookupStatusFor(undefined, "completed", ev)).toBe("completed");
+    expect(lookupStatusFor(null, "assigned", ev)).toBe("assigned");
+    expect(lookupStatusFor("unassigned", "completed", ev)).toBe("completed");
+    expect(lookupStatusFor("unassigned", "assigned", ev)).toBe("assigned");
+  });
+
+  it("ignores file 'completed'/'assigned' when there is no evidence somebody worked on the DT — the guard", () => {
+    // No opts at all (fail-closed), and explicitly no evidence: both stay unassigned.
+    expect(lookupStatusFor(undefined, "completed")).toBeNull();
+    expect(lookupStatusFor(null, "assigned")).toBeNull();
+    expect(lookupStatusFor("unassigned", "completed")).toBeNull();
+    expect(lookupStatusFor("unassigned", "assigned")).toBeNull();
+    expect(lookupStatusFor(undefined, "completed", { hasWorkEvidence: false })).toBeNull();
+    expect(lookupStatusFor("unassigned", "assigned", { hasWorkEvidence: false })).toBeNull();
+  });
+
+  it("never overwrites a status recorded in the app, even with evidence", () => {
+    const ev = { hasWorkEvidence: true };
+    expect(lookupStatusFor("assigned", "completed", ev)).toBeNull();
+    expect(lookupStatusFor("assigned", "unassigned", ev)).toBeNull();
+    expect(lookupStatusFor("completed", "unassigned", ev)).toBeNull();
+    expect(lookupStatusFor("completed", "problematic", ev)).toBeNull();
+    expect(lookupStatusFor("problematic", "completed", ev)).toBeNull();
+    expect(lookupStatusFor("access_denied", "completed", ev)).toBeNull();
   });
 
   it("returns null for blank or unknown file values, whatever the current status", () => {
@@ -59,12 +78,39 @@ describe("lookupStatusFor", () => {
   });
 
   it("normalises the file value before applying it", () => {
-    expect(lookupStatusFor("unassigned", "Complete")).toBe("completed");
-    expect(lookupStatusFor(undefined, " COMPLETED ")).toBe("completed");
+    expect(lookupStatusFor("unassigned", "Complete", { hasWorkEvidence: true })).toBe("completed");
+    expect(lookupStatusFor(undefined, " COMPLETED ", { hasWorkEvidence: true })).toBe("completed");
   });
 
   it("file 'unassigned' over an unassigned DT returns 'unassigned' (harmless rewrite)", () => {
     expect(lookupStatusFor("unassigned", "unassigned")).toBe("unassigned");
     expect(lookupStatusFor(undefined, "unassigned")).toBe("unassigned");
+  });
+});
+
+describe("buildWorkEvidenceSet", () => {
+  const dt = (id: string, o: any = {}): any => ({ id: `d-${id}`, dt_id: id, feeder_id: "F1", dt_name: `DT ${id}`, dt_type: null, status: "unassigned", status_note: null, ...o });
+  const feeder = { id: "f-F1", feeder_id: "F1", feeder_name: "Feeder F1", area: null, feeder_type: null, est_customer_points: null, start_date: null, locked: false } as any;
+  const model = () =>
+    buildModel({
+      feeders: [feeder],
+      dts: [
+        dt("D1"), // no evidence at all
+        dt("D2", { workers: [{ username: "ada", first: null, last: null, source: "customer" }] }),
+        dt("D3"),
+        dt("D4"),
+      ],
+      enumerators: [{ id: "e1", username: "ada", full_name: "Ada", phone: null, supervisor: null, active: true } as any],
+      allocations: [{ id: "D3-e1", dt_id: "D3", enumerator_id: "e1", allocated_by: null, allocated_on: "2026-10-01", due_date: null, notes: null, status: "cancelled", completed_on: null } as any],
+      submissions: [{ id: "s1", username: "ada", feeder_id: "F1", dt_id: "D4", captured_at: "2026-10-13T12:00:00", day: "2026-10-13", count: 2 } as any],
+      vehicles: [], trips: [],
+    });
+
+  it("finds evidence from a workers record, any allocation record, or a capture submission — and nothing for a DT with none of them", () => {
+    const ev = buildWorkEvidenceSet(model());
+    expect(ev.has("D1")).toBe(false); // unassigned, never worked on: the guarded case
+    expect(ev.has("D2")).toBe(true); // workers record
+    expect(ev.has("D3")).toBe(true); // allocation record, even though cancelled
+    expect(ev.has("D4")).toBe(true); // capture submission
   });
 });

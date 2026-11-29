@@ -57,13 +57,64 @@ export function appearedList(acc: AppearedAcc): AppearedDt[] {
 export type AppearedMatchCapturer = { username: string; fullName: string | null; enumeratorId: string | null; count: number; first: string | null; last: string | null };
 export type AppearedMatch = { dt: DT; total: number; capturers: AppearedMatchCapturer[] };
 
+/** A DT on the chosen feeder whose DT ID never appears in the uploaded file — nothing captured on it yet. */
+export type MissingDt = { dt: DT };
+export type MissingByStatus = { unassigned: number; assigned: number; completed: number; other: number };
+
+/**
+ * Every DT on one feeder whose DT ID (normalised with the same keyOf as the appeared scan,
+ * so `="509201003401"` in the file still matches) does not appear anywhere in the accumulated file
+ * rows — no date filter, the whole file. Sorted by DT name. Grouped by the DT's LIVE status in the
+ * app, never the lookup file's STATUS column. This is reference only: it never changes a status.
+ */
+export function findMissingDts(m: Model, feederId: string, acc: AppearedAcc): MissingDt[] {
+  const missing: MissingDt[] = [];
+  for (const d of m.dts) {
+    if (d.feeder_id !== feederId) continue;
+    if (acc.has(keyOf(d.dt_id))) continue;
+    missing.push({ dt: d });
+  }
+  missing.sort((a, b) => (a.dt.dt_name ?? a.dt.dt_id).localeCompare(b.dt.dt_name ?? b.dt.dt_id));
+  return missing;
+}
+
+export function countMissingByStatus(missing: MissingDt[]): MissingByStatus {
+  const c: MissingByStatus = { unassigned: 0, assigned: 0, completed: 0, other: 0 };
+  for (const x of missing) {
+    if (x.dt.status === "unassigned") c.unassigned++;
+    else if (x.dt.status === "assigned") c.assigned++;
+    else if (x.dt.status === "completed") c.completed++;
+    else c.other++;
+  }
+  return c;
+}
+
+const csvCell = (v: string | number | null | undefined) => {
+  const s = v == null ? "" : String(v);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+
+/** The missing list as a CSV download (DT ID, DT name, type, status, longitude, latitude, feeder). */
+export function missingDtsCsv(missing: MissingDt[]): string {
+  const lines = ["DT ID,DT name,DT type,Status,Longitude,Latitude,Feeder"];
+  for (const x of missing) {
+    const d = x.dt;
+    lines.push([d.dt_id, d.dt_name ?? "", d.dt_type ?? "", d.status, d.lng ?? "", d.lat ?? "", d.feeder_id].map(csvCell).join(","));
+  }
+  return lines.join("\n") + "\n";
+}
+
 /**
  * Matches the accumulated DTs against the model for one feeder.
  * - `matches`: DTs on this feeder that are still Unassigned (the ones the dialog lists).
  * - `appearedOnFeeder`: accumulated DTs that exist in the lookup on this feeder, any status.
  * - `appearedElsewhere`: accumulated DTs whose DT is on another feeder, or not in the lookup at all.
+ * - `missing`: DTs on this feeder that never appear in the file at all (any live status) — nothing
+ *   captured on them yet. An unassigned DT that DOES appear is in `matches`, never in `missing`.
+ * - `totalOnFeeder`: every DT on this feeder in the app's live model.
+ * - `missingByStatus`: the missing DTs grouped by their LIVE status in the app.
  */
-export function matchAppeared(m: Model, feederId: string, acc: AppearedAcc): { matches: AppearedMatch[]; appearedOnFeeder: number; appearedElsewhere: number } {
+export function matchAppeared(m: Model, feederId: string, acc: AppearedAcc): { matches: AppearedMatch[]; appearedOnFeeder: number; appearedElsewhere: number; missing: MissingDt[]; totalOnFeeder: number; missingByStatus: MissingByStatus } {
   const byNorm = new Map<string, DT>();
   for (const d of m.dts) if (!byNorm.has(keyOf(d.dt_id))) byNorm.set(keyOf(d.dt_id), d);
   const matches: AppearedMatch[] = [];
@@ -85,7 +136,15 @@ export function matchAppeared(m: Model, feederId: string, acc: AppearedAcc): { m
     });
   }
   matches.sort((a, b) => (a.dt.dt_name ?? a.dt.dt_id).localeCompare(b.dt.dt_name ?? b.dt.dt_id));
-  return { matches, appearedOnFeeder, appearedElsewhere };
+  const missing = findMissingDts(m, feederId, acc);
+  return {
+    matches,
+    appearedOnFeeder,
+    appearedElsewhere,
+    missing,
+    totalOnFeeder: m.dts.filter((d) => d.feeder_id === feederId).length,
+    missingByStatus: countMissingByStatus(missing),
+  };
 }
 
 const NOTE_AWAITING = "Self-assigned: captured on this DT before it was assigned on the app. Awaiting authorization.";

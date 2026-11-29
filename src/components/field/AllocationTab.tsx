@@ -123,15 +123,17 @@ export function AllocationTab({ m, isAdmin = false }: { m: Model; isAdmin?: bool
     refresh();
   }
 
-  /** Completes many DTs at once: closes their active allocations and marks the DTs completed. */
+  /** Completes many DTs at once: closes their active allocations and marks the DTs completed. DTs with no holder or capture on record are skipped by completeDts — see the guard there. */
   async function bulkComplete(list: DT[]) {
     if (!list.some((d) => d.status !== "completed")) return toast.message("Those DTs are already completed");
     setBulkBusy(true);
-    let n = 0;
-    try { n = await completeDts(m, list); } catch (e: any) { setBulkBusy(false); return toast.error(e.message); }
+    let res: { completed: number; skipped: number };
+    try { res = await completeDts(m, list); } catch (e: any) { setBulkBusy(false); return toast.error(e.message); }
     setSel(new Set());
     setBulkBusy(false);
-    toast.success(`${n} DT${n > 1 ? "s" : ""} marked completed`);
+    toast.success(`${res.completed} DT${res.completed !== 1 ? "s" : ""} marked completed`, {
+      description: res.skipped ? `${res.skipped} DT${res.skipped !== 1 ? "s" : ""} skipped — no holder or capture on record, so they were left as they were.` : undefined,
+    });
     refresh();
   }
 

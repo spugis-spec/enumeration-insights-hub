@@ -38,7 +38,7 @@ import {
   type SnapshotMeta,
 } from "@/lib/field/dataTools";
 import { coordsFromRows, withLookupCoords } from "@/lib/dtCoords";
-import { lookupStatusFor } from "@/lib/field/lookupStatus";
+import { buildWorkEvidenceSet, lookupStatusFor, normaliseLookupStatus } from "@/lib/field/lookupStatus";
 import { Button } from "@/components/ui/button";
 import { Section } from "./common";
 import { ConfirmDialog, type ConfirmReq } from "./ConfirmDialog";
@@ -319,11 +319,24 @@ export function UploadsTab({ m, goTo }: { m: Model; goTo?: (tab: string) => void
         const { rows: dtRows, attached } = withLookupCoords([...dts.values()], coords);
         // The file's STATUS column is imported for DTs that are new or still unassigned in the
         // app. A status recorded in the app itself (assigned / completed / problematic) is
-        // never overwritten by the lookup file — see lookupStatusFor.
+        // never overwritten by the lookup file — see lookupStatusFor. And a file STATUS of
+        // "completed" or "assigned" is only applied when the app already has evidence somebody
+        // worked on that DT (an allocation, a workers record, or a capture submission). Without
+        // that evidence the DT stays unassigned and is listed below as ignored, so a mistaken
+        // "completed" in the file can never silently complete a DT nobody was assigned to.
+        // A DT saved with no status reads back as "unassigned" (the app's default for DTs).
+        const workedDts = buildWorkEvidenceSet(m);
         let statusesImported = 0;
+        const ignoredStatuses: { dt_id: string; dt_name: string | null; fileStatus: string }[] = [];
         const dtRowsFinal = dtRows.map((r) => {
-          const st = lookupStatusFor(m.dtById.get(r.dt_id)?.status, statusByDt.get(r.dt_id));
-          if (!st) return r;
+          const current = m.dtById.get(r.dt_id)?.status;
+          const st = lookupStatusFor(current, statusByDt.get(r.dt_id), { hasWorkEvidence: workedDts.has(r.dt_id) });
+          if (!st) {
+            const fromFile = normaliseLookupStatus(statusByDt.get(r.dt_id));
+            if ((fromFile === "completed" || fromFile === "assigned") && (current == null || current === "" || current === "unassigned"))
+              ignoredStatuses.push({ dt_id: r.dt_id, dt_name: r.dt_name ?? m.dtById.get(r.dt_id)?.dt_name ?? null, fileStatus: fromFile });
+            return r;
+          }
           statusesImported++;
           return { ...r, status: st };
         });
@@ -339,9 +352,15 @@ export function UploadsTab({ m, goTo }: { m: Model; goTo?: (tab: string) => void
           (r) => r.dt_id,
           (d, t) => p("Saving DTs", d, t),
         );
+        const ignoredIds = ignoredStatuses.slice(0, 10).map((x) => x.dt_id).join(", ");
+        const ignoredNote =
+          ignoredStatuses.length > 0
+            ? `${ignoredStatuses.length} file "completed"/"assigned" left unassigned — no holder or capture on record: ${ignoredIds}${ignoredStatuses.length > 10 ? ` (+${ignoredStatuses.length - 10} more)` : ""}. Review them in DT Allocation.`
+            : null;
         const noteParts = [
           attached && `${attached} with coordinates`,
           statusesImported && `${statusesImported} statuses imported`,
+          ignoredNote,
         ].filter(Boolean);
         await logUpload({
           kind: "lookup",
@@ -359,6 +378,11 @@ export function UploadsTab({ m, goTo }: { m: Model; goTo?: (tab: string) => void
         const notes = [
           attached && `${attached} DT${attached > 1 ? "s" : ""} saved with coordinates`,
           statusesImported && `${statusesImported} DT status${statusesImported > 1 ? "es" : ""} imported`,
+          ignoredStatuses.length > 0 &&
+            `${ignoredStatuses.length} DT${ignoredStatuses.length > 1 ? "s" : ""} in the file said ${ignoredStatuses.some((x) => x.fileStatus === "completed") ? "completed" : "assigned"} but ${ignoredStatuses.length > 1 ? "have" : "has"} no holder or capture on record — left unassigned: ${ignoredStatuses
+              .slice(0, 10)
+              .map((x) => (x.dt_name ? `${x.dt_name} (${x.dt_id})` : x.dt_id))
+              .join(", ")}${ignoredStatuses.length > 10 ? ` (+${ignoredStatuses.length - 10} more)` : ""}`,
           dup && `${dup} duplicate DT ID row${dup > 1 ? "s" : ""} merged`,
           noDtId && `${noDtId} row${noDtId > 1 ? "s" : ""} skipped (no DT_ID)`,
           noFeeder && `${noFeeder} row${noFeeder > 1 ? "s" : ""} skipped (no feeder)`,
@@ -839,7 +863,11 @@ export function UploadsTab({ m, goTo }: { m: Model; goTo?: (tab: string) => void
           optional <b>LONGITUDE, LATITUDE</b> — kept on each DT and used by the GIS Map to place
           the unassigned DTs — and optional <b>STATUS</b>, imported for DTs that are new or
           currently unassigned; a status already recorded in the app (assigned, completed,
-          problematic) is never overwritten by the file. A
+          problematic) is never overwritten by the file. A file STATUS of <b>completed</b> or{" "}
+          <b>assigned</b> is only applied when the app already has evidence somebody worked on
+          that DT (an allocation, a workers record, or a capture) — without it the DT stays
+          unassigned and the upload says so, so a mistaken "completed" in the file can never
+          complete a DT nobody worked on. A
           feeder can be written once with its DTs listed under it (blank feeder cells are filled
           down). Existing allocations are kept. Now: {m.feeders.length} feeders,{" "}
           {m.dts.length} DTs.
