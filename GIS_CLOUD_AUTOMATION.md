@@ -1,23 +1,38 @@
 # GISCloud automation
 
-Pull layers straight from GISCloud into the Data Upload tab — no API key needed.
+Pull layers straight from GISCloud into the Dashboard's Data Upload — no API key needed.
 
 The GISCloud admin will not issue an API key, so this drives the real viewer
 (`https://viewer.giscloud.com/`) with **Playwright** (a real Chromium browser)
 instead of the REST API. It logs in with the details you type in, opens each
-project under **Maps shared with me**, exports the layer you named, and
-attaches the download to Data Uploads so you can process it in the merged
-feeder tool right away.
+project under **Maps shared with me**, exports the layer you named, and puts
+the download straight into the Dashboard's **Upload Data Files** boxes — so
+you can open the **Merge Feeders tool** in that same card and continue with
+report generation, without switching sections.
+
+## Where it lives (v2)
+
+**Dashboard → Data Upload** — the section **"GISCloud automation — Dashboard
+Data Upload"** sits on the Dashboard page itself (`/`, `src/routes/index.tsx`),
+directly above the legacy Dashboard iframe. Below it, in the same view, are
+the **Upload Data Files** boxes and the **🧩 Merge Feeders tool** button.
+
+It used to live in Field Manager → Data Upload (v1). It moved in v2 because
+that is where the Merge Tool is. Field Manager now only shows a short notice
+("GISCloud automation has moved") linking back to the Dashboard.
 
 ## What was added
 
 | File | What it does |
 |---|---|
-| `src/components/field/GisCloudSection.tsx` | The new **"5. GISCloud automation"** section in the Data Upload tab (`UploadsTab`). Login fields, job list, Run / Test login buttons, live progress, run log, attached-files list. |
-| `src/lib/giscloud.ts` | Shared types, default jobs, `{Project}-{Layer}-{YYYYMMDD-HHmm}.{ext}` filenames, mock CSVs, localStorage persistence, and the browser file store (IndexedDB, in-memory fallback). |
-| `server/giscloud/runner.mjs` | Standalone Node + Playwright server (default `http://localhost:8787`). Endpoints: `GET /health`, `POST /api/giscloud/run`, `GET /api/giscloud/runs/:id`, `GET /api/giscloud/downloads`, `GET /api/giscloud/downloads/:filename`. |
-| `src/components/field/UploadsTab.tsx` | Renders the section; Upload history now knows the `giscloud` kind ("GISCloud export"). |
-| `package.json` | `playwright` dependency + `giscloud` / `giscloud:install` scripts. |
+| `src/routes/index.tsx` | Dashboard page: renders `GisCloudSection` above the legacy Dashboard iframe (`id="dashboard-iframe"`), with the flow explained underneath. |
+| `src/components/field/GisCloudSection.tsx` | The section itself (reused from v1): login fields, job list, Run / Test login buttons, live progress, run log, attached-files list. Now also posts CSV downloads into the Dashboard iframe and has a real runner check (see below). |
+| `src/lib/giscloud.ts` | Shared types, default jobs, `<source>-<format>-<YYYYMMDD-HHmm>.zip` filenames (one timestamp per run), mock zips, localStorage persistence, browser file store (IndexedDB), Dashboard slot mapping (`dashboardSlotForJob`), Download All helpers and the iframe postMessage helpers (`sendGisCloudFileToDashboard`, `openDashboardMergeTool`). |
+| `public/legacy/index.html` | "GISCloud automation bridge": a `postMessage` listener (same origin only) that feeds a posted file into an Upload Data Files box through the exact `DataTransfer` + `handleFileUpload()` path the Merge Feeders tool uses, and opens the Merge Feeders tool on request. |
+| `server/giscloud/runner.mjs` | Standalone Node + Playwright server (default `http://localhost:8787`, binds `127.0.0.1` only). Endpoints: `GET /health`, `POST /api/giscloud/run`, `GET /api/giscloud/runs/:id`, `GET /api/giscloud/downloads`, `GET /api/giscloud/downloads/:filename`. |
+| `src/components/field/UploadsTab.tsx` | The section was removed from here; a "moved to Dashboard" notice links to `/`. Upload history still knows the `giscloud` kind ("GISCloud export"). |
+| `package.json` | `playwright` dependency, `concurrently` devDependency, scripts `giscloud`, `giscloud:install`, `dev:giscloud` (starts runner + app together). |
+| `start-giscloud.bat` / `start-all.bat` | Windows one-click starters (see below). |
 
 ## Setup (once)
 
@@ -26,54 +41,167 @@ npm install
 npm run giscloud:install   # downloads Chromium for Playwright (once)
 ```
 
-## How to run
+## How to run — Windows two-terminal checklist
 
-1. Start the runner (keep this terminal open):
-   ```sh
-   npm run giscloud
-   # GISCloud runner listening on http://localhost:8787
-   ```
-2. Start the app as usual (`npm run dev`) and open the Field Manager →
-   **Data Upload** tab → section **5. GISCloud automation**.
-3. The section shows **Runner online** when it can reach the runner. If it
-   says **Runner offline**, start the runner (step 1) and press **Check runner**.
-4. Enter your GISCloud email + password, check the jobs, press
+The runner is a **separate program**. Installing Chromium (`npm run
+giscloud:install`) does **not** start it, and starting the app does **not**
+start it either. You need two terminals, both in the app folder
+(`enumeration-insights-hub`):
+
+**Terminal 1 — the runner (keep this window open):**
+```sh
+npm run giscloud
+```
+Success looks like:
+```
+GISCloud runner listening on http://localhost:8787
+Downloads folder: ...\server\giscloud\downloads
+Health check: http://localhost:8787/health
+```
+
+**Terminal 2 — the app:**
+```sh
+npm run dev
+```
+
+**One-command alternative:** `npm run dev:giscloud` starts both together
+(runner + app) in one terminal. Or, on Windows, double-click
+`start-all.bat` in the app folder — it opens the runner in a new window
+and starts the app in the current one. (`start-giscloud.bat` starts just
+the runner.)
+
+Then:
+1. Open the **Dashboard** (the home page) — the **GISCloud automation**
+   section is at the top, above the Upload Data Files card.
+2. It should say **Runner online** (green). If it says **Runner offline**,
+   Terminal 1 is the problem — see Troubleshooting below.
+3. Enter your GISCloud email + password, check the jobs, press
    **Run automation**.
 
 Downloads land in `server/giscloud/downloads/` (plus any per-job output
-sub-folder) and are attached to the app automatically.
+sub-folder) and are attached to the Dashboard automatically.
 
 ## Configuring jobs
 
 Each job is one layer export (GISCloud only exports one layer at a time, so
-jobs run **sequentially**):
+jobs run **sequentially**). The 5 jobs below are pre-filled — they are the
+exact jobs Immanuel supplied on 2026-11-29, all CSV, all to the runner's
+downloads folder (blank output folder):
+
+| # | Project | Layer | Dashboard box |
+|---|---|---|---|
+| 1 | AEDC Feeder Asset Registration | Distribution Substation | DT / Substation |
+| 2 | AEDC Feeder Asset Registration | HT Pole | HT Pole |
+| 3 | AEDC Customer Enumeration Map | customer_enumeration | Customer Enumeration |
+| 4 | AEDC Customer Enumeration Map | LT Pole | LT Pole |
+| 5 | AEDC Customer Enumeration Map | Issue Log | Issue Log |
+
+There is deliberately **no** "AEDC Feeder Asset Registration / Issue Log"
+job — Immanuel's list has Issue Log only under the Enumeration Map.
 
 - **Project** — the exact project name under Maps shared with me.
-  Pre-filled: `AEDC Feeder Asset Registration` and
-  `AEDC Customer Enumeration Map`.
-- **Layer** — the exact layer name in that project, e.g. `Issue Log`.
-  (The second pre-filled job has an empty layer — fill it in before running.)
+- **Layer** — the exact layer name in that project.
 - **File type** — CSV (default), SHP, KML, GPX or DXF.
+- **Dashboard box** — which Dashboard "Upload Data Files" box the file goes
+  into: DT / Substation, HT Pole, LT Pole, Customer Enumeration, or Issue
+  Log, as in the table above. Only **CSV** files can go into the boxes
+  (they are parsed with SheetJS); SHP/KML/GPX/DXF exports are still
+  downloaded and listed in the section, but cannot be put in a box —
+  download them from the list instead.
 - **Output folder** — optional sub-folder under the runner's downloads
   folder. Leave blank for the downloads root.
+
+## Live-tested flow (2026-11-29)
+
+Verified in a real browser with Immanuel's saved GISCloud login (account
+shown as "GIS Supervisor", no one-time code). No data was changed.
+
+1. Log in at `https://viewer.giscloud.com/` — labels "Username or
+   email" and "Password", blue "Login" button. After login the heading is
+   "What can I do for you, GIS?".
+2. Click **Maps Shared With Me** in the header (All Maps / My Maps /
+   Maps Shared With Me / Public Maps). The shared list showed 5 maps,
+   including both projects, owner Uche_Anyalewechi:
+   `AEDC Feeder Asset Registration` and `AEDC Customer Enumeration Map`.
+3. All 5 layers were found with exactly the names in the table above.
+4. In a project, select the layer in the left-sidebar **Layer List**,
+   click the top toolbar **Export Layer**, and in the Export dialog
+   ("Layer(s) chosen for export: …", "1. Select output format:")
+   choose **CSV**. The dialog then shows "2. Download file..." with a
+   link like `issue_log-csv.zip, 276 kB` — clicking it downloads the
+   file. Tested live for Issue Log in AEDC Feeder Asset Registration:
+   277 KB downloaded.
+5. **Cookie banner:** the banner covered the download link on the first
+   attempt, so the click was blocked until **Accept cookies** was
+   clicked. The runner now accepts/dismisses the banner (best-effort —
+   it never fails the run if there is no banner) before clicking the
+   download link, and retries once if the first click still produces
+   no download.
 
 Jobs, the GISCloud URL and the runner URL are saved in the browser's
 localStorage. Add / edit / remove jobs with the buttons in the section.
 
-Files are named `{Project}-{Layer}-{YYYYMMDD-HHmm}.{ext}`, e.g.
-`AEDC-Feeder-Asset-Registration-Issue-Log-20261129-1031.csv`.
+### File names — `<source>-csv-<YYYYMMDD-HHmm>.zip` (v4)
+
+GISCloud returns a **zip even for a CSV export** (live: `issue_log-csv.zip,
+276 kB`), so the runner saves the download as a zip with the date and
+time at the end — never as `.csv`, which would lie about the contents.
+The name uses the layer's source name (lowercase, underscores), exactly
+like the names on Immanuel's own exports:
+
+| Job | File name (run at 29 Nov 2026, 15:31) |
+|---|---|
+| Distribution Substation | `distribution_substation-csv-20261129-1531.zip` |
+| HT Pole | `ht_pole-csv-20261129-1531.zip` |
+| customer_enumeration | `customer_enumeration-csv-20261129-1531.zip` |
+| LT Pole | `lt_pole-csv-20261129-1531.zip` |
+| Issue Log | `issue_log-csv-20261129-1531.zip` |
+
+All files from **one run share the same timestamp** (one run timestamp,
+not a different minute per file), so the 5 zips sort together. Inside
+each zip is the CSV (e.g. `issue_log.csv`) — that is what goes into the
+Dashboard upload boxes. For other formats the pattern is the same:
+`<source>-<format>-<timestamp>.zip` (e.g. `issue_log-shp-20261129-1531.zip`).
+If two jobs ever have the same layer source (e.g. "Issue Log" in two
+projects), the project slug is added as a prefix
+(`aedc-feeder-asset-registration-issue_log-csv-…zip`) so nothing is
+overwritten. Mock mode generates real zips in the same format.
 
 ## Buttons
 
-- **Run automation (N jobs)** — logs in once, then runs every job in order.
-  Per-job status: Queued → Logging in → Opening project → Finding layer →
-  Exporting → Downloaded / Failed (with the reason). A failed job does not
-  stop the others.
+- **Run automation (N jobs)** — checks the runner first (see below), logs
+  in once, then runs every job in order. Per-job status: Queued → Logging
+  in → Opening project → Finding layer → Exporting → Downloaded / Failed
+  (with the reason). A failed job does not stop the others.
 - **Test login only** — logs in and reports success/failure without opening
-  any project. Use this first with new credentials.
-- **Check runner** — re-checks whether the local runner is reachable.
+  any project. Use this first with new credentials. It also checks the
+  runner first and tells you plainly if the runner is not running.
+- **Check runner** — re-checks whether the local runner is reachable and
+  **always reports the result**: while checking it says "Checking runner…",
+  then a green/red message — "Runner online at http://localhost:8787
+  (Playwright ready)" or "Could not reach the GISCloud runner at
+  http://localhost:8787/health … Runner is not running. Open a second
+  terminal, run `npm run giscloud`, keep it open, then try again."
 - **Show the browser window (headed)** — runs Chromium visibly, for debugging
   a failing step. Off by default.
+- **Open Merge Feeders tool** (in the attached-files list) — opens the Merge
+  Feeders tool in the Dashboard card below and scrolls to it.
+- **Send to Dashboard** (next to each attached file) — re-sends that file
+  into its Dashboard upload box (useful if the Dashboard was reloaded
+  after the run).
+- **Download All (N zips)** (in the attached-files list, when there are 2+
+  files) — downloads all the zips at once to **one folder you pick once**,
+  with no save prompt per file. In Chrome/Edge it uses the folder picker:
+  click Download All, choose the folder, and every zip is written there
+  ("All 5 zips saved to \<folder name\>"). It only downloads files
+  already downloaded in this run — it never re-runs the GISCloud export.
+  The section shows the last folder you chose (name only — browsers never
+  reveal the full path) and the runner's downloads folder. In browsers
+  without a folder picker (Firefox/Safari), Download All saves each file
+  in turn to the default Downloads folder instead — to avoid a prompt per
+  file there, turn off "Ask where to save each file before downloading"
+  in Chrome Settings > Downloads. The runner's own copy always stays in
+  `server/giscloud/downloads/` (plus any per-job sub-folder).
 
 ## Mock / Dry-run mode (test without credentials)
 
@@ -85,35 +213,40 @@ generates sample CSVs instead of logging in:
 - If the runner is *not* running, the mock runs in the browser instead, so
   you can still test the job list, progress display and the attach flow.
 
-Either way, mock files appear in **GISCloud downloads attached to Data
-Uploads** and in **Upload history** (Source: GISCloud), exactly like real
-ones. Mock files are clearly sample data — do not use them for real reports.
+Either way, mock files appear in **GISCloud downloads attached** and in
+**Upload history** (Source: GISCloud), and — in Mock mode — are also sent
+into the Dashboard upload boxes below, exactly like real ones. Mock files
+are clearly sample data — do not use them for real reports.
 
-## How a download is attached to Data Uploads
+## How a download is attached to the Dashboard
 
-The Field Manager does **not** store uploaded file bytes anywhere: manual
-uploads are parsed in the browser and their rows are saved into Firestore
-collections, while the `uploads` collection only keeps a summary log
-(filename, rows read, saved counts). GISCloud downloads follow the same
-pattern, so they show up in the same place:
+The Dashboard's upload store is **not** Firestore. The Dashboard is the
+legacy page (`public/legacy/index.html`) inside an iframe, and its Upload
+Data Files boxes keep the parsed rows in memory in `uploadedData` — that is
+what the Merge Feeders tool and Generate Report read. The Field Manager's
+`uploads` collection is only a summary log. So a download is attached in
+three places:
 
 1. The runner saves the file to `server/giscloud/downloads/`.
 2. The UI fetches it from the runner and keeps a copy in the browser
    (IndexedDB store `eih-giscloud`, files up to 10 MB; larger files stay
-   on the runner only).
-3. The UI writes a summary with `logUpload({ kind: "giscloud", ... })`, so
-   the file appears in the **Upload history** table with type
-   "GISCloud export" and the note
+   on the runner only), and writes a summary with
+   `logUpload({ kind: "giscloud", ... })`, so it appears in Upload history
+   with type "GISCloud export" and the note
    `GISCloud · <project> · <layer> · <format>`.
-4. It also appears in the section's own **GISCloud downloads attached**
-   list, with a **Download** button.
+3. **The Dashboard box (the important one):** the UI posts the CSV into the
+   Dashboard iframe (`postMessage`, same origin only). The bridge in
+   `legacy/index.html` builds a `File` from it and calls
+   `handleFileUpload(input, slot)` — the exact path the Merge Feeders
+   tool's Step 5 uses — so the file lands in the right Upload Data Files
+   box and the zone shows "✓ filename · N rows". The section then shows
+   "✓ In Dashboard → Issue Log box (3 rows)" next to the file. If the
+   Dashboard was reloaded, use **Send to Dashboard** to re-send it.
 
-To process a downloaded file in the **merged feeder tool**: download it from
-that list (or take it from the runner's downloads folder) and attach it in
-the Dashboard's Merge Feeders tool, the same way you attach any file today.
-The Merge Feeders tool lives in the legacy Dashboard iframe and takes files
-through its own file picker, so the GISCloud section cannot push a file
-into it directly.
+From there: click **🧩 Merge Feeders tool** in the Upload Data Files card
+(or **Open Merge Feeders tool** in the GISCloud section), process the
+zips/files as usual, and generate the report — all on the Dashboard, no
+section switch.
 
 ## Security
 
@@ -132,46 +265,19 @@ into it directly.
 
 ## Troubleshooting
 
-**"Runner offline — start it with npm run giscloud"**
-The UI cannot reach `http://localhost:8787`. Start the runner in a
-terminal (`npm run giscloud`) and press **Check runner**. If the app runs
-on another machine, set the Runner URL to that machine instead.
-
-**"Playwright is not installed" / runner health says Playwright: false**
-Run `npm install` and then `npm run giscloud:install`.
-
-**"Login failed: GISCloud rejected the email/password"**
-Check the email/password (try logging in manually in a browser first).
-If GISCloud asks for a captcha or two-factor code, the automation cannot
-pass it — log in manually once in the headed browser
-(tick **Show the browser window**) and try again.
-
-**"Project not found" / "Layer not found"**
-The names must match *exactly* — including capitals and spaces — what you
-see under Maps shared with me / in the layer list. Copy-paste them from
-the viewer. A project shared with you but not under "Maps shared with me"
-will not be found.
-
-**"Export timed out: no download started within 2 minutes"**
-The layer may be large and still generating in GISCloud. Try again, or
-export it manually once to check how long it takes. Very large layers can
-also exceed the browser file-store limit — the file is still in the
-runner's downloads folder and in Upload history.
-
-**The viewer changed (selectors)**
-The viewer is a single-page app and GISCloud changes its markup from time
-to time. If a step fails with "Could not find … on the GISCloud page",
-open the viewer in a normal browser, right-click the field/button that
-failed, Inspect it, and update the matching list in
-`server/giscloud/runner.mjs` (`SELECTORS` near the top of the file):
-`email` / `password` / `submit` (login), `sharedWithMe` (the shared-maps
-list), `search` (the project search box), `exportButton`. Then restart the
-runner. Running headed (**Show the browser window**) lets you watch
-exactly which step the browser gets stuck on.
-
-**A job fails but the others still run**
-That is by design — one bad project/layer name does not abort the run.
-Fix the job and run again; only the failed jobs need re-running.
+| Problem | Cause / fix |
+|---|---|
+| **"Could not reach the GISCloud runner" / "Runner is not running" when clicking Test login only or Run automation** | The runner is not started. `npm run giscloud:install` only downloads Chromium — it does **not** start the runner, and `npm run dev` does not start it either. Open a second terminal in the app folder and run `npm run giscloud`, keep it open, and check Terminal 1 says `GISCloud runner listening on http://localhost:8787`. Then press **Check runner** — it must say "Runner online". Or use `npm run dev:giscloud` / `start-all.bat` to start both at once. |
+| **Check runner "does nothing"** | Fixed in v2: it now shows "Checking runner…" and then a success/error message with the exact URL tried. If you still see nothing, you are on the v1 build — use the v2 zip. |
+| **Runner starts then exits / port in use** | Another copy is already running, or port 8787 is taken. Look at Terminal 1's output. To use another port: `GIS_PORT=8790 npm run giscloud` and set the Runner URL in the section to `http://localhost:8790`. |
+| **"Playwright is not installed" / runner health says Playwright: false** | Run `npm install` and then `npm run giscloud:install`. |
+| **"Login failed: GISCloud rejected the email/password"** | Check the email/password (try logging in manually in a browser first). If GISCloud asks for a captcha or two-factor code, the automation cannot pass it — log in manually once in the headed browser (tick **Show the browser window**) and try again. |
+| **"Project not found" / "Layer not found"** | The names must match *exactly* — including capitals and spaces — what you see under Maps shared with me / in the layer list. Copy-paste them from the viewer. A project shared with you but not under "Maps shared with me" will not be found. |
+| **"Export timed out: no download started within 2 minutes"** | The layer may be large and still generating in GISCloud. Try again, or export it manually once to check how long it takes. Very large layers can also exceed the browser file-store limit — the file is still in the runner's downloads folder and in Upload history. |
+| **Download link does not respond / click seems blocked in the Export dialog** | The cookie banner can cover the download link (seen live on 2026-11-29). The runner now clicks "Accept cookies" before the download and retries once. If it still happens, run headed (**Show the browser window**) and click "Accept cookies" yourself, then re-run. |
+| **File is in the section's list but not in a Dashboard box** | Only CSV files go into the boxes. Check the status next to the file: if it says the file could not be put in the box, the reason is shown there. If the Dashboard iframe reloaded after the run, press **Send to Dashboard** next to the file. |
+| **The viewer changed (selectors)** | The viewer is a single-page app and GISCloud changes its markup from time to time. If a step fails with "Could not find … on the GISCloud page", open the viewer in a normal browser, right-click the field/button that failed, Inspect it, and update the matching list in `server/giscloud/runner.mjs` (`SELECTORS` near the top of the file): `email` / `password` / `submit` (login), `sharedWithMe` (the shared-maps list), `search` (the project search box), `exportButton`. Then restart the runner. Running headed (**Show the browser window**) lets you watch exactly which step the browser gets stuck on. |
+| **A job fails but the others still run** | That is by design — one bad project/layer name does not abort the run. Fix the job and run again; only the failed jobs need re-running. |
 
 **Run log**
 Every run keeps a full log (timestamps, per-job steps, errors). Use

@@ -42,7 +42,6 @@ import { lookupStatusFor } from "@/lib/field/lookupStatus";
 import { Button } from "@/components/ui/button";
 import { Section } from "./common";
 import { ConfirmDialog, type ConfirmReq } from "./ConfirmDialog";
-import { GisCloudSection } from "./GisCloudSection";
 
 /**
  * Reads the first sheet. Values come back RAW (not Excel's display text) and are turned into clean strings here.
@@ -908,7 +907,17 @@ export function UploadsTab({ m, goTo }: { m: Model; goTo?: (tab: string) => void
       )}
 
       <div className="md:col-span-2">
-        <GisCloudSection onUploadsChanged={loadUploads} />
+        <Section title="GISCloud automation — moved">
+          <p className="text-sm text-muted-foreground">
+            GISCloud automation now lives in the <b>Dashboard → Data Upload</b> section, right
+            above the Upload Data Files boxes and the Merge Feeders tool — so an export can go
+            straight into the report flow without switching sections.{" "}
+            <a className="font-bold underline" href="/">
+              Open the Dashboard
+            </a>
+            .
+          </p>
+        </Section>
       </div>
 
       <div className="md:col-span-2">

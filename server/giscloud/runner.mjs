@@ -51,8 +51,55 @@ const slugify = (v) =>
     .replace(/[^A-Za-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 80) || "item";
-const buildFilename = (job) =>
-  `${slugify(job.project)}-${slugify(job.layer)}-${stamp()}.${String(job.format ?? "CSV").toLowerCase()}`;
+/** Layer "source" name as GISCloud names it: "Issue Log" -> "issue_log". */
+const layerSource = (layer) =>
+  String(layer ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 80) || "layer";
+/**
+ * Zip name: `<source>-<format>-<YYYYMMDD-HHmm>.zip`, e.g.
+ * `issue_log-csv-20261129-1531.zip`. GISCloud returns a ZIP even for CSV
+ * (live test: "issue_log-csv.zip, 276 kB"), so the bytes must keep a .zip
+ * name — saving them as .csv would lie about the contents.
+ */
+const buildFilename = (job, runStamp) =>
+  `${layerSource(job.layer)}-${String(job.format ?? "CSV").toLowerCase()}-${runStamp}.zip`;
+/**
+ * Filenames for a whole run, sharing ONE timestamp so all 5 zips from one
+ * run sort together. If two jobs would collide (same layer source + format),
+ * all colliding files get the project slug as a prefix.
+ */
+const buildRunFilenames = (jobs, runStamp) => {
+  const counts = new Map();
+  for (const j of jobs) {
+    const k = `${layerSource(j.layer)}-${String(j.format ?? "CSV").toLowerCase()}`;
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  const out = {};
+  for (const j of jobs) {
+    const k = `${layerSource(j.layer)}-${String(j.format ?? "CSV").toLowerCase()}`;
+    const prefix = (counts.get(k) ?? 0) > 1 ? `${slugify(j.project).toLowerCase()}-` : "";
+    out[j.jobId] = `${prefix}${k}-${runStamp}.zip`;
+  }
+  return out;
+};
+/** Read the CSV text out of a GISCloud .zip (first .csv entry), for row counting. */
+async function extractCsvText(buffer) {
+  const { default: JSZip } = await import("jszip");
+  const zip = await JSZip.loadAsync(buffer);
+  const entry = Object.values(zip.files).find((f) => !f.dir && /\.csv$/i.test(f.name));
+  if (!entry) return null;
+  return entry.async("string");
+}
+async function makeMockZip(csvText, innerName) {
+  const { default: JSZip } = await import("jszip");
+  const zip = new JSZip();
+  zip.file(innerName, csvText);
+  return zip.generateAsync({ type: "nodebuffer" });
+}
 const safeFolder = (folder) =>
   String(folder ?? "")
     .split(/[\\/]+/)
@@ -93,6 +140,8 @@ function newRun(body) {
     state: "running",
     mode: body.mock ? "mock" : "live",
     testLoginOnly: !!body.testLoginOnly,
+    // One timestamp for the whole run — all files from one run share it.
+    runStamp: stamp(),
     startedAt: new Date().toISOString(),
     finishedAt: null,
     jobs: (body.jobs ?? []).map((j) => ({
@@ -129,8 +178,16 @@ function setJob(run, job, status, extra = {}) {
 /* GIS_CLOUD_AUTOMATION.md "Troubleshooting: the viewer changed".      */
 /* ------------------------------------------------------------------ */
 
+/* Live-tested against https://viewer.giscloud.com/ on 2026-11-29 (account
+ * "GIS Supervisor", both projects found under Maps Shared With Me, export
+ * of Issue Log to CSV downloaded as issue_log-csv.zip, 276 kB). First
+ * priority in each list is the label/text seen live; the rest are fallbacks
+ * in case GISCloud changes the markup. */
 const SELECTORS = {
+  // Login form labels, live: "Username or email" and "Password", blue "Login" button.
   email: [
+    'input[aria-label*="Username or email" i]',
+    'input[placeholder*="Username or email" i]',
     'input[type="email"]',
     'input[name="email"]',
     'input[name="username"]',
@@ -139,16 +196,37 @@ const SELECTORS = {
     'input[placeholder*="mail" i]',
     'input[placeholder*="user" i]',
   ],
-  password: ['input[type="password"]', 'input[name="password"]', 'input[autocomplete="current-password"]'],
+  password: [
+    'input[aria-label*="Password" i]',
+    'input[placeholder*="Password" i]',
+    'input[type="password"]',
+    'input[name="password"]',
+    'input[autocomplete="current-password"]',
+  ],
   submit: [
+    'button:has-text("Login")',
     'button[type="submit"]',
     'button:has-text("Log in")',
     'button:has-text("Sign in")',
-    'button:has-text("Login")',
   ],
-  sharedWithMe: [/shared with me/i, /shared/i],
-  search: ['input[placeholder*="Search" i]', 'input[type="search"]', 'input[placeholder*="search" i]'],
-  exportButton: [/export layer/i, /export/i],
+  // Header link, live: "Maps Shared With Me" (alongside All Maps / My Maps / Public Maps).
+  sharedWithMe: [/^maps shared with me$/i, /shared with me/i, /shared/i],
+  // Live: a "Search maps" box above the shared-maps list.
+  search: [
+    'input[placeholder*="Search maps" i]',
+    'input[placeholder*="Search" i]',
+    'input[type="search"]',
+    'input[placeholder*="search" i]',
+  ],
+  // Top toolbar button in an open project, live: "Export Layer".
+  exportButton: [/^export layer$/i, /export layer/i, /export/i],
+  // Cookie banner, live: an "Accept cookies" button that can cover the
+  // download link in the Export dialog. Best-effort only (see dismissCookieBanner).
+  cookieAccept: [/^accept cookies$/i, /^accept all$/i, /^accept$/i],
+  // Export dialog, live: heading "Export", "1. Select output format:"
+  // (ESRI ShapeFile, GeoJSON, MapInfo, KML, DXF, CSV, XLSX), then
+  // "2. Download file..." with a link like "issue_log-csv.zip, 276 kB".
+  downloadLink: [/-csv\.zip/i, /-csv/i, /download/i],
 };
 
 /** Fill the first selector in the list that exists and is visible. */
@@ -187,6 +265,54 @@ const textClick = (pattern) => (page) => page.getByText(pattern);
 const roleButton = (pattern) => (page) => page.getByRole("button", { name: pattern });
 const roleLink = (pattern) => (page) => page.getByRole("link", { name: pattern });
 
+/** Fill a textbox by its visible label first ("Username or email" /
+ * "Password" live), falling back to the CSS selectors in `selectors`. */
+async function fillByLabelOrSelector(page, labelPattern, selectors, value, label) {
+  const byLabel = page.getByLabel(labelPattern, { exact: false }).first();
+  try {
+    if ((await byLabel.count()) > 0 && (await byLabel.isVisible({ timeout: 2000 }).catch(() => false))) {
+      await byLabel.fill(value);
+      return "label";
+    }
+  } catch {
+    /* fall through to the CSS selectors */
+  }
+  return fillFirst(page, selectors, value, label);
+}
+
+/**
+ * Accept/dismiss the cookie banner if one is showing. Best-effort only:
+ * returns true when a banner button was clicked, false when there was no
+ * banner — never throws. Live: the banner covered the Export dialog's
+ * download link, so the first download click was blocked until "Accept
+ * cookies" was clicked.
+ */
+async function dismissCookieBanner(page) {
+  for (const pattern of SELECTORS.cookieAccept) {
+    try {
+      const btn = page.getByRole("button", { name: pattern }).first();
+      if ((await btn.count()) > 0 && (await btn.isVisible({ timeout: 1500 }).catch(() => false))) {
+        await btn.click();
+        await page.waitForTimeout(500);
+        return true;
+      }
+    } catch {
+      /* try the next pattern */
+    }
+  }
+  try {
+    const btn = page.getByText(/^accept cookies$/i).first();
+    if ((await btn.count()) > 0 && (await btn.isVisible({ timeout: 1000 }).catch(() => false))) {
+      await btn.click();
+      await page.waitForTimeout(500);
+      return true;
+    }
+  } catch {
+    /* no banner — fine */
+  }
+  return false;
+}
+
 /** Start listening for a download, run fn, and return the Download or null if none started. */
 async function downloadDuring(page, fn, timeoutMs = 120_000) {
   const waiting = page.waitForEvent("download", { timeout: timeoutMs }).catch(() => null);
@@ -199,7 +325,8 @@ async function downloadDuring(page, fn, timeoutMs = 120_000) {
 /* ------------------------------------------------------------------ */
 
 async function runMock(run, body) {
-  log(run, "Mock / dry-run mode — no browser, no GISCloud login. Generating sample CSVs.");
+  log(run, "Mock / dry-run mode — no browser, no GISCloud login. Generating sample zips.");
+  const filenames = buildRunFilenames(run.jobs, run.runStamp);
   for (const job of run.jobs) {
     setJob(run, job, "logging-in");
     log(run, `[${job.project} / ${job.layer}] mock: skipping login`);
@@ -209,12 +336,15 @@ async function runMock(run, body) {
     setJob(run, job, "finding-layer");
     await sleep(250);
     setJob(run, job, "exporting");
-    const filename = buildFilename(job);
+    const filename = filenames[job.jobId];
     const dir = path.join(OUTPUT_DIR, safeFolder(body.jobs.find((j) => (j.id ?? job.jobId) === job.jobId)?.outputFolder ?? ""));
     await fs.mkdir(dir, { recursive: true });
     const text = mockCsvForJob(job);
+    // A real .zip holding the CSV, like GISCloud returns — never CSV text
+    // in a file named .zip.
+    const zipBuffer = await makeMockZip(text, `${layerSource(job.layer)}.csv`);
     const filePath = path.join(dir, filename);
-    await fs.writeFile(filePath, text, "utf8");
+    await fs.writeFile(filePath, zipBuffer);
     const rows = countCsvRows(text);
     const stat = await fs.stat(filePath);
     run.files.push({ filename, size: stat.size, rows });
@@ -256,13 +386,19 @@ async function runLive(run, body) {
     if (firstJob) setJob(run, firstJob, "logging-in");
     log(run, `Opening ${baseUrl}`);
     await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
-    await fillFirst(page, SELECTORS.email, body.email, "email / username");
-    await fillFirst(page, SELECTORS.password, body.password, "password");
-    await clickFirst(page, SELECTORS.submit.map((s) => (p) => p.locator(s)), "Log in / Sign in");
+    // Live labels: "Username or email" textbox, "Password" textbox, blue "Login" button.
+    await fillByLabelOrSelector(page, /username or email/i, SELECTORS.email, body.email, "email / username");
+    await fillByLabelOrSelector(page, /^password$/i, SELECTORS.password, body.password, "password");
+    await clickFirst(
+      page,
+      [roleButton(/^login$/i), ...SELECTORS.submit.map((s) => (p) => p.locator(s))],
+      "Login",
+    );
     // Wait for the app shell OR a login error — whichever appears first.
+    // Live post-login heading: "What can I do for you, GIS?"
     const loginOutcome = await Promise.race([
       page
-        .waitForSelector("text=/Shared with me|My maps|Maps/i", { timeout: 30_000 })
+        .waitForSelector("text=/Shared with me|My maps|What can I do for you/i", { timeout: 30_000 })
         .then(() => "ok"),
       page
         .waitForSelector("text=/invalid credentials|incorrect password|login failed|wrong email or password/i", { timeout: 30_000 })
@@ -281,18 +417,21 @@ async function runLive(run, body) {
     }
 
     // --- one job at a time (GISCloud exports one layer at a time) ---
+    // One timestamp for the whole run, shared by every file name.
+    const filenames = buildRunFilenames(run.jobs, run.runStamp);
     for (const job of run.jobs) {
       const src = body.jobs.find((j) => (j.id ?? job.jobId) === job.jobId) ?? {};
       try {
         setJob(run, job, "opening-project");
         log(run, `[${job.project}] opening project…`);
+        // Live header link: "Maps Shared With Me" (exact text, then fallbacks).
         await clickFirst(
           page,
-          SELECTORS.sharedWithMe.map((re) => textClick(re)),
+          [roleLink(/^maps shared with me$/i), ...SELECTORS.sharedWithMe.map((re) => textClick(re))],
           "Maps shared with me",
         );
         await page.waitForLoadState("networkidle", { timeout: 30_000 }).catch(() => {});
-        // Search for the project by exact name; fall back to clicking it directly.
+        // Live: a "Search maps" box above the shared-maps list; fall back to clicking it directly.
         let opened = false;
         for (const sel of SELECTORS.search) {
           const loc = page.locator(sel).first();
@@ -315,6 +454,11 @@ async function runLive(run, body) {
 
         setJob(run, job, "finding-layer");
         log(run, `[${job.project} / ${job.layer}] finding layer…`);
+        // Live: layers are listed in the left-sidebar "Layer List" panel.
+        // Wait for it if it is there (best-effort — do not fail without it).
+        await page
+          .waitForSelector("text=/Layer List/i", { timeout: 10_000 })
+          .catch(() => {});
         await clickFirst(
           page,
           [roleButton(new RegExp(`^${job.layer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`)), textClick(new RegExp(`^${job.layer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`))],
@@ -325,34 +469,85 @@ async function runLive(run, body) {
 
         setJob(run, job, "exporting");
         log(run, `[${job.project} / ${job.layer}] exporting as ${job.format}…`);
+        // Live: top toolbar "Export Layer" opens the Export dialog
+        // ("Layer(s) chosen for export: <layer>", "1. Select output format:").
         await clickFirst(
           page,
-          SELECTORS.exportButton.map((re) => roleButton(re)).concat(SELECTORS.exportButton.map((re) => textClick(re))),
+          [roleButton(/^export layer$/i), ...SELECTORS.exportButton.map((re) => roleButton(re)).concat(SELECTORS.exportButton.map((re) => textClick(re)))],
           "Export Layer",
         );
-        // Choosing the format sometimes starts the download itself; otherwise a
-        // Download link/button appears afterwards. Handle both.
+        await page.waitForSelector("text=/^Export$/", { timeout: 15_000 }).catch(() => {});
+        // Choosing the format sometimes starts the download itself; otherwise
+        // the dialog shows "2. Download file..." with a *-csv.zip link.
+        // Handle both.
         let download = await downloadDuring(
           page,
-          () => clickFirst(page, [roleButton(new RegExp(`^${job.format}$`, "i")), textClick(new RegExp(`^${job.format}$`, "i"))], `format "${job.format}"`),
+          () =>
+            clickFirst(
+              page,
+              [
+                roleButton(new RegExp(`^${job.format}$`, "i")),
+                (p) => p.getByRole("radio", { name: new RegExp(`^${job.format}$`, "i") }),
+                textClick(new RegExp(`^${job.format}$`, "i")),
+              ],
+              `format "${job.format}"`,
+            ),
           30_000,
         );
         if (!download) {
+          // Wait for step 2 of the dialog, then clear the cookie banner —
+          // live, it covered the download link and blocked the first click.
+          await page.waitForSelector("text=/Download file/i", { timeout: 30_000 }).catch(() => {});
+          if (await dismissCookieBanner(page)) log(run, `[${job.project} / ${job.layer}] cookie banner accepted before download.`);
           download = await downloadDuring(
             page,
-            () => clickFirst(page, [roleButton(/download/i), roleLink(/download/i), textClick(/download/i)], "Download"),
+            () =>
+              clickFirst(
+                page,
+                [
+                  roleLink(/-csv\.zip/i),
+                  textClick(/-csv\.zip/i),
+                  roleButton(/download/i),
+                  roleLink(/download/i),
+                  textClick(/download/i),
+                ],
+                "Download link",
+              ),
             120_000,
           );
+          if (!download) {
+            // One retry after dismissing the banner again (it can reappear).
+            if (await dismissCookieBanner(page)) {
+              log(run, `[${job.project} / ${job.layer}] cookie banner accepted — retrying download click.`);
+              download = await downloadDuring(
+                page,
+                () => clickFirst(page, [roleLink(/-csv\.zip/i), textClick(/-csv\.zip/i)], "Download link"),
+                60_000,
+              );
+            }
+          }
         }
         if (!download) throw new Error(`Export timed out: no download started within 2 minutes for layer "${job.layer}". The export may still be generating in GISCloud — try again.`);
 
-        const filename = buildFilename(job);
+        // The download is a zip (live: issue_log-csv.zip) — save it as a
+        // .zip under the run's shared timestamp, not as .csv.
+        const filename = filenames[job.jobId];
         const dir = path.join(OUTPUT_DIR, safeFolder(src.outputFolder ?? ""));
         await fs.mkdir(dir, { recursive: true });
         const filePath = path.join(dir, filename);
         await download.saveAs(filePath);
         const stat = await fs.stat(filePath);
-        const rows = job.format === "CSV" ? countCsvRows(await fs.readFile(filePath, "utf8")) : null;
+        // Row count comes from the CSV inside the zip, not from the zip bytes.
+        let rows = null;
+        if (job.format === "CSV") {
+          try {
+            const csvText = await extractCsvText(await fs.readFile(filePath));
+            rows = csvText == null ? 0 : countCsvRows(csvText);
+          } catch {
+            rows = 0;
+            log(run, `[${job.project} / ${job.layer}] warning: could not read the CSV inside ${filename}, row count unknown.`);
+          }
+        }
         if (rows != null) run.files.push({ filename, size: stat.size, rows });
         else run.files.push({ filename, size: stat.size, rows: 0 });
         setJob(run, job, "downloaded", { filename, rows: rows ?? undefined });

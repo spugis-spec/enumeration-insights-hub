@@ -18,25 +18,38 @@ import { Input } from "@/components/ui/input";
 import { Section, selectCls } from "./common";
 import { logUpload } from "@/lib/field/dataTools";
 import {
+  DASHBOARD_SLOTS,
+  DASHBOARD_SLOT_LABELS,
   GIS_CLOUD_FORMATS,
   GIS_CLOUD_JOB_STATUS_LABELS,
-  buildDownloadFilename,
+  buildRunFilenames,
   clearSavedGisCloudCredentials,
   countCsvRows,
   deleteGisCloudFile,
+  downloadAllSequentially,
+  downloadAllToDirectory,
   downloadStoredGisCloudFile,
+  extractCsvFromZip,
+  hasDirectoryPicker,
+  innerCsvFilename,
+  isGisCloudDashboardAck,
   loadGisCloudConfig,
   loadGisCloudJobs,
   loadSavedGisCloudCredentials,
   listGisCloudFiles,
+  makeMockZip,
   mockCsvForJob,
   newGisCloudJob,
+  openDashboardMergeTool,
   saveGisCloudConfig,
   saveGisCloudCredentials,
   saveGisCloudFile,
   saveGisCloudJobs,
+  sendGisCloudFileToDashboard,
   uid,
   validateJobs,
+  type DashboardSlot,
+  type DownloadAllFile,
   type GisCloudConfig,
   type GisCloudFormat,
   type GisCloudJob,
@@ -46,7 +59,15 @@ import {
 } from "@/lib/giscloud";
 
 /**
- * GISCloud automation — new section in the Data Upload tab.
+ * GISCloud automation — Dashboard Data Upload section (src/routes/index.tsx).
+ *
+ * It used to live in the Field Manager Data Upload tab (v1); it moved to the
+ * Dashboard in v2 because that is where the Merge Feeders tool and the
+ * "Upload Data Files" boxes are. The Dashboard itself is the legacy page
+ * (public/legacy/index.html) inside an iframe, so downloaded files are
+ * posted into that iframe (see sendGisCloudFileToDashboard in giscloud.ts
+ * and the "GISCloud automation bridge" in legacy/index.html) and land in
+ * its Upload Data Files box exactly as if uploaded by hand.
  *
  * The GISCloud admin will not issue an API key, so this drives the real
  * viewer (viewer.giscloud.com) with Playwright through a small local runner
@@ -72,18 +93,40 @@ function fetchWithTimeout(url: string, init: RequestInit, ms = 8000): Promise<Re
   return fetch(url, { ...init, signal: ctrl.signal }).finally(() => clearTimeout(t));
 }
 
-export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => void }) {
+export function GisCloudSection({
+  onUploadsChanged,
+  dashboardIframeId,
+  title = "GISCloud automation",
+}: {
+  onUploadsChanged: () => void;
+  /** id of the Dashboard iframe on this page; when set, CSV downloads are also posted into its Upload Data Files boxes. */
+  dashboardIframeId?: string;
+  title?: string;
+}) {
   const [config, setConfig] = useState<GisCloudConfig>(() => loadGisCloudConfig());
   const [jobs, setJobs] = useState<GisCloudJob[]>(() => loadGisCloudJobs());
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [runnerOnline, setRunnerOnline] = useState<boolean | null>(null);
   const [runnerPlaywright, setRunnerPlaywright] = useState<boolean | null>(null);
+  const [checkingRunner, setCheckingRunner] = useState(false);
+  /** Per-file Dashboard delivery state: sent -> attached (iframe ack) / failed. */
+  const [dashboardStatus, setDashboardStatus] = useState<Record<string, { state: "sent" | "attached" | "failed"; detail: string }>>({});
   const [running, setRunning] = useState(false);
   const [testingLogin, setTestingLogin] = useState(false);
   const [run, setRun] = useState<GisCloudRun | null>(null);
   const [logLines, setLogLines] = useState<string[]>([]);
   const [attached, setAttached] = useState<GisCloudStoredFile[]>([]);
+  /** Download All progress: folder is picked once, then every zip is saved there. */
+  const [downloadAllState, setDownloadAllState] = useState<{
+    status: "idle" | "picking" | "saving" | "done" | "error";
+    done: number;
+    total: number;
+    folderName: string;
+    message: string;
+  }>({ status: "idle", done: 0, total: 0, folderName: "", message: "" });
+  /** Last folder chosen with Download All — name only (browsers never expose the full path). */
+  const [saveFolderName, setSaveFolderName] = useState("");
   const pollRef = useRef<number | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -99,18 +142,52 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
     saveGisCloudJobs(next);
   };
 
-  const checkRunner = useCallback(async () => {
-    try {
-      const res = await fetchWithTimeout(`${config.runnerUrl.replace(/\/$/, "")}/health`, {}, 3000);
-      if (!res.ok) throw new Error("runner unhealthy");
-      const data = (await res.json()) as { playwright?: boolean };
-      setRunnerOnline(true);
-      setRunnerPlaywright(data.playwright ?? null);
-    } catch {
-      setRunnerOnline(false);
-      setRunnerPlaywright(null);
-    }
-  }, [config.runnerUrl]);
+  const appendLog = (msg: string) =>
+    setLogLines((prev) => [...prev, `${new Date().toLocaleTimeString()} — ${msg}`]);
+
+  const RUNNER_OFFLINE_MSG =
+    "Runner is not running. Open a second terminal, run `npm run giscloud`, keep it open, then try again. (Terminal 1: npm run giscloud — Terminal 2: npm run dev.)";
+
+  /**
+   * Check the runner and REPORT the result — this used to silently set a
+   * status line, so "Check runner" looked like it did nothing. Returns
+   * true when the runner answers /health. Callers must use the returned
+   * value, not the `runnerOnline` state (which only updates on re-render —
+   * v1's startRun read the stale value and mis-reported the runner state).
+   */
+  const checkRunner = useCallback(
+    async (opts?: { silent?: boolean }): Promise<boolean> => {
+      setCheckingRunner(true);
+      try {
+        const url = config.runnerUrl.replace(/\/$/, "");
+        const res = await fetchWithTimeout(`${url}/health`, {}, 5000);
+        if (!res.ok) throw new Error(`runner returned ${res.status}`);
+        const data = (await res.json()) as { playwright?: boolean };
+        setRunnerOnline(true);
+        setRunnerPlaywright(data.playwright ?? null);
+        if (!opts?.silent) {
+          toast.success(
+            data.playwright === false
+              ? `Runner online at ${url}, but Playwright/Chromium is missing — run npm run giscloud:install.`
+              : `Runner online at ${url} (Playwright ready).`,
+          );
+        }
+        return true;
+      } catch (e) {
+        setRunnerOnline(false);
+        setRunnerPlaywright(null);
+        if (!opts?.silent) {
+          toast.error(
+            `Could not reach the GISCloud runner at ${config.runnerUrl.replace(/\/$/, "")}/health (${e instanceof Error ? e.message : "connection failed"}). ${RUNNER_OFFLINE_MSG}`,
+          );
+        }
+        return false;
+      } finally {
+        setCheckingRunner(false);
+      }
+    },
+    [config.runnerUrl],
+  );
 
   useEffect(() => {
     // Saved credentials are only ever written when the user opted in.
@@ -120,8 +197,30 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
       setConfig((prev) => ({ ...prev, email: saved.email, rememberLogin: true }));
     }
     void listGisCloudFiles().then(setAttached).catch(() => setAttached([]));
-    void checkRunner();
+    void checkRunner({ silent: true });
   }, [checkRunner]);
+
+  // The Dashboard iframe replies (same origin) when a posted file lands in
+  // its Upload Data Files box — or when it could not be attached.
+  useEffect(() => {
+    const onMessage = (e: MessageEvent) => {
+      if (e.origin !== window.location.origin) return;
+      if (!isGisCloudDashboardAck(e.data)) return;
+      const ack = e.data;
+      if (ack.type === "giscloud-file-attached") {
+        setDashboardStatus((prev) => ({
+          ...prev,
+          [ack.filename]: { state: "attached", detail: `In Dashboard → ${DASHBOARD_SLOT_LABELS[ack.slot]} box (${ack.rows.toLocaleString()} rows)` },
+        }));
+        appendLog(`Dashboard: ${ack.filename} is in the ${DASHBOARD_SLOT_LABELS[ack.slot]} upload box (${ack.rows.toLocaleString()} rows). Open the Merge Feeders tool below to continue.`);
+      } else {
+        setDashboardStatus((prev) => ({ ...prev, [ack.filename]: { state: "failed", detail: ack.error } }));
+        appendLog(`Dashboard: could not put ${ack.filename} in the upload box — ${ack.error}`);
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
 
   useEffect(() => {
     const el = logEndRef.current;
@@ -136,14 +235,46 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
     [],
   );
 
-  const appendLog = (msg: string) =>
-    setLogLines((prev) => [...prev, `${new Date().toLocaleTimeString()} — ${msg}`]);
+  /** Send an already-stored file into the Dashboard iframe's upload box. */
+  const sendToDashboard = useCallback(
+    (stored: GisCloudStoredFile, job: Pick<GisCloudJob, "project" | "layer">, slot: DashboardSlot) => {
+      if (!dashboardIframeId) return false;
+      const iframe = document.getElementById(dashboardIframeId) as HTMLIFrameElement | null;
+      if (!iframe) {
+        appendLog(`Dashboard: no Dashboard frame found on this page — use the Download button below instead.`);
+        return false;
+      }
+      const ok = sendGisCloudFileToDashboard(iframe, stored, slot, job);
+      if (!ok) {
+        appendLog(
+          `Dashboard: ${stored.filename} cannot go into an upload box (only CSV files can — ${stored.format} stays in the runner's downloads folder).`,
+        );
+        return false;
+      }
+      setDashboardStatus((prev) => ({
+        ...prev,
+        [stored.filename]: { state: "sent", detail: `Sent to Dashboard → ${DASHBOARD_SLOT_LABELS[slot]} box…` },
+      }));
+      appendLog(`Dashboard: sending ${stored.filename} to the ${DASHBOARD_SLOT_LABELS[slot]} upload box…`);
+      return true;
+    },
+    [dashboardIframeId],
+  );
 
-  /** Attach one downloaded file to the app's uploads (history + browser store). */
+  /**
+   * Attach one downloaded file: (1) browser store (IndexedDB), (2) Field
+   * Manager Upload history (best-effort — logUpload itself swallows
+   * errors), and (3) the Dashboard's own Upload Data Files box, via the
+   * iframe bridge — that is the Dashboard's real upload store (in-memory
+   * `uploadedData` in legacy/index.html), which is what the Merge Feeders
+   * tool reads. Only CSV files can go into the Dashboard boxes.
+   */
   const attachFile = useCallback(
-    async (job: GisCloudJob, filename: string, text: string) => {
+    async (job: GisCloudJob, filename: string, text: string, zipBlob?: Blob) => {
       const rows = job.format === "CSV" ? countCsvRows(text) : 0;
-      const size = new Blob([text]).size;
+      // The stored file is the real .zip (its size); `text` is the CSV
+      // inside it, kept so the Dashboard upload boxes can still be fed.
+      const size = zipBlob ? zipBlob.size : new Blob([text]).size;
       const stored: GisCloudStoredFile = {
         filename,
         project: job.project,
@@ -153,26 +284,32 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
         size,
         rows,
         text,
+        blob: zipBlob,
       };
       const where = await saveGisCloudFile(stored);
-      await logUpload({
-        kind: "giscloud",
-        filename,
-        rows_read: rows,
-        rows_with_dt: 0,
-        saved: rows,
-        users: 0,
-        dts: 0,
-        feeders: 0,
-        date_from: null,
-        date_to: null,
-        note: `GISCloud · ${job.project} · ${job.layer} · ${job.format}${where === "too-large" ? " · kept on the runner only (over 10 MB)" : ""}`,
-      });
+      try {
+        await logUpload({
+          kind: "giscloud",
+          filename,
+          rows_read: rows,
+          rows_with_dt: 0,
+          saved: rows,
+          users: 0,
+          dts: 0,
+          feeders: 0,
+          date_from: null,
+          date_to: null,
+          note: `GISCloud · ${job.project} · ${job.layer} · ${job.format}${where === "too-large" ? " · kept on the runner only (over 10 MB)" : ""}`,
+        });
+      } catch {
+        appendLog(`Upload history: could not write the log row (are you signed in?). The file is still attached below and in the Dashboard.`);
+      }
       setAttached((prev) => [stored, ...prev.filter((f) => f.filename !== filename)]);
+      if (dashboardIframeId) sendToDashboard(stored, job, job.dashboardSlot);
       onUploadsChanged();
       return { rows, where };
     },
-    [onUploadsChanged],
+    [dashboardIframeId, onUploadsChanged, sendToDashboard],
   );
 
   /** Mock run done entirely in the browser — no runner, no credentials needed. */
@@ -203,6 +340,8 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
         log: [],
       });
       appendLog("Mock / dry-run mode — generating sample CSVs in the browser (no GISCloud login).");
+      // One timestamp for the whole run, shared by every file name.
+      const filenames = buildRunFilenames(jobsToRun);
       for (const job of jobsToRun) {
         setStatus(job.id, "logging-in");
         appendLog(`[${job.project} / ${job.layer}] mock: skipping login`);
@@ -212,11 +351,13 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
         setStatus(job.id, "finding-layer");
         await new Promise((r) => setTimeout(r, MOCK_STEP_MS));
         setStatus(job.id, "exporting");
-        const filename = buildDownloadFilename(job);
+        const filename = filenames[job.id]!;
         const text = mockCsvForJob(job);
-        const { rows } = await attachFile(job, filename, text);
+        // A real .zip holding the CSV, like GISCloud returns.
+        const zipBlob = await makeMockZip(text, innerCsvFilename(job.layer));
+        const { rows } = await attachFile(job, filename, text, zipBlob);
         setStatus(job.id, "downloaded", { filename, rows });
-        setRun((prev) => (prev ? { ...prev, files: [...prev.files, { filename, size: new Blob([text]).size, rows }] } : prev));
+        setRun((prev) => (prev ? { ...prev, files: [...prev.files, { filename, size: zipBlob.size, rows }] } : prev));
         appendLog(`[${job.project} / ${job.layer}] mock file attached: ${filename} (${rows} rows)`);
       }
       setRun((prev) => (prev ? { ...prev, state: "done", finishedAt: new Date().toISOString() } : prev));
@@ -257,9 +398,12 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
                   30_000,
                 );
                 if (!fileRes.ok) throw new Error(`runner returned ${fileRes.status}`);
-                const text = await fileRes.text();
+                // The runner file is a .zip — unzip it to get the CSV text
+                // for the Dashboard boxes, and keep the zip bytes for Download.
+                const zipBlob = await fileRes.blob();
+                const text = await extractCsvFromZip(zipBlob);
                 const src = jobs.find((j) => j.id === job.jobId) ?? { project: job.project, layer: job.layer, format: job.format as GisCloudFormat, outputFolder: "", id: job.jobId };
-                await attachFile(src, job.filename, text);
+                await attachFile(src, job.filename, text, zipBlob);
                 attachedCount++;
               } catch (e) {
                 appendLog(`[${job.project} / ${job.layer}] could not attach ${job.filename}: ${e instanceof Error ? e.message : String(e)}`);
@@ -292,17 +436,26 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
     setLogLines([]);
     setRun(null);
 
+    // Check the runner FIRST and use the returned result (v1 read the
+    // `runnerOnline` state here, which was still the old render's value).
     // Mock mode: prefer the runner (tests the server too); fall back to a
     // browser-only mock when the runner isn't running.
     if (config.mockMode && !testLoginOnly) {
-      await checkRunner();
-      if (!runnerOnline) {
+      const online = await checkRunner({ silent: true });
+      if (!online) {
         setRunning(true);
         try {
           await runMockInBrowser(jobs);
         } finally {
           setRunning(false);
         }
+        return;
+      }
+    } else {
+      const online = await checkRunner({ silent: true });
+      if (!online) {
+        appendLog(`Could not start: ${RUNNER_OFFLINE_MSG}`);
+        toast.error(RUNNER_OFFLINE_MSG);
         return;
       }
     }
@@ -342,10 +495,111 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
       setTestingLogin(false);
       const msg = e instanceof Error ? e.message : String(e);
       appendLog(`Could not start the run: ${msg}`);
-      toast.error(
-        "Could not reach the GISCloud runner. Start it with `npm run giscloud` (and `npm run giscloud:install` once for Chromium), then try again.",
-      );
+      // A failed fetch means the runner isn't up at all — say so plainly,
+      // with the fix, instead of the generic "could not reach" message.
+      if (/failed to fetch|networkerror|load failed|aborted/i.test(msg)) {
+        appendLog(RUNNER_OFFLINE_MSG);
+        toast.error(RUNNER_OFFLINE_MSG);
+      } else {
+        toast.error(`Could not start the run: ${msg}`);
+      }
     }
+  };
+
+  /**
+   * Download All: every attached zip goes to ONE folder the user picks
+   * once — no save prompt per file. In Chrome/Edge the File System Access
+   * API writes straight into the picked folder; everywhere else the files
+   * download in sequence to the browser's default Downloads folder.
+   * Only downloads files already downloaded in this run — it never
+   * re-runs the GISCloud export.
+   */
+  const downloadAll = async () => {
+    const files: DownloadAllFile[] = [];
+    for (const f of attached) {
+      if (f.blob) {
+        files.push({ filename: f.filename, blob: f.blob });
+      } else {
+        // Older attached files have CSV text only — fetch the real zip
+        // from the runner when it is up, else fall back to the text.
+        try {
+          const res = await fetchWithTimeout(
+            `${config.runnerUrl.replace(/\/$/, "")}/api/giscloud/downloads/${encodeURIComponent(f.filename)}`,
+            {},
+            30_000,
+          );
+          if (res.ok) files.push({ filename: f.filename, blob: await res.blob() });
+          else throw new Error(`runner returned ${res.status}`);
+        } catch {
+          files.push({ filename: f.filename, blob: new Blob([f.text], { type: "text/csv;charset=utf-8" }) });
+        }
+      }
+    }
+    if (!files.length) {
+      toast.error("No GISCloud files to download yet.");
+      return;
+    }
+    if (hasDirectoryPicker()) {
+      setDownloadAllState({ status: "picking", done: 0, total: files.length, folderName: "", message: "Choose the folder — all zips will be saved there." });
+      try {
+        const dirHandle = await (
+          window as unknown as {
+            showDirectoryPicker: (opts: { mode: string }) => Promise<{ name: string; getFileHandle: never }>;
+          }
+        ).showDirectoryPicker({ mode: "readwrite" });
+        setSaveFolderName(dirHandle.name);
+        setDownloadAllState({ status: "saving", done: 0, total: files.length, folderName: dirHandle.name, message: `Saving to ${dirHandle.name}…` });
+        const result = await downloadAllToDirectory(files, dirHandle as never, (done, total) =>
+          setDownloadAllState((prev) => ({ ...prev, done, message: `${done}/${total} saved to ${dirHandle.name}…` })),
+        );
+        if (result.failed.length) {
+          setDownloadAllState({
+            status: "error",
+            done: result.saved,
+            total: files.length,
+            folderName: dirHandle.name,
+            message: `Saved ${result.saved}/${files.length} to ${dirHandle.name}. Failed: ${result.failed.map((f) => `${f.filename} (${f.error})`).join("; ")}`,
+          });
+          toast.error(`Download All saved ${result.saved}/${files.length} zips — see the message below.`);
+        } else {
+          setDownloadAllState({
+            status: "done",
+            done: result.saved,
+            total: files.length,
+            folderName: dirHandle.name,
+            message: `All ${result.saved} zips saved to ${dirHandle.name}.`,
+          });
+          toast.success(`All ${result.saved} zips saved to ${dirHandle.name}.`);
+        }
+      } catch (e) {
+        // The user closing the folder picker is not an error — just stop.
+        if (e instanceof Error && /abort/i.test(e.name)) {
+          setDownloadAllState({ status: "idle", done: 0, total: 0, folderName: "", message: "" });
+        } else {
+          setDownloadAllState({
+            status: "error",
+            done: 0,
+            total: files.length,
+            folderName: "",
+            message: `Could not open the folder picker: ${e instanceof Error ? e.message : String(e)}. Try the per-file Download buttons instead.`,
+          });
+        }
+      }
+      return;
+    }
+    // Fallback: no folder picker in this browser — sequential downloads.
+    setDownloadAllState({ status: "saving", done: 0, total: files.length, folderName: "Downloads", message: "Saving to your Downloads folder…" });
+    await downloadAllSequentially(files, (done, total) =>
+      setDownloadAllState((prev) => ({ ...prev, done, message: `${done}/${total} saved to Downloads…` })),
+    );
+    setDownloadAllState({
+      status: "done",
+      done: files.length,
+      total: files.length,
+      folderName: "Downloads",
+      message: `All ${files.length} zips saved to your Downloads folder.`,
+    });
+    toast.success(`All ${files.length} zips saved to Downloads.`);
   };
 
   const copyLog = async () => {
@@ -386,7 +640,7 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
 
   return (
     <Section
-      title="5. GISCloud automation"
+      title={title}
       actions={
         <span
           className={
@@ -407,16 +661,26 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
       <p className="mb-3 text-sm text-muted-foreground">
         Pull layers straight from GISCloud instead of exporting them by hand. The runner logs in
         with the details below, opens each project under <b>Maps shared with me</b>, exports the
-        layer you named, and attaches the download here so you can process it in the merged feeder
-        tool right away. Jobs run <b>one at a time</b> — GISCloud only exports one layer at a time.
+        layer you named, and puts the download straight into the Dashboard&apos;s{" "}
+        <b>Upload Data Files</b> boxes below — so you can open the{" "}
+        <b>Merge Feeders tool</b> right there and continue with report generation, without
+        switching sections. Jobs run <b>one at a time</b> — GISCloud only exports one layer at a time.
         No API key is needed; this drives the real viewer with Playwright.
       </p>
 
-      {!config.mockMode && runnerOnline === false && (
+      {runnerOnline === false && (
         <p className="mb-3 rounded-md bg-destructive/10 p-3 text-sm text-destructive">
-          The GISCloud runner is not running. In a terminal, from the app folder, run{" "}
-          <code>npm run giscloud</code> (first time only: <code>npm install</code> then{" "}
-          <code>npm run giscloud:install</code>), then press <b>Check runner</b> below.
+          <b>The GISCloud runner is not running.</b> It is a separate program — installing
+          Chromium (<code>npm run giscloud:install</code>) does <b>not</b> start it, and starting
+          the app does not start it either. Open <b>two terminals</b> in the app folder:
+          <br />
+          Terminal 1 (keep open): <code>npm run giscloud</code> — you should see{" "}
+          <code>GISCloud runner listening on http://localhost:8787</code>
+          <br />
+          Terminal 2: <code>npm run dev</code> — then press <b>Check runner</b> below.
+          <br />
+          Or, on Windows, double-click <code>start-all.bat</code> in the app folder — it opens
+          both for you.
         </p>
       )}
 
@@ -513,6 +777,7 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
               <th className="p-2">Project (exact name)</th>
               <th className="p-2">Layer (exact name)</th>
               <th className="p-2">File type</th>
+              <th className="p-2">Dashboard box</th>
               <th className="p-2">Output folder</th>
               <th className="p-2" />
             </tr>
@@ -548,6 +813,23 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
                     {GIS_CLOUD_FORMATS.map((f) => (
                       <option key={f} value={f}>
                         {f}
+                      </option>
+                    ))}
+                  </select>
+                </td>
+                <td className="p-1">
+                  <select
+                    className={selectCls}
+                    value={job.dashboardSlot}
+                    disabled={running}
+                    title="Which Dashboard 'Upload Data Files' box this file goes into"
+                    onChange={(e) =>
+                      patchJobs(jobs.map((j) => (j.id === job.id ? { ...j, dashboardSlot: e.target.value as DashboardSlot } : j)))
+                    }
+                  >
+                    {DASHBOARD_SLOTS.map((slot) => (
+                      <option key={slot} value={slot}>
+                        {DASHBOARD_SLOT_LABELS[slot]}
                       </option>
                     ))}
                   </select>
@@ -590,8 +872,9 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
         <Button variant="outline" disabled={running || config.mockMode} onClick={() => void startRun(true)}>
           {testingLogin ? <Loader2 className="animate-spin" /> : "Test login only"}
         </Button>
-        <Button variant="outline" size="sm" disabled={running} onClick={() => void checkRunner()}>
-          <RefreshCw /> Check runner
+        <Button variant="outline" size="sm" disabled={running || checkingRunner} onClick={() => void checkRunner()}>
+          {checkingRunner ? <Loader2 className="animate-spin" /> : <RefreshCw />}{" "}
+          {checkingRunner ? "Checking runner…" : "Check runner"}
         </Button>
       </div>
 
@@ -653,10 +936,63 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
             GISCloud downloads attached to Data Uploads
           </h3>
           <p className="mb-2 text-xs text-muted-foreground">
-            These are also logged in Upload history below (Source: GISCloud). Download a file here
-            and attach it in the Dashboard&rsquo;s merged feeder tool to start processing — or use
-            the file straight from the runner&rsquo;s downloads folder.
+            CSV files are also sent straight into the Dashboard&apos;s Upload Data Files boxes
+            below (see the status next to each file). From there, open the{" "}
+            <b>Merge Feeders tool</b> in that same card and continue with report generation —
+            no need to download and re-upload by hand. Files are also logged in Upload history
+            (Source: GISCloud) and kept in the runner&apos;s downloads folder
+            (<code>server/giscloud/downloads/</code>
+            {saveFolderName ? ` · last Download All folder: ${saveFolderName}` : ""}).
           </p>
+          {attached.length >= 2 && (
+            <div className="mb-3 rounded-md border p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button onClick={() => void downloadAll()} disabled={downloadAllState.status === "picking" || downloadAllState.status === "saving"}>
+                  {downloadAllState.status === "saving" || downloadAllState.status === "picking" ? (
+                    <Loader2 className="animate-spin" />
+                  ) : (
+                    <Download />
+                  )}{" "}
+                  Download All ({attached.length} zips)
+                </Button>
+                <span className="text-xs text-muted-foreground">
+                  Choose folder once — all zips will be saved there. No save prompt per file.
+                </span>
+              </div>
+              {downloadAllState.status !== "idle" && (
+                <p className={"mt-2 text-sm " + (downloadAllState.status === "error" ? "text-destructive" : downloadAllState.status === "done" ? "text-success" : "")}>
+                  {downloadAllState.status === "saving" || downloadAllState.status === "picking"
+                    ? `${downloadAllState.message} ${downloadAllState.total ? `(${downloadAllState.done}/${downloadAllState.total} saved)` : ""}`
+                    : downloadAllState.message}
+                </p>
+              )}
+              {!hasDirectoryPicker() && (
+                <p className="mt-2 text-xs text-muted-foreground">
+                  Your browser does not support picking a folder, so Download All saves to your
+                  default Downloads folder instead. To avoid a prompt per file, turn off
+                  &ldquo;Ask where to save each file before downloading&rdquo; in Chrome
+                  Settings &gt; Downloads.
+                </p>
+              )}
+            </div>
+          )}
+          <div className="mb-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                const iframe = dashboardIframeId ? (document.getElementById(dashboardIframeId) as HTMLIFrameElement | null) : null;
+                if (openDashboardMergeTool(iframe)) {
+                  iframe?.scrollIntoView({ behavior: "smooth", block: "start" });
+                  toast.success("Opening the Merge Feeders tool in the Dashboard below.");
+                } else {
+                  toast.error("Could not find the Dashboard on this page.");
+                }
+              }}
+            >
+              Open Merge Feeders tool
+            </Button>
+          </div>
           <ul className="space-y-1 text-sm">
             {attached.map((f) => (
               <li key={f.filename} className="flex flex-wrap items-center gap-2 border-t py-1">
@@ -665,6 +1001,24 @@ export function GisCloudSection({ onUploadsChanged }: { onUploadsChanged: () => 
                   {f.project} / {f.layer} · {f.format} · {f.rows ? `${f.rows.toLocaleString()} rows · ` : ""}
                   {(f.size / 1024).toFixed(1)} KB · {new Date(f.createdAt).toLocaleString()}
                 </span>
+                {dashboardStatus[f.filename] && (
+                  <span className={dashboardStatus[f.filename]!.state === "failed" ? "text-destructive" : "text-success"}>
+                    {dashboardStatus[f.filename]!.state === "attached" ? "✓ " : ""}
+                    {dashboardStatus[f.filename]!.detail}
+                  </span>
+                )}
+                {dashboardIframeId && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      const job = jobs.find((j) => j.project === f.project && j.layer === f.layer);
+                      sendToDashboard(f, job ?? { project: f.project, layer: f.layer }, job?.dashboardSlot ?? "issues");
+                    }}
+                  >
+                    Send to Dashboard
+                  </Button>
+                )}
                 <Button variant="outline" size="sm" onClick={() => downloadStoredGisCloudFile(f)}>
                   <Download /> Download
                 </Button>
