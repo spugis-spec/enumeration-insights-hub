@@ -9818,6 +9818,7 @@ const CC_CSS = `
 #ccRoot .bd.no{background:#92400e33;color:var(--wa)}
 #ccRoot .bd.ab{background:#991b1b33;color:var(--er)}
 #ccRoot .bd.su{background:#1d4ed833;color:var(--ac)}
+#ccRoot .bd.cs{background:#818cf833;color:#c7d2fe}
 #ccRoot .gt{margin:6px 0 8px;font-size:.9rem}
 #ccRoot .card{background:color-mix(in srgb,var(--p) 80%,transparent);border-top:3px solid var(--k,var(--ac));transition:transform .2s,box-shadow .2s}
 #ccRoot .card:hover{transform:translateY(-3px);box-shadow:0 12px 32px -12px var(--k,var(--ac))}
@@ -9882,13 +9883,13 @@ body.cc-mode{background-color:#08051a!important;background-image:radial-gradient
 .cc-pill{display:inline-block;margin:0 0 6px;padding:1px 9px;border-radius:99px;font-size:.7rem;font-weight:700;background:color-mix(in srgb,var(--k) 40%,var(--cc-card));border:1px solid var(--k);color:var(--cc-cardtx)}
 #ccRoot .cc-card summary{padding:3px 10px;font-size:.7rem}#ccRoot .cc-card details.cc-more{margin-top:4px}
 #dashboardCapture:not(.cc-on) #ccThemeSel{display:none}
-#dashboardCapture.cc-on[data-cc-theme="light"]{--bg:#eef2fb;--p:#ffffff;--p2:#eef1fb;--tx:#1e1b4b;--mu:#5b6490;--ln:#d3daf0;--ac:#0891b2;--ok:#059669;--wa:#b45309;--er:#dc2626;--cc-card:#ffffff;--cc-cardln:#d3daf0;--cc-cardtx:#1e1b4b;--cc-sub:#4b5280;--cc-shadow:#9aa3d0}
+#dashboardCapture.cc-on[data-cc-theme="light"]{--bg:#d3dbf0;--p:#ffffff;--p2:#dde3f6;--tx:#1e1b4b;--mu:#4a5178;--ln:#aebbe8;--ac:#0891b2;--ok:#059669;--wa:#b45309;--er:#dc2626;--cc-card:#ffffff;--cc-cardln:#aab8e6;--cc-cardtx:#1e1b4b;--cc-sub:#4b5280;--cc-shadow:#7c86b8}
 #dashboardCapture.cc-on[data-cc-theme="ocean"]{--bg:#1d6fa3;--p:#17598a;--p2:#2a7db5;--tx:#f0f9ff;--mu:#d0efff;--ln:#5aa6d8;--ac:#8bf0ff;--cc-card:#145184;--cc-cardln:#5aa6d8;--cc-cardtx:#f0f9ff;--cc-sub:#dbf1ff;--cc-shadow:#052338}
 #dashboardCapture.cc-on[data-cc-theme="sunset"]{--bg:#9a4571;--p:#7a2f5b;--p2:#964072;--tx:#fff7ed;--mu:#ffd8a8;--ln:#cf7aa3;--ac:#ffd166;--cc-card:#722a55;--cc-cardln:#d98aae;--cc-cardtx:#fff7ed;--cc-sub:#ffe6cf;--cc-shadow:#2a0c1e}
 #dashboardCapture.cc-on[data-cc-theme="light"] .gis-hero{background:linear-gradient(135deg,#6366f1 0%,#ec4899 55%,#f59e0b 100%);box-shadow:0 14px 34px -16px #6366f1}
 #dashboardCapture.cc-on[data-cc-theme="ocean"] .gis-hero{background:linear-gradient(135deg,#0ea5e9,#6366f1 60%,#0f766e);box-shadow:0 14px 34px -16px #0ea5e9}
 #dashboardCapture.cc-on[data-cc-theme="sunset"] .gis-hero{background:linear-gradient(135deg,#f97316,#db2777 55%,#7c3aed);box-shadow:0 14px 34px -16px #db2777}
-body.cc-mode[data-cc-theme="light"]{background-color:#eef2fb!important;background-image:radial-gradient(60% 50% at 8% 0%,#a5b4fc77,transparent),radial-gradient(50% 45% at 98% 8%,#f9a8d477,transparent),radial-gradient(60% 50% at 85% 100%,#67e8f977,transparent),radial-gradient(40% 40% at 0% 92%,#fde68a88,transparent),linear-gradient(#1e1b4b0d 1px,transparent 1px),linear-gradient(90deg,#1e1b4b0d 1px,transparent 1px)!important}
+body.cc-mode[data-cc-theme="light"]{background-color:#d3dbf0!important;background-image:radial-gradient(60% 50% at 8% 0%,#a5b4fc77,transparent),radial-gradient(50% 45% at 98% 8%,#f9a8d477,transparent),radial-gradient(60% 50% at 85% 100%,#67e8f977,transparent),radial-gradient(40% 40% at 0% 92%,#fde68a88,transparent),linear-gradient(#1e1b4b1f 1px,transparent 1px),linear-gradient(90deg,#1e1b4b1f 1px,transparent 1px)!important}
 body.cc-mode[data-cc-theme="ocean"]{background-color:#1d6fa3!important;background-image:radial-gradient(60% 50% at 8% 0%,#38bdf888,transparent),radial-gradient(50% 45% at 98% 8%,#818cf888,transparent),radial-gradient(60% 50% at 85% 100%,#22d3ee77,transparent),radial-gradient(40% 40% at 0% 92%,#6ee7b755,transparent),linear-gradient(#ffffff14 1px,transparent 1px),linear-gradient(90deg,#ffffff14 1px,transparent 1px)!important}
 body.cc-mode[data-cc-theme="sunset"]{background-color:#9a4571!important;background-image:radial-gradient(60% 50% at 8% 0%,#fbbf2477,transparent),radial-gradient(50% 45% at 98% 8%,#f472b688,transparent),radial-gradient(60% 50% at 85% 100%,#c084fc66,transparent),radial-gradient(40% 40% at 0% 92%,#fb923c66,transparent),linear-gradient(#ffffff14 1px,transparent 1px),linear-gradient(90deg,#ffffff14 1px,transparent 1px)!important}
 #dashboardCapture[data-cc-theme="light"] #ccBg .ccbgsvg{opacity:1}
@@ -9902,10 +9903,11 @@ body.cc-mode[data-cc-theme="sunset"]{background-color:#9a4571!important;backgrou
 #dashboardCapture:not([data-cc-theme="light"]) #ccBg .wt{fill:#67e8f9;fill-opacity:.3;stroke:#a5f3fc;stroke-opacity:.8}
 #dashboardCapture:not([data-cc-theme="light"]) #ccBg .hl{fill:#fde68a;fill-opacity:.28;stroke:#fde68a;stroke-opacity:.85}
 #dashboardCapture:not([data-cc-theme="light"]) #ccBg text{fill:#f5f1ff;fill-opacity:.92}
-#dashboardCapture[data-cc-theme="light"] #ccRoot .bd.ok{background:#10b98122;color:#047857}#dashboardCapture[data-cc-theme="light"] #ccRoot .bd.no{background:#f59e0b2a;color:#92400e}#dashboardCapture[data-cc-theme="light"] #ccRoot .bd.ab{background:#ef44441f;color:#b91c1c}#dashboardCapture[data-cc-theme="light"] #ccRoot .bd.su{background:#6366f11f;color:#3730a3}
+#dashboardCapture[data-cc-theme="light"] #ccRoot .bd.ok{background:#10b98122;color:#047857}#dashboardCapture[data-cc-theme="light"] #ccRoot .bd.no{background:#f59e0b2a;color:#92400e}#dashboardCapture[data-cc-theme="light"] #ccRoot .bd.ab{background:#ef44441f;color:#b91c1c}#dashboardCapture[data-cc-theme="light"] #ccRoot .bd.su{background:#6366f11f;color:#3730a3}#dashboardCapture[data-cc-theme="light"] #ccRoot .bd.cs{background:#e0e7ff;color:#3730a3}
 #dashboardCapture[data-cc-theme="light"] #ccRoot .row:hover,#dashboardCapture[data-cc-theme="light"] #ccRoot tr:hover td{background:#1e1b4b0d}
 #dashboardCapture[data-cc-theme="light"] #ccRoot .kpi b{text-shadow:none}
-#dashboardCapture[data-cc-theme="light"] #ccRoot .card{background:color-mix(in srgb,var(--p) 90%,transparent)}
+#dashboardCapture[data-cc-theme="light"] #ccRoot .card{background:#ffffff;border:1px solid var(--cc-cardln);box-shadow:0 10px 24px -14px #5b6490}
+#dashboardCapture[data-cc-theme="light"] #ccRoot th{border-bottom:2px solid var(--ln);background:#ffffff}#dashboardCapture[data-cc-theme="light"] #ccRoot td{border-bottom:1px solid var(--ln)}#dashboardCapture[data-cc-theme="light"] #ccRoot tfoot td{border-top:2px solid var(--ln)}
 #dashboardCapture[data-cc-theme="light"] #ccRoot tfoot td{color:#b45309}
 #ccRoot .cc-namelist{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}#ccRoot .cc-namelist span{background:var(--p2);border:1px solid var(--ln);color:var(--tx);border-radius:99px;padding:2px 9px;font-size:.72rem;font-weight:600}
 @media(max-width:820px){#ccRoot .grid{grid-template-columns:minmax(0,1fr)}#ccRoot .kpis{grid-template-columns:repeat(3,minmax(0,1fr))}#ccRoot .kpi b{font-size:1.3rem}#ccRoot .kpi span{font-size:.62rem}#ccRoot .cc-grid{grid-template-columns:minmax(0,1fr)}#dashboardCapture.cc-on{padding:8px}#ccRoot .seg button{padding:6px 10px}#ccRoot .card{padding:10px}}
@@ -10090,6 +10092,17 @@ const CC_GR = ['aedc', 'bss', 'nysc'], CC_GN = { aedc: 'AEDC', bss: 'BSS', nysc:
 const ccE = v => escapeHtml(String(v == null ? '' : v));
 /* manual remark typed in the Classic view (remarksData[username].customRemark); export rows carry it as r.customRemark */
 function ccRem(r) { if (r && r.customRemark) return String(r.customRemark); try { return String(((typeof remarksData !== 'undefined' && remarksData[r.username]) || {}).customRemark || '').trim(); } catch (e) { return ''; } }
+/* manual status typed in the Classic view (remarksData[username].customStatus, e.g. "On RPU task");
+   export rows carry it as r.customStatus. Blank restores the automatic "N ✓ (N%)" status. */
+function ccStatusOv(r) {
+  if (r && r.customStatus) return String(r.customStatus).trim();
+  try { const ov = (typeof remarksData !== 'undefined' && remarksData[r.username]) || {}; if (ov.customStatus) return String(ov.customStatus).trim(); } catch (e) {}
+  try { if (typeof perfOv === 'function') { const ov = perfOv(r.username) || {}; if (ov.customStatus) return String(ov.customStatus).trim(); } } catch (e) {}
+  return '';
+}
+/* 'off' = absent / excused / sick / supervision, OR present but on a manually-typed special duty.
+   Such rows must never be counted as "Below target" / "Met target". */
+function ccRowKey(r, T) { return r.status !== 'present' ? 'off' : ccStatusOv(r) ? 'off' : r.total >= T ? 'met' : 'below'; }
 function ccTarget() { try { return (typeof perfDailyTarget === 'function' && perfDailyTarget()) || 30; } catch (e) { return 30; } }
 function ccRange() { const s = reportResults.dateKey || null; return [s, reportResults.endDateKey || s]; }
 function ccFeeder(r) {
@@ -10109,7 +10122,7 @@ function ccFeederEntries() {
 function ccView() { return ccRows().filter(r => !ccSel || r.f === ccSel); }
 function ccKpis() {
   const v = ccView(), t = k => v.reduce((a, r) => a + (r[k] || 0), 0), T = ccTarget();
-  const d = [['Total captures', t('total')], ['Customers', t('cust')], ['DT/DSS + HT', t('dss') + t('ht')], ['LT poles', t('lt')], ['Met target', v.filter(r => r.status === 'present' && r.total >= T).length], ['Issues', t('issues')]];
+  const d = [['Total captures', t('total')], ['Customers', t('cust')], ['DT/DSS + HT', t('dss') + t('ht')], ['LT poles', t('lt')], ['Met target', v.filter(r => ccRowKey(r, T) === 'met').length], ['Issues', t('issues')]];
   const el = document.getElementById('ccKpis'); if (!el) return;
   el.innerHTML = d.map(([l, n]) => `<div class="card kpi"><b data-n="${n}">${n.toLocaleString()}</b><span>${l}</span></div>`).join('');
   el.querySelectorAll('[data-n]').forEach(b => { const n = +b.dataset.n; let i = 0; b.textContent = '0'; (function st() { i += Math.ceil(n / 25) || 1; b.textContent = Math.min(i, n).toLocaleString(); if (i < n) requestAnimationFrame(st); })(); });
@@ -10162,13 +10175,13 @@ function ccAttendance() {
   const rows = ccRows(), c = s => rows.filter(r => r.status === s).length, ic = { absent: '🚫', sick: '🤒', excused: '📝', supervision: '🕵️' };
   document.getElementById('ccAttT').textContent = `Attendance · ${c('present')} present · ${c('absent')} absent · ${c('excused')} excused · ${c('sick')} sick · ${c('supervision')} on supervision`;
   const chips = rows.filter(r => r.status !== 'present').map(r => `<span>${ic[r.status] || '•'} ${ccE(r.fullname)}${ccRem(r) ? ' — <b class="cc-manual">' + ccE(ccRem(r)) + '</b>' : (r.status === 'excused' && r.excuseRemark ? ' — ' + ccE(r.excuseRemark) : '')}</span>`)
-    .concat(rows.filter(r => r.status === 'present' && !r.total).map(r => `<span>🟡 ${ccE(r.fullname)} · zero entries${ccRem(r) ? ' — <b class="cc-manual">' + ccE(ccRem(r)) + '</b>' : ''}</span>`));
+    .concat(rows.filter(r => r.status === 'present' && !r.total).map(r => { const cs = ccStatusOv(r); return `<span>🟡 ${ccE(r.fullname)} · ${cs ? ccE(cs) : 'zero entries'}${ccRem(r) ? ' — <b class="cc-manual">' + ccE(ccRem(r)) + '</b>' : ''}</span>`; }));
   document.getElementById('ccCh').innerHTML = chips.join('') || '<span>🎉 Everyone present with captures</span>';
 }
 function ccTable() {
   const el = document.getElementById('ccTbl'); if (!el) return; const T = ccTarget(), q = ccQv.toLowerCase(); let out = '', gt = [0, 0, 0, 0, 0, 0];
   CC_GR.filter(g => ccG === 'ALL' || CC_GN[g] === ccG).forEach(g => {
-    let r = ccView().filter(x => x.g === g).map(x => Object.assign(x, { k: x.status !== 'present' ? 'off' : x.total >= T ? 'met' : 'below' }));
+    let r = ccView().filter(x => x.g === g).map(x => Object.assign(x, { k: ccRowKey(x, T) }));
     r = r.filter(x => (!ccST || x.k === ccST) && (x.fullname + ' ' + (x.f || '')).toLowerCase().includes(q));
     if (!r.length && !(reportResults[g] && reportResults[g].results.length)) return;
     r.sort((a, b) => (b.total - a.total));
@@ -10176,8 +10189,9 @@ function ccTable() {
     const lbl = { absent: 'Absent', sick: 'Sick', excused: 'Excused', supervision: 'ON SUPERVISION' }, z = n => n || '-';
     out += `<div class="gt"><b>${CC_GN[g]} Enumerators</b> <span style="color:var(--mu)">(${r.length})</span></div><div class="tw"><table><thead><tr><th>S/N</th><th>Full Name</th><th>DT/DSS</th><th>HT</th><th>Cust</th><th>LT</th><th>Issues</th><th>Total</th><th>Status</th><th>Feeder</th><th>Remark</th></tr></thead><tbody>`
       + r.map((x, i) => {
-        const p = Math.round((x.total || 0) / T * 100); let st, rm = '—'; const cr = ccRem(x);
+        const p = Math.round((x.total || 0) / T * 100); let st, rm = '—'; const cr = ccRem(x); const cs = ccStatusOv(x);
         if (x.status !== 'present') { st = `<span class="bd ${x.status === 'supervision' ? 'su' : 'ab'}">${lbl[x.status] || x.status}</span>`; rm = ccE(x.excuseRemark || '') + (x.status === 'excused' && x.excuseApproval ? ` (${ccE(x.excuseApproval)})` : '') || '—'; }
+        else if (cs) { st = `<span class="bd cs">${ccE(cs)}</span>`; rm = `${p}% of target (${p > 100 ? 'EXCEEDED' : p === 100 ? 'MET' : 'NOT MET'})` + (!x.total && x.zeroRemark ? ' · ' + ccE(x.zeroRemark) : ''); }
         else { st = `<span class="bd ${x.total >= T ? 'ok' : 'no'}">${x.total} ✓ (${p}%)</span>`; rm = `${p}% of target (${p > 100 ? 'EXCEEDED' : p === 100 ? 'MET' : 'NOT MET'})` + (!x.total && x.zeroRemark ? ' · ' + ccE(x.zeroRemark) : ''); }
         if (cr) rm = `<b class="cc-manual">📝 ${ccE(cr)}</b>`;
         return `<tr><td class="n">${i + 1}</td><td>${ccE(x.fullname)}</td><td class="n">${z(x.dss)}</td><td class="n">${z(x.ht)}</td><td class="n">${z(x.cust)}</td><td class="n">${z(x.lt)}</td><td class="n">${z(x.issues)}</td><td class="n"><b>${x.total || 0}</b></td><td>${st}</td><td>${x.f ? '⚡ ' + ccE(x.f) : '—'}</td><td>${rm}</td></tr>`;
@@ -10196,7 +10210,7 @@ function ccRenderAll() {
 <div class="card cc-fill"><h2>Feeder network · tap a node to filter <span id="ccHint" class="cc-hint"></span></h2><div id="ccNet"></div><div class="legend"><span>Node size = captures</span><span>Colours = feeders</span><span>Schematic layout, not to scale</span></div></div>
 <div class="card cc-fill"><h2 id="ccLbT">Leaderboard</h2><div id="ccLb"></div></div>
 <div class="cc-grid" id="ccDetail" style="grid-column:1/-1"></div>
-<div class="card" style="grid-column:1/-1;--k:#a3e635"><h2>Staff performance breakdown · target ${ccTarget()}/day</h2><div class="tools"><input id="ccQ" placeholder="🔍 Search staff or feeder…" value="${ccE(ccQv)}" oninput="ccSetQ(this.value)"><span id="ccSf">${[['', 'All'], ['met', 'Met target'], ['below', 'Below'], ['off', 'Absent / Excused / Supervision']].map(([k, l]) => `<button class="${k === ccST ? 'on' : ''}" onclick="ccSetST('${k}')">${l}</button>`).join(' ')}</span></div><div id="ccTbl"></div></div>
+<div class="card" style="grid-column:1/-1;--k:#a3e635"><h2>Staff performance breakdown · target ${ccTarget()}/day</h2><div class="tools"><input id="ccQ" placeholder="🔍 Search staff or feeder…" value="${ccE(ccQv)}" oninput="ccSetQ(this.value)"><span id="ccSf">${[['', 'All'], ['met', 'Met target'], ['below', 'Below'], ['off', 'Absent / Excused / Supervision / Special duty']].map(([k, l]) => `<button class="${k === ccST ? 'on' : ''}" onclick="ccSetST('${k}')">${l}</button>`).join(' ')}</span></div><div id="ccTbl"></div></div>
 <div class="card alert" style="--k:#fb7185"><h2>⚠ Unauthorized mapping</h2><div id="ccAl1"></div></div>
 <div class="card alert" style="border-color:var(--wa);--k:#fbbf24"><h2>📄 Call-back form audit</h2><div id="ccAl2"></div></div>
 <div class="card" style="grid-column:1/-1;--k:#a78bfa"><h2 id="ccAttT">Attendance</h2><div class="chips" id="ccCh"></div></div>
@@ -10212,7 +10226,7 @@ function ccSetQ(v) { ccQv = v; ccTable(); }
 function ccExportScript(clone) {
   try {
     if (!clone.classList.contains('cc-on')) return '';
-    const rows = g => ((reportResults[g] && reportResults[g].results) || []).map(r => ({ username: r.username, fullname: r.fullname, dss: r.dss || 0, ht: r.ht || 0, cust: r.cust || 0, lt: r.lt || 0, issues: r.issues || 0, total: r.total || 0, status: r.status, excuseRemark: r.excuseRemark || '', excuseApproval: r.excuseApproval || '', zeroRemark: r.zeroRemark || '', customRemark: ccRem(r), savedFeeder: (r.total > 0 && r.status === 'present') ? ccFeeder(r) : '' }));
+    const rows = g => ((reportResults[g] && reportResults[g].results) || []).map(r => ({ username: r.username, fullname: r.fullname, dss: r.dss || 0, ht: r.ht || 0, cust: r.cust || 0, lt: r.lt || 0, issues: r.issues || 0, total: r.total || 0, status: r.status, excuseRemark: r.excuseRemark || '', excuseApproval: r.excuseApproval || '', zeroRemark: r.zeroRemark || '', customRemark: ccRem(r), customStatus: ccStatusOv(r), savedFeeder: (r.total > 0 && r.status === 'present') ? ccFeeder(r) : '' }));
     const rr = { aedc: { results: rows('aedc') }, bss: { results: rows('bss') }, nysc: { results: rows('nysc') }, dateKey: reportResults.dateKey, endDateKey: reportResults.endDateKey, formattedDate: reportResults.formattedDate, ccDt: reportResults.ccDt || null };
     const g = id => { const x = document.getElementById(id); return x ? x.innerHTML : ''; }, c3 = document.getElementById('ccAl3c');
     const payload = { on: true, target: ccTarget(), rr, al1: g('ccAl1'), al2: g('ccAl2'), al3: g('ccAl3'), al3show: !c3 || c3.style.display !== 'none' };
