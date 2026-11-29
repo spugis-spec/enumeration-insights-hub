@@ -2269,6 +2269,84 @@
         reader.readAsArrayBuffer(file);
     }
 
+    // ============================================
+    // GISCloud automation bridge (v2)
+    // ============================================
+    // The GISCloud section now lives on the Dashboard page itself (above
+    // this iframe, in src/routes/index.tsx). It cannot call handleFileUpload
+    // directly — the iframe is a separate document — so it posts the
+    // downloaded file here with postMessage (same origin only). This feeds
+    // the file into the Upload Data Files box exactly as if the user had
+    // uploaded it by hand, using the same DataTransfer + handleFileUpload
+    // path the Merge Feeders tool uses (mf.js attachProcessed). The file
+    // then sits in uploadedData, ready for the Merge Feeders tool and for
+    // Generate Report — no section switch needed.
+    // Only CSV/Excel files can go into the boxes (they are parsed with
+    // SheetJS); SHP/KML/GPX/DXF exports stay in the runner's downloads
+    // folder and in the GISCloud section's Download list.
+    window.addEventListener("message", function (e) {
+        if (e.origin !== window.location.origin) return;
+        var d = e.data || {};
+        if (d.type === "giscloud-open-merge-tool") {
+            if (typeof toggleMergeTool === "function") {
+                var host = document.getElementById("mfHost");
+                if (host && host.style.display === "none") toggleMergeTool();
+                var hostEl = document.getElementById("mfHost");
+                if (hostEl) hostEl.scrollIntoView({ behavior: "smooth", block: "start" });
+            }
+            return;
+        }
+        if (d.type !== "giscloud-file") return;
+        var reply = function (msg) {
+            try { window.parent.postMessage(msg, window.location.origin); } catch (err) { /* ignore */ }
+        };
+        try {
+            if (typeof handleFileUpload !== "function") throw new Error("The upload boxes were not found on this page.");
+            var slot = d.slot || "issues";
+            var input = document.getElementById("file-" + slot);
+            if (!input) throw new Error("No upload box for '" + slot + "'.");
+            // v4: the download is a .zip (e.g. issue_log-csv-20261129-1531.zip)
+            // holding a CSV. The box parses the inner CSV, so check the
+            // inner name (d.innerFilename, e.g. issue_log.csv) — the .zip
+            // name itself would fail this check. Replies still use d.filename.
+            var nameForFile = d.innerFilename || d.filename || "";
+            if (!/\.(csv|xlsx|xls)$/i.test(nameForFile)) throw new Error("Only CSV/Excel files can go into the Dashboard upload boxes (" + (d.filename || "file") + ").");
+            // The upload boxes are parsed with SheetJS (XLSX), loaded from
+            // a CDN by this page. If it did not load (no internet, blocked
+            // CDN), every upload — manual or bridged — fails, so say so
+            // plainly instead of pretending the file landed.
+            if (typeof XLSX === "undefined") throw new Error("The Dashboard's spreadsheet library (XLSX) did not load — check your internet connection and reload the Dashboard, then try again.");
+            var file = new File([d.text || ""], nameForFile || "giscloud-export.csv", { type: "text/csv" });
+            var dt = new DataTransfer();
+            dt.items.add(file);
+            input.files = dt.files;
+            handleFileUpload(input, slot);
+            // handleFileUpload parses async; report success once the read
+            // queue drains (same wait the Merge Feeders tool uses). If the
+            // zone reports an error, report THAT — a 0-row "success" would
+            // be a lie (v2 fix: the bridge used to ack success on a failed
+            // parse).
+            var waited = 0;
+            var tick = function () {
+                var pending = 0;
+                try { pending = pendingUploadReads; } catch (err) { pending = 0; }
+                if (pending > 0 && waited < 60000) { waited += 100; setTimeout(tick, 100); return; }
+                var statusEl = document.getElementById("status-" + slot);
+                var statusText = statusEl ? statusEl.textContent || "" : "";
+                if (/error/i.test(statusText)) {
+                    reply({ type: "giscloud-file-error", filename: d.filename, error: statusText.trim() || "The Dashboard could not read the file." });
+                    return;
+                }
+                var rows = 0;
+                try { rows = (uploadedData[slot] || []).length; } catch (err) { rows = 0; }
+                reply({ type: "giscloud-file-attached", filename: d.filename, slot: slot, rows: rows });
+            };
+            setTimeout(tick, 60);
+        } catch (err) {
+            reply({ type: "giscloud-file-error", filename: d.filename || "", error: err && err.message ? err.message : String(err) });
+        }
+    });
+
     // Clear a single upload slot: removes its data, resets the zone UI, and
     // rebuilds any data (like feeder counts) that was derived from it.
     function clearUploadZone(type) {

@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { GisCloudSection } from "@/components/field/GisCloudSection";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -14,12 +15,34 @@ export const Route = createFileRoute("/")({
 
 // The full report workflow (uploads, rosters, pairings, report generation,
 // monthly tracking, Excel export) runs unchanged from the original dashboard.
+//
+// GISCloud automation lives here now (v2) — on the Dashboard, directly
+// above the Data Upload card — instead of in the Field Manager. The
+// Dashboard is the legacy page inside the iframe below, so the section
+// posts each downloaded CSV into that iframe's Upload Data Files boxes
+// (see the bridge in public/legacy/index.html) and the file is then ready
+// for the Merge Feeders tool in that same card, with no section switch.
 function Index() {
   return (
-    <iframe
-      src="/legacy/index.html"
-      title="AEDC GIS Enumeration Performance Report Dashboard"
-      className="block h-[calc(100vh-3.5rem)] w-full border-0"
-    />
+    <div>
+      <div id="giscloud-automation" className="mx-auto max-w-7xl px-4 pt-4">
+        <GisCloudSection
+          onUploadsChanged={() => {}}
+          dashboardIframeId="dashboard-iframe"
+          title="GISCloud automation — Dashboard Data Upload"
+        />
+        <p className="mt-2 text-sm text-muted-foreground">
+          How it flows: run the export above → the file appears in the{" "}
+          <b>Upload Data Files</b> boxes below → open the{" "}
+          <b>🧩 Merge Feeders tool</b> in that same card and continue with report generation.
+        </p>
+      </div>
+      <iframe
+        id="dashboard-iframe"
+        src="/legacy/index.html"
+        title="AEDC GIS Enumeration Performance Report Dashboard"
+        className="block h-[calc(100vh-3.5rem)] w-full border-0"
+      />
+    </div>
   );
 }

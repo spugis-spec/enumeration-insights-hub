@@ -27,20 +27,89 @@ export const GIS_CLOUD_RUNNER_PORT = 8787;
 export const GIS_CLOUD_FORMATS = ["CSV", "SHP", "KML", "GPX", "DXF"] as const;
 export type GisCloudFormat = (typeof GIS_CLOUD_FORMATS)[number];
 
+/**
+ * Dashboard upload slot — the box in the Dashboard's "Upload Data Files"
+ * card (public/legacy/index.html) the file is sent to. Those boxes are the
+ * Dashboard's own store: the legacy page keeps the parsed rows in-memory in
+ * `uploadedData` and feeds them to the Merge Feeders tool / Generate Report.
+ * They are NOT the Field Manager Firestore upload log, so a GISCloud file
+ * must be posted into the Dashboard iframe (see GIS_CLOUD_AUTOMATION.md)
+ * as well as logged with logUpload().
+ */
+export const DASHBOARD_SLOTS = ["dss", "ht", "lt", "cust", "issues"] as const;
+export type DashboardSlot = (typeof DASHBOARD_SLOTS)[number];
+export const DASHBOARD_SLOT_LABELS: Record<DashboardSlot, string> = {
+  dss: "DT / Substation",
+  ht: "HT Pole",
+  lt: "LT Pole",
+  cust: "Customer Enumeration",
+  issues: "Issue Log",
+};
+
+/**
+ * Best guess for a job's Dashboard slot from its project / layer names.
+ * The layer wins over the project: "LT Pole" under the Customer
+ * Enumeration Map goes to the LT box, not the Customer Enumeration box
+ * (and "Issue Log" under either project goes to the Issue Log box).
+ */
+export function dashboardSlotForJob(job: Pick<GisCloudJob, "project" | "layer">): DashboardSlot {
+  const layer = job.layer.toLowerCase();
+  const hay = `${job.project} ${job.layer}`.toLowerCase();
+  if (/issue/.test(layer)) return "issues";
+  if (/\blt\b|low tension/.test(layer)) return "lt";
+  if (/\bht\b|high tension/.test(layer)) return "ht";
+  if (/customer|enumeration|\bcust\b/.test(hay)) return "cust";
+  return "dss";
+}
+
+/**
+ * The 5 exact export jobs Immanuel supplied on 2026-11-29 (all CSV, runner
+ * downloads folder — blank outputFolder). Verified live against the viewer
+ * the same day: both projects exist under "Maps Shared With Me" (owner
+ * Uche_Anyalewechi) and all 5 layers exist with exactly these names.
+ * There is deliberately NO "AEDC Feeder Asset Registration / Issue Log"
+ * job — Immanuel's list has Issue Log only under the Enumeration Map.
+ */
 export const DEFAULT_GIS_CLOUD_JOBS: GisCloudJob[] = [
   {
-    id: "job-feeder-issue-log",
+    id: "job-feeder-distribution-substation",
     project: "AEDC Feeder Asset Registration",
+    layer: "Distribution Substation",
+    format: "CSV",
+    outputFolder: "",
+    dashboardSlot: "dss",
+  },
+  {
+    id: "job-feeder-ht-pole",
+    project: "AEDC Feeder Asset Registration",
+    layer: "HT Pole",
+    format: "CSV",
+    outputFolder: "",
+    dashboardSlot: "ht",
+  },
+  {
+    id: "job-enumeration-customer_enumeration",
+    project: "AEDC Customer Enumeration Map",
+    layer: "customer_enumeration",
+    format: "CSV",
+    outputFolder: "",
+    dashboardSlot: "cust",
+  },
+  {
+    id: "job-enumeration-lt-pole",
+    project: "AEDC Customer Enumeration Map",
+    layer: "LT Pole",
+    format: "CSV",
+    outputFolder: "",
+    dashboardSlot: "lt",
+  },
+  {
+    id: "job-enumeration-issue-log",
+    project: "AEDC Customer Enumeration Map",
     layer: "Issue Log",
     format: "CSV",
     outputFolder: "",
-  },
-  {
-    id: "job-enumeration-map",
-    project: "AEDC Customer Enumeration Map",
-    layer: "",
-    format: "CSV",
-    outputFolder: "",
+    dashboardSlot: "issues",
   },
 ];
 
@@ -53,6 +122,8 @@ export interface GisCloudJob {
   format: GisCloudFormat;
   /** Sub-folder under the runner's downloads folder ("" = downloads root). */
   outputFolder: string;
+  /** Which Dashboard "Upload Data Files" box the file is sent to. */
+  dashboardSlot: DashboardSlot;
 }
 
 export type GisCloudJobStatus =
@@ -80,7 +151,7 @@ export interface GisCloudJobResult {
   layer: string;
   format: GisCloudFormat;
   status: GisCloudJobStatus;
-  /** File name as saved by the runner, e.g. AEDC-Feeder-Asset-Registration-Issue-Log-20261129-1031.csv */
+  /** File name as saved by the runner, e.g. issue_log-csv-20261129-1531.zip */
   filename?: string;
   rows?: number;
   error?: string;
@@ -132,7 +203,7 @@ export function uid(): string {
 }
 
 export function newGisCloudJob(): GisCloudJob {
-  return { id: uid(), project: "", layer: "", format: "CSV", outputFolder: "" };
+  return { id: uid(), project: "", layer: "", format: "CSV", outputFolder: "", dashboardSlot: "issues" };
 }
 
 /** "AEDC Feeder Asset Registration" -> "AEDC-Feeder-Asset-Registration" */
@@ -144,16 +215,79 @@ export function slugifyName(value: string): string {
     .slice(0, 80);
 }
 
+/**
+ * Layer "source" name as GISCloud itself names it: lowercased, words joined
+ * with underscores — "Issue Log" -> "issue_log", "HT Pole" -> "ht_pole",
+ * "customer_enumeration" stays "customer_enumeration". This is the name
+ * Immanuel sees on his GISCloud exports (issue_log-csv, lt_pole-csv, ...).
+ */
+export function layerSourceName(layer: string): string {
+  return (
+    layer
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 80) || "layer"
+  );
+}
+
+/** The CSV file inside a GISCloud export zip, e.g. issue_log.csv. */
+export function innerCsvFilename(layer: string): string {
+  return `${layerSourceName(layer)}.csv`;
+}
+
 export function stampForFilename(d = new Date()): string {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
 }
 
-/** {Project}-{Layer}-{YYYYMMDD-HHmm}.{ext} — the name the runner saves each export as. */
-export function buildDownloadFilename(job: Pick<GisCloudJob, "project" | "layer" | "format">, d = new Date()): string {
-  const project = slugifyName(job.project) || "project";
-  const layer = slugifyName(job.layer) || "layer";
-  return `${project}-${layer}-${stampForFilename(d)}.${job.format.toLowerCase()}`;
+/**
+ * Zip name for an export: `<source>-<format>-<YYYYMMDD-HHmm>.zip`.
+ * GISCloud returns a ZIP even for a CSV export (live test: "issue_log-csv.zip,
+ * 276 kB"), so the bytes must keep a .zip name — saving them as .csv would
+ * lie about the contents. Example, 29 Nov 2026 15:31:
+ * `issue_log-csv-20261129-1531.zip`. Non-CSV formats follow the same
+ * pattern (e.g. `issue_log-shp-20261129-1531.zip`).
+ */
+export function buildDownloadFilename(
+  job: Pick<GisCloudJob, "project" | "layer" | "format">,
+  d = new Date(),
+): string {
+  const source = layerSourceName(job.layer);
+  return `${source}-${job.format.toLowerCase()}-${stampForFilename(d)}.zip`;
+}
+
+/**
+ * Filenames for a whole run: every file shares ONE timestamp (the run's),
+ * so the 5 zips from one run sort together, e.g. all ending
+ * `-20261129-1531.zip`. If two jobs would collide (same layer source and
+ * format — e.g. "Issue Log" in two projects), all colliding files get the
+ * project slug as a prefix
+ * (`aedc-feeder-asset-registration-issue_log-csv-…zip`) so nothing is
+ * overwritten. Immanuel's 5 jobs have unique sources, so no prefix is
+ * needed for them. Returns job id -> filename.
+ */
+export function buildRunFilenames(
+  jobs: Pick<GisCloudJob, "id" | "project" | "layer" | "format">[],
+  d = new Date(),
+): Record<string, string> {
+  const stamp = stampForFilename(d);
+  const base = new Map<string, string>();
+  const counts = new Map<string, number>();
+  for (const job of jobs) {
+    const key = `${layerSourceName(job.layer)}-${job.format.toLowerCase()}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    base.set(job.id, key);
+  }
+  const out: Record<string, string> = {};
+  for (const job of jobs) {
+    const key = base.get(job.id)!;
+    const collides = (counts.get(key) ?? 0) > 1;
+    const prefix = collides ? `${slugifyName(job.project).toLowerCase() || "project"}-` : "";
+    out[job.id] = `${prefix}${key}-${stamp}.zip`;
+  }
+  return out;
 }
 
 export function validateJobs(jobs: GisCloudJob[]): string[] {
@@ -236,7 +370,12 @@ export function loadGisCloudJobs(): GisCloudJob[] {
     if (!raw) return DEFAULT_GIS_CLOUD_JOBS;
     const parsed = JSON.parse(raw) as GisCloudJob[];
     if (!Array.isArray(parsed) || !parsed.length) return DEFAULT_GIS_CLOUD_JOBS;
-    return parsed.map((j) => ({ ...newGisCloudJob(), ...j, format: GIS_CLOUD_FORMATS.includes(j.format) ? j.format : "CSV" }));
+    return parsed.map((j) => {
+      const merged = { ...newGisCloudJob(), ...j, format: GIS_CLOUD_FORMATS.includes(j.format) ? j.format : "CSV" };
+      // Jobs saved by v1 have no dashboardSlot — guess it from the names.
+      merged.dashboardSlot = DASHBOARD_SLOTS.includes(j.dashboardSlot) ? j.dashboardSlot : dashboardSlotForJob(merged);
+      return merged;
+    });
   } catch {
     return DEFAULT_GIS_CLOUD_JOBS;
   }
@@ -295,7 +434,15 @@ export interface GisCloudStoredFile {
   createdAt: string;
   size: number;
   rows: number;
+  /** CSV text (unzipped) — what the Dashboard upload boxes need. */
   text: string;
+  /**
+   * The actual downloaded bytes (the GISCloud .zip). Kept so Download /
+   * Download All give back the real zip instead of CSV text renamed .zip.
+   * IndexedDB stores Blobs; the in-memory fallback keeps the same object.
+   * Not present for files attached by older versions (text-only).
+   */
+  blob?: Blob;
 }
 
 /** Files over this size are kept on the runner only — the log row is still written. */
@@ -365,9 +512,93 @@ export async function deleteGisCloudFile(filename: string): Promise<void> {
   });
 }
 
+/* ---------- Dashboard iframe bridge (postMessage) ---------- */
+
+/** Message the React side posts into the Dashboard iframe (legacy/index.html). */
+export interface GisCloudDashboardMessage {
+  type: "giscloud-file" | "giscloud-open-merge-tool";
+  /** The download name, e.g. issue_log-csv-20261129-1531.zip — kept as-is
+   * so the iframe replies with the name the section knows the file by. */
+  filename?: string;
+  /**
+   * Name the file gets inside the Dashboard upload box, e.g. issue_log.csv.
+   * The bridge only accepts .csv/.xlsx/.xls names, so a zip name alone
+   * would be rejected — the inner CSV name is what the box parses.
+   */
+  innerFilename?: string;
+  /** File text (CSV). Only CSV/Excel can go into the Dashboard upload boxes. */
+  text?: string;
+  slot?: DashboardSlot;
+  project?: string;
+  layer?: string;
+}
+
+/** The iframe replies with one of these (same-origin only). */
+export type GisCloudDashboardAck =
+  | { type: "giscloud-file-attached"; filename: string; slot: DashboardSlot; rows: number }
+  | { type: "giscloud-file-error"; filename: string; error: string };
+
+export function isGisCloudDashboardAck(d: unknown): d is GisCloudDashboardAck {
+  return (
+    typeof d === "object" &&
+    d !== null &&
+    ((d as { type?: string }).type === "giscloud-file-attached" ||
+      (d as { type?: string }).type === "giscloud-file-error")
+  );
+}
+
+/**
+ * Post a downloaded file into the Dashboard iframe so it lands in the
+ * Dashboard's own "Upload Data Files" box (the legacy page's in-memory
+ * `uploadedData`), exactly as if the user had uploaded it by hand.
+ * Returns false when there is no Dashboard iframe on this page (e.g. the
+ * section is rendered somewhere else) — the caller should then fall back
+ * to the Download button. Only CSV files can be sent: the Dashboard boxes
+ * parse spreadsheets with SheetJS, so SHP/KML/GPX/DXF have nowhere to go.
+ * The download itself is a .zip, so the message also carries the inner CSV
+ * name (issue_log.csv) — that is the name the bridge checks and the box
+ * parses, while the reply still names the .zip the section knows.
+ */
+export function sendGisCloudFileToDashboard(
+  iframe: HTMLIFrameElement | null | undefined,
+  file: Pick<GisCloudStoredFile, "filename" | "text" | "format">,
+  slot: DashboardSlot,
+  job: Pick<GisCloudJob, "project" | "layer">,
+): boolean {
+  if (!iframe?.contentWindow) return false;
+  if (file.format !== "CSV") return false;
+  iframe.contentWindow.postMessage(
+    {
+      type: "giscloud-file",
+      filename: file.filename,
+      innerFilename: innerCsvFilename(job.layer),
+      text: file.text,
+      slot,
+      project: job.project,
+      layer: job.layer,
+    } satisfies GisCloudDashboardMessage,
+    window.location.origin,
+  );
+  return true;
+}
+
+/** Ask the Dashboard iframe to open the Merge Feeders tool (same card). */
+export function openDashboardMergeTool(iframe: HTMLIFrameElement | null | undefined): boolean {
+  if (!iframe?.contentWindow) return false;
+  iframe.contentWindow.postMessage(
+    { type: "giscloud-open-merge-tool" } satisfies GisCloudDashboardMessage,
+    window.location.origin,
+  );
+  return true;
+}
+
 /** Download a stored file back to the user's computer (Merge Feeders / Excel). */
 export function downloadStoredGisCloudFile(file: GisCloudStoredFile) {
-  const blob = new Blob([file.text], { type: "text/csv;charset=utf-8" });
+  const blob =
+    file.blob ??
+    new Blob([file.text], {
+      type: /\.zip$/i.test(file.filename) ? "application/zip" : "text/csv;charset=utf-8",
+    });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -376,4 +607,108 @@ export function downloadStoredGisCloudFile(file: GisCloudStoredFile) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/* ---------- Download All (one folder, no prompt per file) ---------- */
+
+/** True in Chrome / Edge, where the File System Access API can write
+ * several files into one folder the user picks once. Firefox / Safari
+ * return false here and use the anchor-download fallback instead. */
+export function hasDirectoryPicker(): boolean {
+  return typeof window !== "undefined" && typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker === "function";
+}
+
+export interface DownloadAllFile {
+  filename: string;
+  blob: Blob;
+}
+
+export interface DownloadAllResult {
+  saved: number;
+  failed: { filename: string; error: string }[];
+}
+
+/**
+ * Write every file into an already-picked directory handle
+ * (window.showDirectoryPicker(), picked once by the user). No save prompt
+ * appears per file — that is the whole point. Returns how many were saved.
+ */
+export async function downloadAllToDirectory(
+  files: DownloadAllFile[],
+  dirHandle: {
+    name: string;
+    getFileHandle: (name: string, opts: { create: boolean }) => Promise<{
+      createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void> }>;
+    }>;
+  },
+  onProgress?: (done: number, total: number, filename: string) => void,
+): Promise<DownloadAllResult> {
+  const failed: DownloadAllResult["failed"] = [];
+  let saved = 0;
+  for (const [i, file] of files.entries()) {
+    try {
+      const handle = await dirHandle.getFileHandle(file.filename, { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(file.blob);
+      await writable.close();
+      saved++;
+      onProgress?.(saved, files.length, file.filename);
+    } catch (e) {
+      failed.push({ filename: file.filename, error: e instanceof Error ? e.message : String(e) });
+      onProgress?.(saved, files.length, file.filename);
+    }
+  }
+  return { saved, failed };
+}
+
+/**
+ * Fallback when there is no directory picker: one anchor download per file,
+ * in sequence with a short gap so the browser queues them instead of
+ * blocking all but the first. They land in the browser's default Downloads
+ * folder. If Chrome is set to "Ask where to save each file before
+ * downloading" (Settings > Downloads) the browser will still ask once per
+ * file — turning that off is the only way to avoid the prompts on this path.
+ */
+export async function downloadAllSequentially(files: DownloadAllFile[], onProgress?: (done: number, total: number, filename: string) => void): Promise<void> {
+  for (const [i, file] of files.entries()) {
+    const url = URL.createObjectURL(file.blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = file.filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    onProgress?.(i + 1, files.length, file.filename);
+    if (i < files.length - 1) await new Promise((r) => setTimeout(r, 350));
+  }
+}
+
+/** Build a real .zip (the GISCloud format) holding one CSV file, for Mock mode. */
+export async function makeMockZip(csvText: string, innerFilename: string): Promise<Blob> {
+  const { default: JSZip } = await import("jszip");
+  const zip = new JSZip();
+  zip.file(innerFilename, csvText);
+  return zip.generateAsync({ type: "blob" });
+}
+
+/** Read the CSV out of a GISCloud .zip blob (first .csv entry). Falls back to the raw text for plain-CSV files. */
+export async function extractCsvFromZip(blob: Blob): Promise<string> {
+  try {
+    const { default: JSZip } = await import("jszip");
+    const zip = await JSZip.loadAsync(blob);
+    const entry = Object.values(zip.files).find((f) => !f.dir && /\.csv$/i.test(f.name));
+    if (!entry) throw new Error("no CSV inside the zip");
+    return entry.async("string");
+  } catch {
+    // Plain CSV, not a zip. Blob.text() exists in real browsers but not
+    // in jsdom (tests) — FileReader works in both.
+    if (typeof blob.text === "function") return blob.text();
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ""));
+      reader.onerror = () => reject(reader.error ?? new Error("Could not read the file."));
+      reader.readAsText(blob);
+    });
+  }
 }
