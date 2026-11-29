@@ -70,6 +70,12 @@ npm run dev
 and starts the app in the current one. (`start-giscloud.bat` starts just
 the runner.)
 
+**Auto-start at login (optional):** double-click `setup-autostart.bat`
+once — it puts a shortcut to `start-all.bat` in your Windows Startup
+folder, so the app + runner start by themselves when you log in.
+To stop it, double-click `remove-autostart.bat`, or delete that shortcut
+from the Startup folder (`Win+R`, type `shell:startup`).
+
 Then:
 1. Open the **Dashboard** (the home page) — the **GISCloud automation**
    section is at the top, above the Upload Data Files card.
