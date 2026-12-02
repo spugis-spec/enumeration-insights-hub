@@ -310,6 +310,58 @@ export function groupGisCloudJobsByProject<T extends Pick<GisCloudJob, "project"
 }
 
 /**
+ * Retry helpers (v8): a run's failed jobs, and merging a retry run's
+ * results back into the run on screen, in place.
+ */
+
+/** The jobs of a run that failed, in the order they ran. */
+export function failedGisCloudJobs(run: GisCloudRun | null): GisCloudJobResult[] {
+  if (!run) return [];
+  return run.jobs.filter((j) => j.status === "failed");
+}
+
+/**
+ * Merge a retry run's job results into the run already on screen: a
+ * retried job's entry is replaced in place (same position, new status /
+ * filename / error), jobs that were not retried keep their result, and a
+ * result for a job the screen has never seen is appended.
+ */
+export function mergeGisCloudJobResults(prev: GisCloudJobResult[], next: GisCloudJobResult[]): GisCloudJobResult[] {
+  const byId = new Map(next.map((j) => [j.jobId, j]));
+  const merged = prev.map((j) => byId.get(j.jobId) ?? j);
+  for (const j of next) if (!prev.some((p) => p.jobId === j.jobId)) merged.push(j);
+  return merged;
+}
+
+/**
+ * One-line summary shown while the GISCloud section is collapsed, so
+ * Immanuel can see at a glance whether it needs opening: runner state
+ * first, then the last run's result when there is one.
+ */
+export function gisCloudSectionSummary(opts: {
+  mockMode: boolean;
+  runnerOnline: boolean | null;
+  runnerPlaywright: boolean | null;
+  run: GisCloudRun | null;
+}): string {
+  const { mockMode, runnerOnline, runnerPlaywright, run } = opts;
+  const runner = mockMode
+    ? "Mock mode"
+    : runnerOnline === null
+      ? "Checking runner…"
+      : runnerOnline
+        ? runnerPlaywright === false
+          ? "Runner online — Playwright missing"
+          : "Runner online"
+        : "Runner offline";
+  if (!run) return `${runner} · No run yet`;
+  const done = run.jobs.filter((j) => j.status === "downloaded").length;
+  const failed = run.jobs.filter((j) => j.status === "failed").length;
+  const state = run.state === "running" ? "running…" : run.testLoginOnly ? "login test" : "last run";
+  return `${runner} · ${state}: ${done} downloaded${failed ? `, ${failed} failed` : ""}`;
+}
+
+/**
  * Exact text of the format in the GISCloud Export dialog, step
  * "1. Select output format:". The formats are LINKS, not buttons, radios
  * or dropdown items — live (2026-11-29): "ESRI ShapeFile", "GeoJSON",
@@ -467,6 +519,23 @@ export function saveGisCloudCredentials(email: string, password: string) {
 }
 export function clearSavedGisCloudCredentials() {
   lsRemove(LS_CREDENTIALS);
+}
+
+/** localStorage key for the collapsed state (exported so tests can check it). */
+export const GIS_CLOUD_SECTION_COLLAPSED_KEY = "eih_giscloud_section_collapsed";
+
+/**
+ * Whether the GISCloud section on the Dashboard is collapsed. Collapsed
+ * by default (nothing stored yet) — the section is long and Immanuel
+ * usually just needs the one-line summary. Remembered per browser.
+ */
+export function loadGisCloudSectionCollapsed(): boolean {
+  const raw = lsGet(GIS_CLOUD_SECTION_COLLAPSED_KEY);
+  if (raw === null) return true;
+  return raw === "1";
+}
+export function saveGisCloudSectionCollapsed(collapsed: boolean) {
+  lsSet(GIS_CLOUD_SECTION_COLLAPSED_KEY, collapsed ? "1" : "0");
 }
 
 /* ---------- browser file store (IndexedDB, in-memory fallback) ---------- */

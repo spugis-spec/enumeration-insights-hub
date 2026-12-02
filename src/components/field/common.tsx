@@ -1,3 +1,4 @@
+import { ChevronDown } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { statusLabel } from "@/lib/field/data";
 
@@ -33,14 +34,52 @@ export function StatusBadge({ status }: { status: string }) {
   );
 }
 
-export function Section({ title, children, actions }: { title: string; children: React.ReactNode; actions?: React.ReactNode }) {
+export function Section({
+  title,
+  children,
+  actions,
+  collapsible,
+}: {
+  title: string;
+  children: React.ReactNode;
+  actions?: React.ReactNode;
+  /**
+   * When set, the title becomes a toggle: collapsed hides the body and
+   * shows `summary` instead, so a long section can sit quietly on the
+   * page until it is needed. Callers own the collapsed state (e.g.
+   * localStorage) — Section only renders it.
+   */
+  collapsible?: { collapsed: boolean; onToggle: () => void; summary?: React.ReactNode };
+}) {
   return (
     <section className="rounded-lg border bg-card p-4 shadow-sm">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <h2 className="font-display text-xl font-bold uppercase tracking-wide">{title}</h2>
+        {collapsible ? (
+          <button
+            type="button"
+            onClick={collapsible.onToggle}
+            aria-expanded={!collapsible.collapsed}
+            aria-label={collapsible.collapsed ? `Expand ${title}` : `Collapse ${title}`}
+            className="flex min-w-0 items-center gap-1 text-left"
+          >
+            <ChevronDown
+              className={cn("h-5 w-5 shrink-0 transition-transform", collapsible.collapsed && "-rotate-90")}
+              aria-hidden
+            />
+            <h2 className="font-display text-xl font-bold uppercase tracking-wide">{title}</h2>
+          </button>
+        ) : (
+          <h2 className="font-display text-xl font-bold uppercase tracking-wide">{title}</h2>
+        )}
         {actions}
       </div>
-      {children}
+      {collapsible?.collapsed ? (
+        collapsible.summary ? (
+          <p className="text-sm text-muted-foreground">{collapsible.summary}</p>
+        ) : null
+      ) : (
+        children
+      )}
     </section>
   );
 }

@@ -231,7 +231,13 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
             </div>
           </div>
         ) : (
-          <>
+          // One scroll region for the whole body: the dialog itself is
+          // overflow-hidden, so the appeared list's own flex-1 scroll area
+          // used to trap the scroll — the v7 "Not in the file" section and
+          // the save bar below it were clipped off and unreachable (worst
+          // on a phone). Now everything scrolls together and the save bar
+          // sticks to the bottom of the scrolling area instead.
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
             <div className="space-y-2">
               <div className="text-xs font-bold uppercase tracking-wide text-muted-foreground">1 · File from this device</div>
               <div className="flex flex-wrap items-center gap-2">
@@ -291,7 +297,7 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
                     Also authorize these self-assigned DTs
                   </label>
                 </div>
-                <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
+                <div className="space-y-2">
                   {matches.map((x) => {
                     const anyStaff = x.capturers.some((c) => c.enumeratorId);
                     return (
@@ -319,7 +325,7 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
                   })}
                 </div>
                 {confirming ? (
-                  <div className="space-y-2 rounded-lg border border-warning bg-warning/15 p-3">
+                  <div className="sticky bottom-0 space-y-2 rounded-lg border border-warning bg-warning/15 p-3">
                     <p className="text-sm">
                       Save <b>{chosen.length}</b> DT{chosen.length === 1 ? "" : "s"}? <b>{preview?.allocCount ?? 0}</b> self-assigned allocation{(preview?.allocCount ?? 0) === 1 ? "" : "s"} will be created across them
                       (one per capturer on staff), every capturer&apos;s name is attached to its DT for reference, and the DTs become <b>Assigned</b>.
@@ -334,7 +340,7 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
                     </div>
                   </div>
                 ) : (
-                  <div className="flex items-center justify-between gap-2 border-t pt-3">
+                  <div className="sticky bottom-0 flex items-center justify-between gap-2 border-t bg-background pt-3">
                     <span className="text-sm font-bold">{chosen.length} selected — only these will be saved{preview ? ` · ${preview.allocCount} allocation${preview.allocCount === 1 ? "" : "s"} to create` : ""}</span>
                     <Button disabled={saving || !chosen.length} onClick={() => setConfirming(true)}>
                       {saving ? "Saving…" : `✓ Save ${chosen.length || ""} DT${chosen.length === 1 ? "" : "s"}`}
@@ -355,7 +361,7 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
                   Reference only — nothing here changes any DT&apos;s status. Assigned and Completed DTs stay as they are, and an
                   unassigned DT that <i>does</i> appear in the file is in the list above, ready to assign — never here.
                 </p>
-                <div className="min-h-0 max-h-72 space-y-2 overflow-y-auto pr-1">
+                <div className="space-y-2">
                   {missing.map((x) => (
                     <div key={x.dt.dt_id} className="rounded-lg border bg-card p-3">
                       <div className="font-extrabold">
@@ -380,7 +386,7 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
             {result && !working && acc && acc.size > 0 && !matches.length && (
               <p className="rounded border bg-muted/50 p-3 text-sm">No DT that appears in the file is still unassigned on {feederName} — everything that appeared is already assigned or completed there.</p>
             )}
-          </>
+          </div>
         )}
       </DialogContent>
     </Dialog>

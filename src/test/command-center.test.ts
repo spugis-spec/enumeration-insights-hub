@@ -47,8 +47,12 @@ function makeSandbox(overrides: Record<string, unknown> = {}) {
   // ccE is a const arrow in the page, not a function declaration — define it the same way here.
   sandbox.ccE = (v: unknown) => (sandbox.escapeHtml as (s: unknown) => string)(String(v == null ? "" : v));
   vm.createContext(sandbox);
+  // NC_PENDING_REMARK is a const in the page (not a function declaration) — take it verbatim too.
+  const ncConst = html.match(/const NC_PENDING_REMARK = '[^']*';/);
+  if (!ncConst) throw new Error("NC_PENDING_REMARK not found in index.html");
+  vm.runInContext(ncConst[0], sandbox);
   // Helpers + the functions under test, taken verbatim from the page.
-  for (const name of ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccTable"]) {
+  for (const name of ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccTable", "ccNcPending"]) {
     vm.runInContext(extractFn(html, name), sandbox);
   }
   return sandbox;

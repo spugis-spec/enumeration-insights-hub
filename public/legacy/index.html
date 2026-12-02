@@ -19,6 +19,10 @@
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+    <!-- Not Connected split (Dec 2026 rule): pure helpers for the Cust /
+         Not Connected counting, approvals and pending remark. Loaded before
+         the main inline script so every dashboard function can use it. -->
+    <script src="not-connected.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
     <style>
         :root {
@@ -748,6 +752,48 @@
         </div>
     </div>
 
+    <!-- Not Connected Approvals Modal (admin only) -->
+    <div id="ncApprovalsModal" class="fixed inset-0 bg-black/50 flex items-center justify-center z-50 login-modal hidden" style="padding:12px;">
+        <div class="bg-white rounded-2xl shadow-2xl w-full fade-in" style="max-width:560px;max-height:90vh;display:flex;flex-direction:column;">
+            <!-- Header -->
+            <div style="padding:18px 20px 12px;border-bottom:1px solid #fde68a;flex-shrink:0;">
+                <div style="display:flex;align-items:center;justify-content:space-between;">
+                    <div style="display:flex;align-items:center;gap:10px;">
+                        <span style="font-size:1.6rem;">✅</span>
+                        <div>
+                            <h2 style="font-size:1rem;font-weight:700;color:#1e293b;margin:0;">Not Connected approvals</h2>
+                            <p style="font-size:0.75rem;color:#64748b;margin:2px 0 0;">From 1 Dec 2026, "Not Connected" captures don't count in Cust / Total until a supervisor approves them. Tick people and approve — approved captures count immediately, everywhere.</p>
+                        </div>
+                    </div>
+                    <button onclick="closeNcApprovalsModal()" style="background:#f1f5f9;border:none;border-radius:6px;width:28px;height:28px;cursor:pointer;font-size:1rem;color:#64748b;display:flex;align-items:center;justify-content:center;">✕</button>
+                </div>
+            </div>
+            <!-- People checklist -->
+            <div style="flex:1;overflow-y:auto;padding:14px 20px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+                    <span style="font-size:0.75rem;font-weight:600;color:#374151;">People with unapproved Not Connected</span>
+                    <div style="display:flex;gap:6px;">
+                        <button onclick="ncBulkSelectAll(true)" style="font-size:10px;padding:2px 8px;background:#eff6ff;color:#2563eb;border:1px solid #bfdbfe;border-radius:4px;cursor:pointer;font-weight:600;">Select All</button>
+                        <button onclick="ncBulkSelectAll(false)" style="font-size:10px;padding:2px 8px;background:#f8fafc;color:#64748b;border:1px solid #e2e8f0;border-radius:4px;cursor:pointer;font-weight:600;">Clear</button>
+                    </div>
+                </div>
+                <div id="ncPersonList" style="display:flex;flex-direction:column;gap:4px;"></div>
+                <div id="ncApprovedSection" style="margin-top:14px;"></div>
+            </div>
+            <!-- Apply -->
+            <div style="padding:14px 20px;border-top:1px solid #fde68a;background:#fffbeb;border-radius:0 0 16px 16px;flex-shrink:0;">
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+                    <span style="font-size:0.75rem;color:#92400e;">Approving adds their Not Connected captures to Cust / Total for the date(s) shown.</span>
+                    <span id="ncSelectedCount" style="font-size:0.7rem;color:#b45309;font-weight:700;"></span>
+                </div>
+                <div style="display:flex;gap:8px;margin-top:8px;">
+                    <button onclick="closeNcApprovalsModal()" style="flex:1;padding:8px;background:#f1f5f9;color:#374151;border:1px solid #e2e8f0;border-radius:8px;font-weight:600;font-size:0.8rem;cursor:pointer;">Cancel</button>
+                    <button onclick="ncApproveSelected()" style="flex:2;padding:8px;background:linear-gradient(135deg,#d97706,#b45309);color:white;border:none;border-radius:8px;font-weight:600;font-size:0.8rem;cursor:pointer;box-shadow:0 2px 6px rgba(217,119,6,0.35);">✅ Approve selected</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Access Control Modal -->
     <div id="accessModal" class="fixed inset-0 bg-black/50 flex items-center justify-center z-50 login-modal">
         <div class="bg-white rounded-2xl shadow-2xl p-8 max-w-md w-full mx-4 fade-in" style="border-top: 4px solid transparent; border-image: linear-gradient(90deg,#2563eb,#7c3aed) 1;">
@@ -872,9 +918,9 @@
             </div>
             <div class="mt-6 bg-white rounded-xl shadow-md p-6" id="resultsSection" style="display: none;">
                 <h2 class="text-lg font-semibold text-gray-800 mb-4 flex items-center gap-2"><span>📋</span> Generated Reports <span id="dateRangeDisplay" class="text-sm font-normal text-gray-500 ml-2"></span></h2>
-                <div class="mb-6" id="aedcSection"><h3 class="text-md font-semibold text-blue-700 mb-2 flex items-center gap-2"><span class="w-3 h-3 bg-blue-500 rounded-full"></span> AEDC Enumerators</h3><div class="overflow-x-auto"><table class="w-full text-sm compact-table" id="aedcTable"><thead><tr class="bg-blue-50"><th class="px-3 py-2 text-left font-semibold text-gray-700 border">S/N</th><th class="px-3 py-2 text-left font-semibold text-gray-700 border">Username</th><th class="px-3 py-2 text-left font-semibold text-gray-700 border">Full Name</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">DT/DSS</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">HT Pole</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">Customer</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">LT Pole</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">Issues</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">Total/Status</th></tr></thead><tbody id="aedcBody"></tbody><tfoot id="aedcFoot" class="bg-blue-100 font-semibold"></tfoot></table></div></div>
-                <div class="mb-6" id="bssSection"><h3 class="text-md font-semibold text-green-700 mb-2 flex items-center gap-2"><span class="w-3 h-3 bg-green-500 rounded-full"></span> BSS Enumerators</h3><div class="overflow-x-auto"><table class="w-full text-sm compact-table" id="bssTable"><thead><tr class="bg-green-50"><th class="px-3 py-2 text-left font-semibold text-gray-700 border">S/N</th><th class="px-3 py-2 text-left font-semibold text-gray-700 border">Username</th><th class="px-3 py-2 text-left font-semibold text-gray-700 border">Full Name</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">DT/DSS</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">HT Pole</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">Customer</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">LT Pole</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">Issues</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">Total/Status</th></tr></thead><tbody id="bssBody"></tbody><tfoot id="bssFoot" class="bg-green-100 font-semibold"></tfoot></table></div></div>
-                <div class="mb-6" id="nyscSection"><h3 class="text-md font-semibold text-orange-700 mb-2 flex items-center gap-2"><span class="w-3 h-3 bg-orange-500 rounded-full"></span> NYSC Enumerators</h3><div class="overflow-x-auto"><table class="w-full text-sm compact-table" id="nyscTable"><thead><tr class="bg-orange-50"><th class="px-3 py-2 text-left font-semibold text-gray-700 border">S/N</th><th class="px-3 py-2 text-left font-semibold text-gray-700 border">Username</th><th class="px-3 py-2 text-left font-semibold text-gray-700 border">Full Name</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">DT/DSS</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">HT Pole</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">Customer</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">LT Pole</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">Issues</th><th class="px-3 py-2 text-center font-semibold text-gray-700 border">Total/Status</th></tr></thead><tbody id="nyscBody"></tbody><tfoot id="nyscFoot" class="bg-orange-100 font-semibold"></tfoot></table></div></div>
+                <div class="mb-6" id="aedcSection"><h3 class="text-md font-semibold text-blue-700 mb-2 flex items-center gap-2"><span class="w-3 h-3 bg-blue-500 rounded-full"></span> AEDC Enumerators</h3><div class="overflow-x-auto"><table class="w-full text-sm compact-table" id="aedcTable"><thead><tr class="bg-blue-50"><th rowspan="2" class="px-3 py-2 text-left font-semibold text-gray-700 border">S/N</th><th rowspan="2" class="px-3 py-2 text-left font-semibold text-gray-700 border">Username</th><th rowspan="2" class="px-3 py-2 text-left font-semibold text-gray-700 border">Full Name</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">DT/DSS</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">HT Pole</th><th colspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">Customer</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">LT Pole</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">Issues</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">Total/Status</th></tr><tr class="bg-blue-50"><th class="px-3 py-1 text-center font-semibold text-gray-700 border">Cust</th><th class="px-3 py-1 text-center font-semibold border" style="background:#fffbeb;color:#92400e;" title="Not Connected captures — from 1 Dec 2026 these only count in Cust / Total once a supervisor approves them">Not Conn.</th></tr></thead><tbody id="aedcBody"></tbody><tfoot id="aedcFoot" class="bg-blue-100 font-semibold"></tfoot></table></div></div>
+                <div class="mb-6" id="bssSection"><h3 class="text-md font-semibold text-green-700 mb-2 flex items-center gap-2"><span class="w-3 h-3 bg-green-500 rounded-full"></span> BSS Enumerators</h3><div class="overflow-x-auto"><table class="w-full text-sm compact-table" id="bssTable"><thead><tr class="bg-green-50"><th rowspan="2" class="px-3 py-2 text-left font-semibold text-gray-700 border">S/N</th><th rowspan="2" class="px-3 py-2 text-left font-semibold text-gray-700 border">Username</th><th rowspan="2" class="px-3 py-2 text-left font-semibold text-gray-700 border">Full Name</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">DT/DSS</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">HT Pole</th><th colspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">Customer</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">LT Pole</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">Issues</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">Total/Status</th></tr><tr class="bg-green-50"><th class="px-3 py-1 text-center font-semibold text-gray-700 border">Cust</th><th class="px-3 py-1 text-center font-semibold border" style="background:#fffbeb;color:#92400e;" title="Not Connected captures — from 1 Dec 2026 these only count in Cust / Total once a supervisor approves them">Not Conn.</th></tr></thead><tbody id="bssBody"></tbody><tfoot id="bssFoot" class="bg-green-100 font-semibold"></tfoot></table></div></div>
+                <div class="mb-6" id="nyscSection"><h3 class="text-md font-semibold text-orange-700 mb-2 flex items-center gap-2"><span class="w-3 h-3 bg-orange-500 rounded-full"></span> NYSC Enumerators</h3><div class="overflow-x-auto"><table class="w-full text-sm compact-table" id="nyscTable"><thead><tr class="bg-orange-50"><th rowspan="2" class="px-3 py-2 text-left font-semibold text-gray-700 border">S/N</th><th rowspan="2" class="px-3 py-2 text-left font-semibold text-gray-700 border">Username</th><th rowspan="2" class="px-3 py-2 text-left font-semibold text-gray-700 border">Full Name</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">DT/DSS</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">HT Pole</th><th colspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">Customer</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">LT Pole</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">Issues</th><th rowspan="2" class="px-3 py-2 text-center font-semibold text-gray-700 border">Total/Status</th></tr><tr class="bg-orange-50"><th class="px-3 py-1 text-center font-semibold text-gray-700 border">Cust</th><th class="px-3 py-1 text-center font-semibold border" style="background:#fffbeb;color:#92400e;" title="Not Connected captures — from 1 Dec 2026 these only count in Cust / Total once a supervisor approves them">Not Conn.</th></tr></thead><tbody id="nyscBody"></tbody><tfoot id="nyscFoot" class="bg-orange-100 font-semibold"></tfoot></table></div></div>
             </div>
 
             <!-- FEEDER VALIDATION PANEL -->
@@ -1062,6 +1108,7 @@
                     <button onclick="window.print()" class="py-2 px-4 bg-gray-600 hover:bg-gray-700 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm"><span>🖨️</span> Print</button>
                     <button onclick="exportDashboardToExcel()" class="py-2 px-4 bg-green-600 hover:bg-green-700 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm"><span>📥</span> Export Excel</button>
                     <button onclick="openBulkExcuseModal()" class="admin-only py-2 px-4 bg-indigo-500 hover:bg-indigo-600 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm"><span>📋</span> Bulk Update</button>
+                    <button onclick="openNcApprovalsModal()" class="admin-only py-2 px-4 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm" title="Approve Not Connected customer captures so they count in Cust / Total"><span>✅</span> Not Connected approvals</button>
                     <button onclick="openBulkAssignModal()" class="admin-only py-2 px-4 bg-orange-500 hover:bg-orange-600 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm"><span>🗓️</span> Bulk Assign Work Days</button>
                     <button onclick="updateAndSaveDashboard()" class="admin-only py-2 px-4 bg-green-600 hover:bg-green-700 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm"><span>💾</span> Update & Save</button>
                     <button onclick="applyValidatedFeedersToDashboard()" id="applyFeedersBtn" class="admin-only py-2 px-4 bg-amber-500 hover:bg-amber-600 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm" title="Pull live validated feeders from Data Upload tab and apply to dashboard"><span>⚡</span> Apply Validated Feeders</button>
@@ -1212,10 +1259,10 @@
                             <div class="chart-card" style="background: white; border-radius: 8px; padding: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);"><h4 style="font-size: 0.85rem; font-weight: 600; margin: 0 0 8px 0;">Group Distribution</h4><div style="height: 280px;"><canvas id="pieChart"></canvas></div></div>
                             <div class="chart-card" style="background: white; border-radius: 8px; padding: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);"><h4 style="font-size: 0.85rem; font-weight: 600; margin: 0 0 8px 0;">Asset Distribution</h4><div style="height: 280px;"><canvas id="barChart"></canvas></div></div>
                         </div>
-                        <div id="sectionAedc" style="background: white; border-radius: 8px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);"><h3 style="font-size: 0.9rem; font-weight: 600; margin: 0 0 8px 0; display: flex; align-items: center; gap: 6px;"><span style="width: 12px; height: 12px; background: #3b82f6; border-radius: 50%;"></span>AEDC Enumerators</h3><div style="overflow-x: auto;"><table id="dashboardAedcTable" style="width: 100%; border-collapse: collapse; font-size: 11px;"><thead><tr style="background: #eff6ff;"><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: left;">S/N</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: left;">Full Name</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">DT/DSS</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">HT</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Cust</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">LT</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Issues</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Total</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Status</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Feeder</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Remark</th></tr></thead><tbody id="dashboardAedcBody"></tbody><tfoot id="dashboardAedcFoot" style="background: #dbeafe; font-weight: 600;"></tfoot></table></div></div>
-                        <div id="sectionBss" style="background: white; border-radius: 8px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);"><h3 style="font-size: 0.9rem; font-weight: 600; margin: 0 0 8px 0; display: flex; align-items: center; gap: 6px;"><span style="width: 12px; height: 12px; background: #22c55e; border-radius: 50%;"></span>BSS Enumerators</h3><div style="overflow-x: auto;"><table id="dashboardBssTable" style="width: 100%; border-collapse: collapse; font-size: 11px;"><thead><tr style="background: #f0fdf4;"><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: left;">S/N</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: left;">Full Name</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">DT/DSS</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">HT</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Cust</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">LT</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Issues</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Total</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Status</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Feeder</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Remark</th></tr></thead><tbody id="dashboardBssBody"></tbody><tfoot id="dashboardBssFoot" style="background: #dcfce7; font-weight: 600;"></tfoot></table></div></div>
-                        <div id="sectionNysc" style="background: white; border-radius: 8px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);"><h3 style="font-size: 0.9rem; font-weight: 600; margin: 0 0 8px 0; display: flex; align-items: center; gap: 6px;"><span style="width: 12px; height: 12px; background: #f97316; border-radius: 50%;"></span>NYSC Enumerators</h3><div style="overflow-x: auto;"><table id="dashboardNyscTable" style="width: 100%; border-collapse: collapse; font-size: 11px;"><thead><tr style="background: #fff7ed;"><th style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: left;">S/N</th><th style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: left;">Full Name</th><th style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">DT/DSS</th><th style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">HT</th><th style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">Cust</th><th style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">LT</th><th style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">Issues</th><th style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">Total</th><th style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">Status</th><th style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">Feeder</th><th style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">Remark</th></tr></thead><tbody id="dashboardNyscBody"></tbody><tfoot id="dashboardNyscFoot" style="background: #ffedd5; font-weight: 600;"></tfoot></table></div></div>
-                        <div id="sectionGrandTotal" style="background: white; border-radius: 8px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);"><h3 style="font-size: 0.9rem; font-weight: 600; margin: 0 0 8px 0; display: flex; align-items: center; gap: 6px;"><span style="width: 12px; height: 12px; background: #a855f7; border-radius: 50%;"></span>Grand Total Summary</h3><div style="overflow-x: auto;"><table id="grandTotalTable" style="width: 100%; border-collapse: collapse; font-size: 11px;"><thead><tr style="background: #faf5ff;"><th style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: left;">Group</th><th style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">DT/DSS</th><th style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">HT Pole</th><th style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">Customer</th><th style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">LT Pole</th><th style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">Issues</th><th style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">Total</th></tr></thead><tbody id="grandTotalBody"></tbody><tfoot id="grandTotalFoot" style="background: #e9d5ff; font-weight: 700;"></tfoot></table></div></div>
+                        <div id="sectionAedc" style="background: white; border-radius: 8px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);"><h3 style="font-size: 0.9rem; font-weight: 600; margin: 0 0 8px 0; display: flex; align-items: center; gap: 6px;"><span style="width: 12px; height: 12px; background: #3b82f6; border-radius: 50%;"></span>AEDC Enumerators</h3><div style="overflow-x: auto;"><table id="dashboardAedcTable" style="width: 100%; border-collapse: collapse; font-size: 11px;"><thead><tr style="background: #eff6ff;"><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: left;">S/N</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: left;">Full Name</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">DT/DSS</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">HT</th><th colspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Customer</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">LT</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Issues</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Total</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Status</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Feeder</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Remark</th></tr><tr style="background: #eff6ff;"><th style="border: 1px solid #bfdbfe; padding: 4px 8px; text-align: center;">Cust</th><th style="border: 1px solid #bfdbfe; padding: 4px 8px; text-align: center; background: #fffbeb; color: #92400e;" title="Not Connected captures — from 1 Dec 2026 these only count in Cust / Total once a supervisor approves them">Not Conn.</th></tr></thead><tbody id="dashboardAedcBody"></tbody><tfoot id="dashboardAedcFoot" style="background: #dbeafe; font-weight: 600;"></tfoot></table></div></div>
+                        <div id="sectionBss" style="background: white; border-radius: 8px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);"><h3 style="font-size: 0.9rem; font-weight: 600; margin: 0 0 8px 0; display: flex; align-items: center; gap: 6px;"><span style="width: 12px; height: 12px; background: #22c55e; border-radius: 50%;"></span>BSS Enumerators</h3><div style="overflow-x: auto;"><table id="dashboardBssTable" style="width: 100%; border-collapse: collapse; font-size: 11px;"><thead><tr style="background: #f0fdf4;"><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: left;">S/N</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: left;">Full Name</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">DT/DSS</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">HT</th><th colspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Customer</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">LT</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Issues</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Total</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Status</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Feeder</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Remark</th></tr><tr style="background: #f0fdf4;"><th style="border: 1px solid #bbf7d0; padding: 4px 8px; text-align: center;">Cust</th><th style="border: 1px solid #bbf7d0; padding: 4px 8px; text-align: center; background: #fffbeb; color: #92400e;" title="Not Connected captures — from 1 Dec 2026 these only count in Cust / Total once a supervisor approves them">Not Conn.</th></tr></thead><tbody id="dashboardBssBody"></tbody><tfoot id="dashboardBssFoot" style="background: #dcfce7; font-weight: 600;"></tfoot></table></div></div>
+                        <div id="sectionNysc" style="background: white; border-radius: 8px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);"><h3 style="font-size: 0.9rem; font-weight: 600; margin: 0 0 8px 0; display: flex; align-items: center; gap: 6px;"><span style="width: 12px; height: 12px; background: #f97316; border-radius: 50%;"></span>NYSC Enumerators</h3><div style="overflow-x: auto;"><table id="dashboardNyscTable" style="width: 100%; border-collapse: collapse; font-size: 11px;"><thead><tr style="background: #fff7ed;"><th rowspan="2" style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: left;">S/N</th><th rowspan="2" style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: left;">Full Name</th><th rowspan="2" style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">DT/DSS</th><th rowspan="2" style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">HT</th><th colspan="2" style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">Customer</th><th rowspan="2" style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">LT</th><th rowspan="2" style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">Issues</th><th rowspan="2" style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">Total</th><th rowspan="2" style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">Status</th><th rowspan="2" style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">Feeder</th><th rowspan="2" style="border: 1px solid #fed7aa; padding: 6px 8px; text-align: center;">Remark</th></tr><tr style="background: #fff7ed;"><th style="border: 1px solid #fed7aa; padding: 4px 8px; text-align: center;">Cust</th><th style="border: 1px solid #fed7aa; padding: 4px 8px; text-align: center; background: #fffbeb; color: #92400e;" title="Not Connected captures — from 1 Dec 2026 these only count in Cust / Total once a supervisor approves them">Not Conn.</th></tr></thead><tbody id="dashboardNyscBody"></tbody><tfoot id="dashboardNyscFoot" style="background: #ffedd5; font-weight: 600;"></tfoot></table></div></div>
+                        <div id="sectionGrandTotal" style="background: white; border-radius: 8px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);"><h3 style="font-size: 0.9rem; font-weight: 600; margin: 0 0 8px 0; display: flex; align-items: center; gap: 6px;"><span style="width: 12px; height: 12px; background: #a855f7; border-radius: 50%;"></span>Grand Total Summary</h3><div style="overflow-x: auto;"><table id="grandTotalTable" style="width: 100%; border-collapse: collapse; font-size: 11px;"><thead><tr style="background: #faf5ff;"><th rowspan="2" style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: left;">Group</th><th rowspan="2" style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">DT/DSS</th><th rowspan="2" style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">HT Pole</th><th colspan="2" style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">Customer</th><th rowspan="2" style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">LT Pole</th><th rowspan="2" style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">Issues</th><th rowspan="2" style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">Total</th></tr><tr style="background: #faf5ff;"><th style="border: 1px solid #e9d5ff; padding: 4px 8px; text-align: center;">Cust</th><th style="border: 1px solid #e9d5ff; padding: 4px 8px; text-align: center; background: #fffbeb; color: #92400e;" title="Not Connected captures still pending approval — not counted in Cust / Total">Not Conn.</th></tr></thead><tbody id="grandTotalBody"></tbody><tfoot id="grandTotalFoot" style="background: #e9d5ff; font-weight: 700;"></tfoot></table></div></div>
                         <div id="sectionFeederSummary" style="background: white; border-radius: 8px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);">
                             <h3 style="font-size: 0.9rem; font-weight: 600; margin: 0 0 8px 0; display: flex; align-items: center; gap: 6px;"><span style="width: 12px; height: 12px; background: #f59e0b; border-radius: 50%;"></span>⚡ Feeder Allocation Summary</h3>
                             <div style="overflow-x: auto;"><table id="feederSummaryTable" style="width: 100%; border-collapse: collapse; font-size: 11px;">
@@ -1329,15 +1376,15 @@
                         </div>
                         <div id="sectionAedcNyscPaired" style="background: white; border-radius: 8px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);">
                             <h3 style="font-size: 0.9rem; font-weight: 600; margin: 0 0 8px 0; display: flex; align-items: center; gap: 6px;"><span style="width: 12px; height: 12px; background: #3b82f6; border-radius: 50%;"></span>Teams with AEDC</h3>
-                            <div style="overflow-x: auto;"><table id="pairedAedcNyscTable" style="width: 100%; border-collapse: collapse; font-size: 11px;"><thead><tr style="background: #eff6ff;"><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Team</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: left;">Full Name</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">DT/DSS</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">HT</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Cust</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">LT</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Issues</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Total</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Status</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Feeder</th><th style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Remark</th></tr></thead><tbody id="pairedAedcNyscBody"></tbody><tfoot id="pairedAedcNyscFoot" style="background: #dbeafe; font-weight: 600;"></tfoot></table></div>
+                            <div style="overflow-x: auto;"><table id="pairedAedcNyscTable" style="width: 100%; border-collapse: collapse; font-size: 11px;"><thead><tr style="background: #eff6ff;"><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Team</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: left;">Full Name</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">DT/DSS</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">HT</th><th colspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Customer</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">LT</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Issues</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Total</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Status</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Feeder</th><th rowspan="2" style="border: 1px solid #bfdbfe; padding: 6px 8px; text-align: center;">Remark</th></tr><tr style="background: #eff6ff;"><th style="border: 1px solid #bfdbfe; padding: 4px 8px; text-align: center;">Cust</th><th style="border: 1px solid #bfdbfe; padding: 4px 8px; text-align: center; background: #fffbeb; color: #92400e;" title="Not Connected captures — from 1 Dec 2026 these only count in Cust / Total once a supervisor approves them">Not Conn.</th></tr></thead><tbody id="pairedAedcNyscBody"></tbody><tfoot id="pairedAedcNyscFoot" style="background: #dbeafe; font-weight: 600;"></tfoot></table></div>
                         </div>
                         <div id="sectionBssNyscPaired" style="background: white; border-radius: 8px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);">
                             <h3 style="font-size: 0.9rem; font-weight: 600; margin: 0 0 8px 0; display: flex; align-items: center; gap: 6px;"><span style="width: 12px; height: 12px; background: #22c55e; border-radius: 50%;"></span>BSS / NYSC Teams</h3>
-                            <div style="overflow-x: auto;"><table id="pairedBssNyscTable" style="width: 100%; border-collapse: collapse; font-size: 11px;"><thead><tr style="background: #f0fdf4;"><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Team</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: left;">Full Name</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">DT/DSS</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">HT</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Cust</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">LT</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Issues</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Total</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Status</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Feeder</th><th style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Remark</th></tr></thead><tbody id="pairedBssNyscBody"></tbody><tfoot id="pairedBssNyscFoot" style="background: #dcfce7; font-weight: 600;"></tfoot></table></div>
+                            <div style="overflow-x: auto;"><table id="pairedBssNyscTable" style="width: 100%; border-collapse: collapse; font-size: 11px;"><thead><tr style="background: #f0fdf4;"><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Team</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: left;">Full Name</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">DT/DSS</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">HT</th><th colspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Customer</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">LT</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Issues</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Total</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Status</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Feeder</th><th rowspan="2" style="border: 1px solid #bbf7d0; padding: 6px 8px; text-align: center;">Remark</th></tr><tr style="background: #f0fdf4;"><th style="border: 1px solid #bbf7d0; padding: 4px 8px; text-align: center;">Cust</th><th style="border: 1px solid #bbf7d0; padding: 4px 8px; text-align: center; background: #fffbeb; color: #92400e;" title="Not Connected captures — from 1 Dec 2026 these only count in Cust / Total once a supervisor approves them">Not Conn.</th></tr></thead><tbody id="pairedBssNyscBody"></tbody><tfoot id="pairedBssNyscFoot" style="background: #dcfce7; font-weight: 600;"></tfoot></table></div>
                         </div>
                         <div id="sectionGrandTotalPaired" style="background: white; border-radius: 8px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);">
                             <h3 style="font-size: 0.9rem; font-weight: 600; margin: 0 0 8px 0; display: flex; align-items: center; gap: 6px;"><span style="width: 12px; height: 12px; background: #a855f7; border-radius: 50%;"></span>Grand Total Summary</h3>
-                            <div style="overflow-x: auto;"><table id="pairedGrandTotalTable" style="width: 100%; border-collapse: collapse; font-size: 11px;"><thead><tr style="background: #faf5ff;"><th style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: left;">Group</th><th style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">DT/DSS</th><th style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">HT Pole</th><th style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">Customer</th><th style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">LT Pole</th><th style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">Issues</th><th style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">Total</th></tr></thead><tbody id="pairedGrandTotalBody"></tbody><tfoot id="pairedGrandTotalFoot" style="background: #e9d5ff; font-weight: 700;"></tfoot></table></div>
+                            <div style="overflow-x: auto;"><table id="pairedGrandTotalTable" style="width: 100%; border-collapse: collapse; font-size: 11px;"><thead><tr style="background: #faf5ff;"><th rowspan="2" style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: left;">Group</th><th rowspan="2" style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">DT/DSS</th><th rowspan="2" style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">HT Pole</th><th colspan="2" style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">Customer</th><th rowspan="2" style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">LT Pole</th><th rowspan="2" style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">Issues</th><th rowspan="2" style="border: 1px solid #e9d5ff; padding: 6px 8px; text-align: center;">Total</th></tr><tr style="background: #faf5ff;"><th style="border: 1px solid #e9d5ff; padding: 4px 8px; text-align: center;">Cust</th><th style="border: 1px solid #e9d5ff; padding: 4px 8px; text-align: center; background: #fffbeb; color: #92400e;" title="Not Connected captures still pending approval — not counted in Cust / Total">Not Conn.</th></tr></thead><tbody id="pairedGrandTotalBody"></tbody><tfoot id="pairedGrandTotalFoot" style="background: #e9d5ff; font-weight: 700;"></tfoot></table></div>
                         </div>
                         <div id="sectionAbsentSickPaired" style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px;">
                             <div style="background: white; border-radius: 8px; padding: 10px; border-top: 3px solid #ef4444; box-shadow: 0 1px 3px rgba(0,0,0,0.1);"><h4 style="font-size: 0.8rem; font-weight: 600; color: #dc2626; margin: 0 0 6px 0;">🚫 Absent</h4><div id="pairedAbsentList" style="font-size: 0.7rem;"></div></div>
@@ -1694,6 +1741,14 @@
 
     // Remarks storage: key = username, value = { excuseRemark, excuseApproval, zeroRemark }
     let remarksData = {};
+
+    // Not Connected approvals (Dec 2026 rule): key = "<username>::<YYYY-MM-DD>",
+    // value = approved count for that person on that date. Same persistence
+    // model as remarksData — saved with the dashboard (dashData.notConnApprovals,
+    // as an array of {u,d,n} records) and restored on load, so the public
+    // view and Command Center see the same approved figures. See
+    // public/legacy/not-connected.js (EihNotConn) for the rule.
+    let notConnApprovals = {};
 
     // Feeder lookup: code -> feeder name (persisted to Firebase)
     let feederLookup = {};
@@ -3348,6 +3403,130 @@
         return {totals, daily};
     }
 
+    // Customer Enumeration with the Dec 2026 Not Connected split: same
+    // all-rows totals/daily as processDataSheet, plus splitTotals /
+    // splitDaily where each value is { base, notConn } — base is
+    // Direct / Indirect / blank / other rows (and ALL rows on dates
+    // before 2026-12-01), notConn is "Not Connected" rows on/after
+    // 2026-12-01 only. Uses EihNotConn (public/legacy/not-connected.js).
+    function processCustSheet(data, startDate, endDate) {
+        const base = processDataSheet(data, startDate, endDate);
+        const cols = Object.keys((data && data[0]) || {});
+        const timeCol = cols.find(c=>c.toLowerCase().includes('time')||c.toLowerCase().includes('date'));
+        const userCol = cols.find(c=>c.toLowerCase().includes('username')||c.toLowerCase()==='user');
+        const connCol = cols.find(c=>c.toLowerCase().replace(/[\s_]+/g,'')==='connectionstatus');
+        const sdStr = toLocalDateKey(startDate) || startDate.toISOString().substring(0,10);
+        const edStr = toLocalDateKey(endDate) || endDate.toISOString().substring(0,10);
+        const split = (typeof EihNotConn !== 'undefined')
+            ? EihNotConn.splitCustRows(data || [], { timeCol, userCol, connCol, startDateKey: sdStr, endDateKey: edStr, toDateKey: toLocalDateKey })
+            : { totals: new Map(), daily: new Map() };
+        return { totals: base.totals, daily: base.daily, splitTotals: split.totals, splitDaily: split.daily };
+    }
+
+    // Base Cust + per-date Not Connected counts for one person over a list
+    // of date keys, from a processCustSheet() result.
+    function ncSplitForUser(custData, username, dateKeys) {
+        const splitDaily = (custData && custData.splitDaily) || new Map();
+        const byDate = {};
+        let custBase = 0;
+        (dateKeys||[]).forEach(dk=>{
+            const day = (splitDaily.get(username) || new Map()).get(dk) || { base: 0, notConn: 0 };
+            custBase += day.base || 0;
+            if ((day.notConn || 0) > 0) byDate[dk] = day.notConn;
+        });
+        return { custBase, notConnByDate: byDate };
+    }
+
+    // Old saved rows (before this change) carry no split fields: their whole
+    // Cust was counted, so it is all base and there is nothing pending.
+    function ncBackfillRow(r) {
+        if (!r) return r;
+        if (r.custBase === undefined) {
+            r.custBase = r.cust || 0;
+            r.notConnTotal = 0; r.notConn = 0; r.notConnApproved = 0; r.notConnByDate = {};
+        }
+        return r;
+    }
+
+    // Re-derive one row's effective Cust / pending Not Connected / Total
+    // from its base + per-date Not Connected counts and the approvals map.
+    // Provisional rows that shadow ONE person use that person's approvals
+    // (ncApprovalUsername); rows whose shadow varied day-to-day were
+    // frozen at generation time (ncApprovalFrozen) and keep their numbers.
+    function ncApplyToRow(r) {
+        if (!r) return r;
+        ncBackfillRow(r);
+        if (r.ncApprovalFrozen) {
+            r.total = (r.dss||0)+(r.ht||0)+(r.cust||0)+(r.lt||0)+(r.issues||0);
+            return r;
+        }
+        const who = r.ncApprovalUsername || r.username;
+        const f = (typeof EihNotConn !== 'undefined')
+            ? EihNotConn.deriveCustFields(who, r.custBase || 0, r.notConnByDate || {}, notConnApprovals)
+            : { cust: (r.custBase||0), custBase: (r.custBase||0), notConnTotal: 0, notConnApproved: 0, notConn: 0 };
+        r.cust = f.cust; r.notConn = f.notConn; r.notConnApproved = f.notConnApproved; r.notConnTotal = f.notConnTotal;
+        r.total = (r.dss||0)+(r.ht||0)+(r.cust||0)+(r.lt||0)+(r.issues||0);
+        return r;
+    }
+
+    // Recompute one group's totals from its rows (includes notConn).
+    function ncRecalcGroupTotals(group) {
+        const totals = { dss:0, ht:0, cust:0, notConn:0, lt:0, issues:0, total:0 };
+        (reportResults[group].results||[]).forEach(row=>{
+            totals.dss+=row.dss||0; totals.ht+=row.ht||0; totals.cust+=row.cust||0;
+            totals.notConn+=row.notConn||0; totals.lt+=row.lt||0; totals.issues+=row.issues||0;
+            totals.total+=row.total||0;
+        });
+        reportResults[group].totals = totals;
+    }
+
+    // Re-derive every row (regular + provisional, all groups) from the
+    // approvals map and refresh group totals. Used after loading a saved
+    // dashboard / range, so the numbers on screen always match the
+    // approvals stored with it.
+    function ncRecomputeAllRows() {
+        ['aedc','bss','nysc'].forEach(g=>{
+            if (!reportResults[g]) return;
+            (reportResults[g].results||[]).forEach(r=>ncApplyToRow(r));
+            (reportResults[g].provisionalResults||[]).forEach(r=>ncApplyToRow(r));
+            ncRecalcGroupTotals(g);
+        });
+    }
+
+    // Cust cell text: effective Cust, with the approved Not Connected part
+    // shown so it can be seen at a glance, e.g. "12 (+3)".
+    function ncCustDisplay(r) {
+        const eff = r.cust || 0, ap = r.notConnApproved || 0;
+        if (!eff && !ap) return '-';
+        return ap > 0
+            ? `${eff} <span style="font-size:9px;color:#15803d;font-weight:700;">(+${ap})</span>`
+            : String(eff);
+    }
+
+    // Cust cell in the Classic / paired tables: editable for admins (the
+    // "(+N)" suffix sits outside the editable span, so editing the number
+    // never eats it), plain text otherwise.
+    function ncCustCell(r, group, index, borderColor) {
+        const ap = r.notConnApproved || 0;
+        const suffix = ap > 0 ? ` <span style="font-size:9px;color:#15803d;font-weight:700;">(+${ap})</span>` : '';
+        if (!isAdminMode) return `<span style="font-weight:600;">${(r.cust||0) || '-'}</span>${suffix}`;
+        return `<span contenteditable="true" class="editable-cell" style="display:inline-block;min-width:28px;text-align:center;font-weight:600;padding:2px 4px;" onblur="updateFieldValue('${group}',${index},'cust',this.textContent.trim())">${r.cust||0}</span>${suffix}`;
+    }
+
+    // Not Connected cell: pending count, muted/amber, with the admin
+    // Approve / Revoke button beside it. No button when there is nothing
+    // pending and nothing approved.
+    function ncNotConnCell(r, group, index, borderColor) {
+        const pend = r.notConn || 0, ap = r.notConnApproved || 0;
+        let btn = '';
+        if (isAdminMode && group !== undefined && index !== undefined && index >= 0) {
+            if (pend > 0) btn = `<button onclick="ncApprovePerson('${group}',${index})" class="no-print" style="display:block;margin:2px auto 0;font-size:9px;padding:1px 6px;background:#dcfce7;color:#166534;border:1px solid #86efac;border-radius:4px;cursor:pointer;font-weight:700;white-space:nowrap;">✓ Approve</button>`;
+            else if (ap > 0) btn = `<button onclick="ncRevokePerson('${group}',${index})" class="no-print" style="display:block;margin:2px auto 0;font-size:9px;padding:1px 6px;background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;border-radius:4px;cursor:pointer;font-weight:700;white-space:nowrap;">↩ Revoke</button>`;
+        }
+        const val = pend > 0 ? `<span style="font-weight:700;">${pend}</span>` : (ap > 0 ? '<span title="All Not Connected approved">0 ✓</span>' : '-');
+        return `<span style="color:#92400e;">${val}</span>${btn}`;
+    }
+
     // Inclusive list of YYYY-MM-DD date-key strings between two date strings
     function enumerateDateKeys(startDateStr, endDateStr) {
         const keys=[];
@@ -3381,7 +3560,9 @@
             const um = dataObj.daily.get(username);
             return um ? (um.get(dateKey)||0) : 0;
         };
-        let dss=0,ht=0,cust=0,lt=0,issues=0;
+        let dss=0,ht=0,custBase=0,lt=0,issues=0;
+        const notConnByDate={};
+        const shadowByDate={};
         const feederCounts={};
         const dayLabels=[];
 
@@ -3390,8 +3571,14 @@
             const assign = sched || item.default || {mode:'manual',manual:{}};
             if(assign.mode==='shadow' && assign.shadowUsername){
                 const su = assign.shadowUsername;
+                shadowByDate[dateKey]=su;
                 dss+=dayCount(dssData,su,dateKey); ht+=dayCount(htData,su,dateKey);
-                cust+=dayCount(custData,su,dateKey); lt+=dayCount(ltData,su,dateKey);
+                // Cust split: Direct/Indirect (+ pre-Dec-1 rows) count in
+                // the base; Not Connected only counts once approved.
+                const cday = ((custData.splitDaily||new Map()).get(su)||new Map()).get(dateKey)||{base:0,notConn:0};
+                custBase+=cday.base||0;
+                if((cday.notConn||0)>0) notConnByDate[dateKey]=cday.notConn;
+                lt+=dayCount(ltData,su,dateKey);
                 issues+=dayCount(issueData,su,dateKey);
                 const srcGroup = assign.shadowGroup || group;
                 const label = (usernameMappings[srcGroup] && usernameMappings[srcGroup].get(su)) || su;
@@ -3400,12 +3587,11 @@
                 if(dayFeeder) feederCounts[dayFeeder]=(feederCounts[dayFeeder]||0)+1;
             } else {
                 const m=assign.manual||{};
-                dss+=Number(m.dss)||0; ht+=Number(m.ht)||0; cust+=Number(m.cust)||0; lt+=Number(m.lt)||0; issues+=Number(m.issues)||0;
+                dss+=Number(m.dss)||0; ht+=Number(m.ht)||0; custBase+=Number(m.cust)||0; lt+=Number(m.lt)||0; issues+=Number(m.issues)||0;
                 dayLabels.push({date:dateKey, text:'manual entry'});
             }
         });
 
-        const total=dss+ht+cust+lt+issues;
         const feederEntries=Object.entries(feederCounts).sort((a,b)=>b[1]-a[1]);
         const savedFeeder = feederEntries.length ? feederEntries[0][0] : '';
         const allFeeders = feederEntries.map(([f])=>f);
@@ -3418,11 +3604,37 @@
         else summaryLabel = `🔀 varies day-to-day (${uniqueTexts.length} assignments this period — see Work Plan)`;
 
         const pseudoUsername = 'NEW-'+item.id.slice(-6).toUpperCase();
-        return {
+        const row = {
             id: item.id, username: pseudoUsername, isProvisional: true,
-            fullname: item.name||'(unnamed)', dss, ht, cust, lt, issues, total,
+            fullname: item.name||'(unnamed)', dss, ht, cust: 0, custBase, notConnByDate,
+            notConn: 0, notConnApproved: 0, notConnTotal: 0, lt, issues, total: 0,
             status: 'present', savedFeeder, allFeeders, summaryLabel, dayLabels
         };
+        // Effective Cust: base + approved Not Connected for the shadowed
+        // person. One shadow for the whole period → their approvals apply
+        // live (ncApprovalUsername). Different shadows per day → bake the
+        // approved amount now and freeze it (the row is provisional and
+        // excluded from totals, so it never affects them either way).
+        const shadowUsers = [...new Set(Object.values(shadowByDate))];
+        if (shadowUsers.length === 1) {
+            row.ncApprovalUsername = shadowUsers[0];
+            ncApplyToRow(row);
+        } else if (shadowUsers.length > 1) {
+            let approved = 0, totalNc = 0;
+            Object.keys(notConnByDate).forEach(dk=>{
+                totalNc += notConnByDate[dk];
+                const a = (typeof EihNotConn !== 'undefined')
+                    ? (Number(notConnApprovals[EihNotConn.approvalKey(shadowByDate[dk], dk)]) || 0) : 0;
+                approved += Math.max(0, Math.min(a, notConnByDate[dk]));
+            });
+            row.ncApprovalFrozen = true;
+            row.notConnTotal = totalNc; row.notConnApproved = approved;
+            row.notConn = totalNc - approved; row.cust = custBase + approved;
+            row.total = dss + ht + row.cust + lt + issues;
+        } else {
+            ncApplyToRow(row);
+        }
+        return row;
     }
 
     // Called right after a day-specific override is cleared from the
@@ -3442,7 +3654,7 @@
         const dssData=processDataSheet(uploadedData.dss,startDate,endDate);
         const htData=processDataSheet(uploadedData.ht,startDate,endDate);
         const ltData=processDataSheet(uploadedData.lt,startDate,endDate);
-        const custData=processDataSheet(uploadedData.cust,startDate,endDate);
+        const custData=processCustSheet(uploadedData.cust,startDate,endDate);
         const issueData=processDataSheet(uploadedData.issues,startDate,endDate);
         const dateKeysInRange = enumerateDateKeys(startDateStr, endDateStr);
 
@@ -3697,7 +3909,7 @@
             const dssData=processDataSheet(uploadedData.dss,d,d);
             const htData=processDataSheet(uploadedData.ht,d,d);
             const ltData=processDataSheet(uploadedData.lt,d,d);
-            const custData=processDataSheet(uploadedData.cust,d,d);
+            const custData=processCustSheet(uploadedData.cust,d,d);
             const issueData=processDataSheet(uploadedData.issues,d,d);
             const row = computeProvisionalRow(group, item, [dateKey], dssData, htData, custData, ltData, issueData);
 
@@ -3738,7 +3950,7 @@
         const dssData=processDataSheet(uploadedData.dss,startDate,endDate);
         const htData=processDataSheet(uploadedData.ht,startDate,endDate);
         const ltData=processDataSheet(uploadedData.lt,startDate,endDate);
-        const custData=processDataSheet(uploadedData.cust,startDate,endDate);
+        const custData=processCustSheet(uploadedData.cust,startDate,endDate);
         const issueData=processDataSheet(uploadedData.issues,startDate,endDate);
         const dateKeysInRange = enumerateDateKeys(startDateStr, endDateStr);
         const row = computeProvisionalRow(group, item, dateKeysInRange, dssData, htData, custData, ltData, issueData);
@@ -3774,7 +3986,7 @@
         const dssData=processDataSheet(uploadedData.dss,startDate,endDate);
         const htData=processDataSheet(uploadedData.ht,startDate,endDate);
         const ltData=processDataSheet(uploadedData.lt,startDate,endDate);
-        const custData=processDataSheet(uploadedData.cust,startDate,endDate);
+        const custData=processCustSheet(uploadedData.cust,startDate,endDate);
         const issueData=processDataSheet(uploadedData.issues,startDate,endDate);
 
         // Last FID (per asset) is tied to the report's date range, not to the
@@ -3786,30 +3998,41 @@
         // enumerator in one group (e.g. BSS) may be set to "shadow" an
         // enumerator from a DIFFERENT group (e.g. AEDC or NYSC), and that
         // buddy's numbers need to already be computed regardless of group order.
+        // The date list is needed in Pass 1 too: the Not Connected split
+        // is per person per date (and only for dates >= 2026-12-01).
+        const dateKeysInRange = enumerateDateKeys(startDateStr, endDateStr);
+
         const groupResultsTemp = {};
         ['aedc','bss','nysc'].forEach(group=>{
-            const results=[]; let totals={dss:0,ht:0,cust:0,lt:0,issues:0,total:0};
+            const results=[]; let totals={dss:0,ht:0,cust:0,notConn:0,lt:0,issues:0,total:0};
             usernameMappings[group].forEach((fullname,username)=>{
-                const dss=dssData.totals.get(username)||0, ht=htData.totals.get(username)||0, cust=custData.totals.get(username)||0, lt=ltData.totals.get(username)||0, issues=issueData.totals.get(username)||0;
-                const total=dss+ht+cust+lt+issues;
+                const dss=dssData.totals.get(username)||0, ht=htData.totals.get(username)||0, lt=ltData.totals.get(username)||0, issues=issueData.totals.get(username)||0;
+                // Cust split: Direct/Indirect (+ pre-Dec-1 rows) in the
+                // base; Not Connected only counts in Cust/Total once a
+                // supervisor approves it for that person and date.
+                const split = ncSplitForUser(custData, username, dateKeysInRange);
+                const row = { username, fullname, dss, ht, cust: 0, custBase: split.custBase,
+                    notConnByDate: split.notConnByDate, notConn: 0, notConnApproved: 0,
+                    notConnTotal: 0, lt, issues, total: 0, status: 'present',
+                    excuseRemark: '', excuseApproval: 'pending', zeroRemark: '',
+                    savedFeeder: '' };
+                ncApplyToRow(row);
                 let status='present';
                 let autoExcuseRemark='', autoExcuseApproval='pending';
-                if(total===0&&group==='nysc'&&shouldBeExcused(fullname,startDateStr)){
+                if(row.total===0&&group==='nysc'&&shouldBeExcused(fullname,startDateStr)){
                     status='excused';
                     autoExcuseRemark='On CDS';
                     autoExcuseApproval='approved';
                 }
                 // Carry over existing remarks (but auto-excuse overrides blank ones)
                 const existingRemark = remarksData[username] || {};
-                const finalRemark = status==='excused'&&autoExcuseRemark ? autoExcuseRemark : (existingRemark.excuseRemark||'');
-                const finalApproval = status==='excused'&&autoExcuseRemark ? autoExcuseApproval : (existingRemark.excuseApproval||'pending');
-                results.push({username,fullname,dss,ht,cust,lt,issues,total,status,
-                    excuseRemark: finalRemark,
-                    excuseApproval: finalApproval,
-                    zeroRemark: existingRemark.zeroRemark||'',
-                    savedFeeder: (total>0) ? (getTopFeeder(username, startDateStr, endDateStr)||'') : ''
-                });
-                totals.dss+=dss;totals.ht+=ht;totals.cust+=cust;totals.lt+=lt;totals.issues+=issues;totals.total+=total;
+                row.status = status;
+                row.excuseRemark = status==='excused'&&autoExcuseRemark ? autoExcuseRemark : (existingRemark.excuseRemark||'');
+                row.excuseApproval = status==='excused'&&autoExcuseRemark ? autoExcuseApproval : (existingRemark.excuseApproval||'pending');
+                row.zeroRemark = existingRemark.zeroRemark||'';
+                row.savedFeeder = (row.total>0) ? (getTopFeeder(username, startDateStr, endDateStr)||'') : '';
+                results.push(row);
+                totals.dss+=dss;totals.ht+=ht;totals.cust+=row.cust;totals.notConn+=row.notConn;totals.lt+=lt;totals.issues+=issues;totals.total+=row.total;
             });
             results.sort((a,b)=>b.total-a.total);
             groupResultsTemp[group]={results,totals};
@@ -3825,7 +4048,7 @@
         // worked with someone different (or logged manual numbers instead).
         // We walk every date in the report's range and resolve each day
         // independently, so someone can shadow a different enumerator each day.
-        const dateKeysInRange = enumerateDateKeys(startDateStr, endDateStr);
+        // (dateKeysInRange is declared before Pass 1 — the Cust split needs it.)
 
         ['aedc','bss','nysc'].forEach(group=>{
             const {results,totals}=groupResultsTemp[group];
@@ -3860,7 +4083,7 @@
     function renderResultsTable(group) {
         const {results,totals,provisionalResults}=reportResults[group];
         const tbody=document.getElementById(`${group}Body`), tfoot=document.getElementById(`${group}Foot`);
-        tbody.innerHTML=results.map((r,i)=>`<tr class="${i%2===0?'bg-white':'bg-gray-50'}"><td class="px-3 py-1 border text-sm">${i+1}</td><td class="px-3 py-1 border font-mono text-xs">${escapeHtml(r.username)}</td><td class="px-3 py-1 border text-sm">${escapeHtml(r.fullname)}</td><td class="px-3 py-1 border text-center text-sm">${r.dss||'-'}</td><td class="px-3 py-1 border text-center text-sm">${r.ht||'-'}</td><td class="px-3 py-1 border text-center text-sm">${r.cust||'-'}</td><td class="px-3 py-1 border text-center text-sm">${r.lt||'-'}</td><td class="px-3 py-1 border text-center text-sm">${r.issues||'-'}</td><td class="px-3 py-1 border text-center"><select class="status-select status-${r.status}" onchange="updateStatus('${group}',${i},this.value)"><option value="present" ${r.status==='present'?'selected':''}>✓ Present</option><option value="absent" ${r.status==='absent'?'selected':''}>Absent</option><option value="sick" ${r.status==='sick'?'selected':''}>Sick</option><option value="excused" ${r.status==='excused'?'selected':''}>Excused</option><option value="supervision" ${r.status==='supervision'?'selected':''}>🕵️ ON SUPERVISION</option></select></td></tr>`).join('');
+        tbody.innerHTML=results.map((r,i)=>`<tr class="${i%2===0?'bg-white':'bg-gray-50'}"><td class="px-3 py-1 border text-sm">${i+1}</td><td class="px-3 py-1 border font-mono text-xs">${escapeHtml(r.username)}</td><td class="px-3 py-1 border text-sm">${escapeHtml(r.fullname)}</td><td class="px-3 py-1 border text-center text-sm">${r.dss||'-'}</td><td class="px-3 py-1 border text-center text-sm">${r.ht||'-'}</td><td class="px-3 py-1 border text-center text-sm">${ncCustDisplay(r)}</td><td class="px-3 py-1 border text-center text-sm" style="background:#fffbeb;color:#92400e;">${r.notConn||'-'}</td><td class="px-3 py-1 border text-center text-sm">${r.lt||'-'}</td><td class="px-3 py-1 border text-center text-sm">${r.issues||'-'}</td><td class="px-3 py-1 border text-center"><select class="status-select status-${r.status}" onchange="updateStatus('${group}',${i},this.value)"><option value="present" ${r.status==='present'?'selected':''}>✓ Present</option><option value="absent" ${r.status==='absent'?'selected':''}>Absent</option><option value="sick" ${r.status==='sick'?'selected':''}>Sick</option><option value="excused" ${r.status==='excused'?'selected':''}>Excused</option><option value="supervision" ${r.status==='supervision'?'selected':''}>🕵️ ON SUPERVISION</option></select></td></tr>`).join('');
 
         // Append clearly-flagged rows for new/not-yet-onboarded enumerators.
         // These are NOT included in the totals footer below.
@@ -3871,15 +4094,16 @@
                 <td class="px-3 py-1 border text-sm">${escapeHtml(r.fullname)}<div style="font-size:10px;color:#92400e;font-weight:500;">${escapeHtml(r.summaryLabel||'')}</div></td>
                 <td class="px-3 py-1 border text-center text-sm">${r.dss||'-'}</td>
                 <td class="px-3 py-1 border text-center text-sm">${r.ht||'-'}</td>
-                <td class="px-3 py-1 border text-center text-sm">${r.cust||'-'}</td>
+                <td class="px-3 py-1 border text-center text-sm">${ncCustDisplay(r)}</td>
+                <td class="px-3 py-1 border text-center text-sm" style="background:#fffbeb;color:#92400e;">${r.notConn||'-'}</td>
                 <td class="px-3 py-1 border text-center text-sm">${r.lt||'-'}</td>
                 <td class="px-3 py-1 border text-center text-sm">${r.issues||'-'}</td>
                 <td class="px-3 py-1 border text-center"><select class="status-select status-${r.status}" onchange="updateProvisionalStatus('${group}','${r.id}',this.value)"><option value="present" ${r.status==='present'?'selected':''}>✓ Present</option><option value="absent" ${r.status==='absent'?'selected':''}>Absent</option><option value="sick" ${r.status==='sick'?'selected':''}>Sick</option><option value="excused" ${r.status==='excused'?'selected':''}>Excused</option><option value="supervision" ${r.status==='supervision'?'selected':''}>🕵️ ON SUPERVISION</option></select></td>
             </tr>`).join('');
         }
 
-        tfoot.innerHTML=`<tr><td class="px-3 py-2 border" colspan="3">TOTAL (${results.length})</td><td class="px-3 py-2 border text-center">${totals.dss}</td><td class="px-3 py-2 border text-center">${totals.ht}</td><td class="px-3 py-2 border text-center">${totals.cust}</td><td class="px-3 py-2 border text-center">${totals.lt}</td><td class="px-3 py-2 border text-center">${totals.issues}</td><td class="px-3 py-2 border text-center font-bold">${totals.total}</td></tr>`
-            + (provisionalResults && provisionalResults.length ? `<tr><td colspan="9" style="padding:5px 10px;font-size:11px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;">🆕 ${provisionalResults.length} new enumerator${provisionalResults.length>1?'s':''} shown above, awaiting license/username — excluded from the total above. Onboard them from the "New Enumerators" panel once their username is ready.</td></tr>` : '');
+        tfoot.innerHTML=`<tr><td class="px-3 py-2 border" colspan="3">TOTAL (${results.length})</td><td class="px-3 py-2 border text-center">${totals.dss}</td><td class="px-3 py-2 border text-center">${totals.ht}</td><td class="px-3 py-2 border text-center">${totals.cust}</td><td class="px-3 py-2 border text-center" style="background:#fffbeb;color:#92400e;">${totals.notConn||0}</td><td class="px-3 py-2 border text-center">${totals.lt}</td><td class="px-3 py-2 border text-center">${totals.issues}</td><td class="px-3 py-2 border text-center font-bold">${totals.total}</td></tr>`
+            + (provisionalResults && provisionalResults.length ? `<tr><td colspan="10" style="padding:5px 10px;font-size:11px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;">🆕 ${provisionalResults.length} new enumerator${provisionalResults.length>1?'s':''} shown above, awaiting license/username — excluded from the total above. Onboard them from the "New Enumerators" panel once their username is ready.</td></tr>` : '');
     }
 
     function updateStatus(group, index, status) {
@@ -4057,6 +4281,202 @@
         showStatus(`Remark applied to ${changed} person(s). Select more to assign a different remark, or close when done.`, 'success');
     }
 
+    // ============================================
+    // NOT CONNECTED APPROVALS (Dec 2026 rule)
+    // ============================================
+    // From 2026-12-01, "Not Connected" captures don't count in Cust /
+    // Total / Status % until a supervisor approves them for that person
+    // and date. Approvals live in `notConnApprovals` (key
+    // "<username>::<YYYY-MM-DD>" -> approved count) and are saved with
+    // the dashboard — see public/legacy/not-connected.js (EihNotConn).
+    //
+    // Approving sets the approval count for EVERY date in the row's
+    // notConnByDate to that date's Not Connected count; revoking clears
+    // them all. The row is then re-derived (ncApplyToRow) so Cust /
+    // Total / Status update immediately in Classic, Command Center and
+    // the public view. Persistence: a single-day dashboard is saved with
+    // saveDashboardToCloud(); a date RANGE is not a saved record, so the
+    // approval is written into each single-day dashboard in the range
+    // instead (ncPatchDayApprovals), which is what every view loads from.
+    let ncBulkPeople = []; // [{group, index, username, fullname, pending, approved, dates}]
+
+    function ncSetPersonApproval(group, index, approve) {
+        const r = (reportResults[group] && reportResults[group].results || [])[index];
+        if (!r) return false;
+        const byDate = r.notConnByDate || {};
+        const dates = Object.keys(byDate);
+        if (!dates.length) return false;
+        dates.forEach(dk=>{
+            const key = (typeof EihNotConn !== 'undefined') ? EihNotConn.approvalKey(r.username, dk) : (String(r.username||'').toLowerCase() + '::' + dk);
+            if (approve) notConnApprovals[key] = byDate[dk];
+            else delete notConnApprovals[key];
+        });
+        ncApplyToRow(r);
+        ncRecalcGroupTotals(group);
+        return true;
+    }
+
+    async function ncApprovePerson(group, index) {
+        if (!isAdminMode) { showStatus('Admin only', 'error'); return; }
+        const r = (reportResults[group] && reportResults[group].results || [])[index];
+        if (!r || !ncSetPersonApproval(group, index, true)) return;
+        updateDashboard();
+        await ncPersistApprovals();
+        showStatus(`Approved ${r.notConnApproved || 0} Not Connected capture(s) for ${r.fullname} — now counted in Cust / Total.`, 'success');
+    }
+
+    async function ncRevokePerson(group, index) {
+        if (!isAdminMode) { showStatus('Admin only', 'error'); return; }
+        const r = (reportResults[group] && reportResults[group].results || [])[index];
+        if (!r || !ncSetPersonApproval(group, index, false)) return;
+        updateDashboard();
+        await ncPersistApprovals();
+        showStatus(`Revoked Not Connected approval for ${r.fullname} — their Not Connected captures no longer count.`, 'success');
+    }
+
+    function ncRangeDates() {
+        const dk = reportResults.dateKey || '';
+        if (reportResults.isDateRange && dk.includes('_to_')) {
+            const parts = dk.split('_to_');
+            return [parts[0], parts[1] || parts[0]];
+        }
+        return [dk, reportResults.endDateKey || dk];
+    }
+
+    async function ncPersistApprovals() {
+        if (!firebaseInitialized || !currentUser || !reportResults.dateKey) return;
+        if (reportResults.isDateRange) {
+            // A range is a computed view, not a saved record: write the
+            // approval into each single-day dashboard in the range.
+            const [start, end] = ncRangeDates();
+            for (const dk of enumerateDateKeys(start, end)) await ncPatchDayApprovals(dk);
+            await loadSavedDashboards();
+        } else {
+            await saveDashboardToCloud();
+        }
+    }
+
+    async function ncPatchDayApprovals(dateKey) {
+        try {
+            const ref = database.ref(`dashboards/${dateKey}`);
+            const snap = await ref.once('value');
+            const saved = snap.val();
+            if (!saved) return;
+            const dayMap = (typeof EihNotConn !== 'undefined') ? EihNotConn.approvalsFromRecords(saved.notConnApprovals) : {};
+            // This date's in-memory approvals overwrite the day's stored
+            // ones (including revokes, which simply drop the key).
+            Object.keys(dayMap).forEach(k=>{ if (k.endsWith('::' + dateKey)) delete dayMap[k]; });
+            Object.keys(notConnApprovals).forEach(k=>{ if (k.endsWith('::' + dateKey)) dayMap[k] = notConnApprovals[k]; });
+            saved.notConnApprovals = (typeof EihNotConn !== 'undefined') ? EihNotConn.approvalsToRecords(dayMap) : [];
+            saved.savedAt = Date.now();
+            await ref.set(saved);
+        } catch(e){ console.error('ncPatchDayApprovals', e); }
+    }
+
+    // ─── Bulk approvals modal ──────────────────────────────────────
+    function ncCollectPending() {
+        const people = [];
+        ['aedc','bss','nysc'].forEach(g=>{
+            (reportResults[g].results||[]).forEach((r,i)=>{
+                if ((r.notConn||0) > 0) people.push({ group:g, index:i, username:r.username, fullname:r.fullname, pending:r.notConn, approved:r.notConnApproved||0, dates:Object.keys(r.notConnByDate||{}) });
+            });
+        });
+        return people.sort((a,b)=>b.pending-a.pending);
+    }
+
+    function ncCollectApproved() {
+        const people = [];
+        ['aedc','bss','nysc'].forEach(g=>{
+            (reportResults[g].results||[]).forEach((r,i)=>{
+                if ((r.notConn||0) === 0 && (r.notConnApproved||0) > 0) people.push({ group:g, index:i, username:r.username, fullname:r.fullname, approved:r.notConnApproved||0, dates:Object.keys(r.notConnByDate||{}) });
+            });
+        });
+        return people.sort((a,b)=>b.approved-a.approved);
+    }
+
+    function openNcApprovalsModal() {
+        if (!isAdminMode) { showStatus('Admin only', 'error'); return; }
+        ncRenderBulkList();
+        document.getElementById('ncApprovalsModal').classList.remove('hidden');
+    }
+
+    function closeNcApprovalsModal() {
+        document.getElementById('ncApprovalsModal').classList.add('hidden');
+    }
+
+    function ncRenderBulkList() {
+        const container = document.getElementById('ncPersonList');
+        const approvedSection = document.getElementById('ncApprovedSection');
+        ncBulkPeople = ncCollectPending();
+        const groupColors = { aedc: '#2563eb', bss: '#16a34a', nysc: '#ea580c' };
+        const dateLabel = p => p.dates.length === 1 ? p.dates[0] : (p.dates.length ? `${p.dates[0]} → ${p.dates[p.dates.length-1]} (${p.dates.length} days)` : (reportResults.dateKey || ''));
+        if (!ncBulkPeople.length) {
+            container.innerHTML = '<div style="padding:10px;text-align:center;color:#16a34a;font-size:0.8rem;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;">✅ Nobody has unapproved Not Connected captures for this date / range.</div>';
+        } else {
+            container.innerHTML = ncBulkPeople.map((p, idx) => `
+                <label style="display:flex;align-items:flex-start;gap:8px;padding:7px 10px;background:${idx%2===0?'#fffbeb':'#fff'};border:1px solid #fde68a;border-radius:6px;cursor:pointer;">
+                    <input type="checkbox" class="nc-check" data-idx="${idx}" checked
+                        onchange="ncBulkUpdateCount()"
+                        style="margin-top:2px;accent-color:#d97706;width:14px;height:14px;flex-shrink:0;">
+                    <div style="flex:1;min-width:0;">
+                        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                            <span style="font-size:0.75rem;font-weight:700;color:#1e293b;">${escapeHtml(p.fullname)}</span>
+                            <span style="font-size:9px;font-weight:700;color:white;background:${groupColors[p.group]||'#64748b'};padding:1px 5px;border-radius:3px;">${p.group.toUpperCase()}</span>
+                            <span style="font-size:0.7rem;font-weight:700;color:#92400e;">${p.pending} Not Connected</span>
+                            ${p.approved ? `<span style="font-size:0.65rem;color:#15803d;">(+${p.approved} already approved)</span>` : ''}
+                        </div>
+                        <div style="font-size:0.65rem;color:#9ca3af;margin-top:2px;">${escapeHtml(dateLabel(p))}</div>
+                    </div>
+                </label>`).join('');
+        }
+        const approved = ncCollectApproved();
+        approvedSection.innerHTML = approved.length
+            ? `<div style="font-size:0.75rem;font-weight:600;color:#374151;margin-bottom:6px;">Already approved — counting in Cust / Total</div>` +
+              approved.map(p => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:6px;margin-bottom:4px;">
+                    <div style="min-width:0;"><span style="font-size:0.75rem;font-weight:700;color:#1e293b;">${escapeHtml(p.fullname)}</span> <span style="font-size:9px;font-weight:700;color:white;background:${groupColors[p.group]||'#64748b'};padding:1px 5px;border-radius:3px;">${p.group.toUpperCase()}</span> <span style="font-size:0.7rem;color:#15803d;">${p.approved} approved</span></div>
+                    <button onclick="ncRevokeFromBulk('${p.group}',${p.index})" style="font-size:10px;padding:2px 8px;background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;border-radius:4px;cursor:pointer;font-weight:700;flex-shrink:0;">↩ Revoke</button>
+                </div>`).join('')
+            : '';
+        ncBulkUpdateCount();
+    }
+
+    function ncBulkSelectAll(checked) {
+        document.querySelectorAll('.nc-check').forEach(cb => { cb.checked = checked; });
+        ncBulkUpdateCount();
+    }
+
+    function ncBulkUpdateCount() {
+        const n = document.querySelectorAll('.nc-check:checked').length;
+        const el = document.getElementById('ncSelectedCount');
+        if (el) el.textContent = n ? `${n} selected` : '';
+    }
+
+    async function ncApproveSelected() {
+        if (!isAdminMode) return;
+        const checked = document.querySelectorAll('.nc-check:checked');
+        if (!checked.length) { showStatus('No people selected', 'warning'); return; }
+        let changed = 0, added = 0;
+        checked.forEach(cb => {
+            const p = ncBulkPeople[parseInt(cb.dataset.idx)];
+            if (!p) return;
+            const r = (reportResults[p.group].results||[])[p.index];
+            const before = r ? (r.notConnApproved||0) : 0;
+            if (ncSetPersonApproval(p.group, p.index, true)) {
+                changed++;
+                added += ((reportResults[p.group].results[p.index]||{}).notConnApproved||0) - before;
+            }
+        });
+        ncRenderBulkList();
+        updateDashboard();
+        await ncPersistApprovals();
+        showStatus(`Approved Not Connected for ${changed} person(s) — ${added} capture(s) now count in Cust / Total.`, 'success');
+    }
+
+    async function ncRevokeFromBulk(group, index) {
+        await ncRevokePerson(group, index);
+        ncRenderBulkList();
+    }
+
     // Admin: approve/reject excuse inline
     function updateExcuseApproval(group, index, approval) {
         if (!isAdminMode) return;
@@ -4143,11 +4563,15 @@
         const r = reportResults[group].results[index];
         const num = parseInt(newVal) || 0;
         r[field] = num;
+        // Editing Cust edits the EFFECTIVE number (base + approved). Keep
+        // the approved part intact by moving the base, so the "(+N)" shown
+        // next to it stays truthful.
+        if (field === 'cust') r.custBase = Math.max(0, num - (r.notConnApproved || 0));
         // Recalculate total
         r.total = (r.dss||0) + (r.ht||0) + (r.cust||0) + (r.lt||0) + (r.issues||0);
         // Recalculate group totals
-        const totals = { dss:0,ht:0,cust:0,lt:0,issues:0,total:0 };
-        reportResults[group].results.forEach(row=>{ totals.dss+=row.dss||0;totals.ht+=row.ht||0;totals.cust+=row.cust||0;totals.lt+=row.lt||0;totals.issues+=row.issues||0;totals.total+=row.total||0; });
+        const totals = { dss:0,ht:0,cust:0,notConn:0,lt:0,issues:0,total:0 };
+        reportResults[group].results.forEach(row=>{ totals.dss+=row.dss||0;totals.ht+=row.ht||0;totals.cust+=row.cust||0;totals.notConn+=row.notConn||0;totals.lt+=row.lt||0;totals.issues+=row.issues||0;totals.total+=row.total||0; });
         reportResults[group].totals = totals;
         updateDashboard();
     }
@@ -4190,14 +4614,21 @@
                 saveProvisionalToCloud();
             }
             provRow.dss=provRow.ht=provRow.cust=provRow.lt=provRow.issues=provRow.total=0;
+            provRow.custBase=0; provRow.notConn=0; provRow.notConnApproved=0; provRow.notConnTotal=0; provRow.notConnByDate={};
+            delete provRow.ncApprovalUsername; delete provRow.ncApprovalFrozen;
             provRow.summaryLabel = 'No one picked yet for this date — click "Generate Report" again once you\'ve reselected, for exact numbers.';
         } else {
             const [srcGroup, srcUsername] = value.split('::');
             const buddyRow = ((reportResults[srcGroup]||{}).results||[]).find(r=>r.username===srcUsername);
             if (!buddyRow) { showStatus("Could not find that enumerator's numbers for this date", 'error'); return; }
-            provRow.dss = buddyRow.dss||0; provRow.ht = buddyRow.ht||0; provRow.cust = buddyRow.cust||0;
+            provRow.dss = buddyRow.dss||0; provRow.ht = buddyRow.ht||0;
             provRow.lt = buddyRow.lt||0; provRow.issues = buddyRow.issues||0;
-            provRow.total = provRow.dss+provRow.ht+provRow.cust+provRow.lt+provRow.issues;
+            // Copy the Cust split too, so the provisional row shows the
+            // same effective Cust / pending Not Connected as the buddy.
+            provRow.custBase = buddyRow.custBase||0;
+            provRow.notConnByDate = {...(buddyRow.notConnByDate||{})};
+            provRow.ncApprovalUsername = srcUsername; delete provRow.ncApprovalFrozen;
+            ncApplyToRow(provRow);
             provRow.savedFeeder = buddyRow.savedFeeder || provRow.savedFeeder || '';
             provRow.summaryLabel = `🤝 worked with ${buddyRow.fullname||srcUsername} (${srcGroup.toUpperCase()})`;
 
@@ -4416,7 +4847,7 @@
             // Remark cell
             let remarkCell = buildRemarkCellEditable(r, group, i, colors[group].border);
             statusDisplay = buildStatusCellWithOverride(r, group, i, statusDisplay, isDateRange);
-            return `<tr style="background:${i%2===0?colors[group].bg:'#fff'};"><td style="border:1px solid ${colors[group].border};padding:4px 8px;">${i+1}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;">${escapeHtml(r.fullname)}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;">${makeEditableCell(r.dss,group,i,'dss',colors[group].border)}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;">${makeEditableCell(r.ht,group,i,'ht',colors[group].border)}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;">${makeEditableCell(r.cust,group,i,'cust',colors[group].border)}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;">${makeEditableCell(r.lt,group,i,'lt',colors[group].border)}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;">${makeEditableCell(r.issues,group,i,'issues',colors[group].border)}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;font-weight:600;">${r.total}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;">${statusDisplay}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;min-width:100px;max-width:160px;word-break:break-word;">${feederCell}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;min-width:120px;">${remarkCell}</td></tr>`;
+            return `<tr style="background:${i%2===0?colors[group].bg:'#fff'};"><td style="border:1px solid ${colors[group].border};padding:4px 8px;">${i+1}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;">${escapeHtml(r.fullname)}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;">${makeEditableCell(r.dss,group,i,'dss',colors[group].border)}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;">${makeEditableCell(r.ht,group,i,'ht',colors[group].border)}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;">${ncCustCell(r,group,i,colors[group].border)}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;background:#fffbeb;">${ncNotConnCell(r,group,i,colors[group].border)}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;">${makeEditableCell(r.lt,group,i,'lt',colors[group].border)}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;">${makeEditableCell(r.issues,group,i,'issues',colors[group].border)}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;font-weight:600;">${r.total}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;">${statusDisplay}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;min-width:100px;max-width:160px;word-break:break-word;">${feederCell}</td><td style="border:1px solid ${colors[group].border};padding:4px 8px;text-align:center;min-width:120px;">${remarkCell}</td></tr>`;
         }).join('');
 
         // Append clearly-flagged rows for new/not-yet-onboarded enumerators —
@@ -4442,7 +4873,8 @@
                     <td style="border:1px solid #fde68a;padding:4px 8px;">${nameCell}</td>
                     <td style="border:1px solid #fde68a;padding:4px 8px;text-align:center;">${r.dss||'-'}</td>
                     <td style="border:1px solid #fde68a;padding:4px 8px;text-align:center;">${r.ht||'-'}</td>
-                    <td style="border:1px solid #fde68a;padding:4px 8px;text-align:center;">${r.cust||'-'}</td>
+                    <td style="border:1px solid #fde68a;padding:4px 8px;text-align:center;">${ncCustDisplay(r)}</td>
+                    <td style="border:1px solid #fde68a;padding:4px 8px;text-align:center;background:#fffbeb;color:#92400e;">${r.notConn||'-'}</td>
                     <td style="border:1px solid #fde68a;padding:4px 8px;text-align:center;">${r.lt||'-'}</td>
                     <td style="border:1px solid #fde68a;padding:4px 8px;text-align:center;">${r.issues||'-'}</td>
                     <td style="border:1px solid #fde68a;padding:4px 8px;text-align:center;font-weight:600;">${r.total||0}</td>
@@ -4454,7 +4886,7 @@
         }
 
         const t=totals||{};
-        tfoot.innerHTML=`<tr><td style="border:1px solid ${colors[group].border};padding:6px 8px;" colspan="2">TOTAL (${(results||[]).length})</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;text-align:center;">${t.dss||0}</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;text-align:center;">${t.ht||0}</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;text-align:center;">${t.cust||0}</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;text-align:center;">${t.lt||0}</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;text-align:center;">${t.issues||0}</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;text-align:center;">${t.total||0}</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;"></td><td style="border:1px solid ${colors[group].border};padding:6px 8px;"></td><td style="border:1px solid ${colors[group].border};padding:6px 8px;"></td></tr>`;
+        tfoot.innerHTML=`<tr><td style="border:1px solid ${colors[group].border};padding:6px 8px;" colspan="2">TOTAL (${(results||[]).length})</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;text-align:center;">${t.dss||0}</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;text-align:center;">${t.ht||0}</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;text-align:center;">${t.cust||0}</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;text-align:center;background:#fffbeb;color:#92400e;">${t.notConn||0}</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;text-align:center;">${t.lt||0}</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;text-align:center;">${t.issues||0}</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;text-align:center;">${t.total||0}</td><td style="border:1px solid ${colors[group].border};padding:6px 8px;"></td><td style="border:1px solid ${colors[group].border};padding:6px 8px;"></td><td style="border:1px solid ${colors[group].border};padding:6px 8px;"></td></tr>`;
     }
 
     // Build remark cell for a result row
@@ -4496,10 +4928,10 @@
 
     function updateLegacyGrandTotal() {
         const groups=[{name:'AEDC',data:reportResults.aedc.totals||{},color:'#3b82f6'},{name:'BSS',data:reportResults.bss.totals||{},color:'#22c55e'},{name:'NYSC',data:reportResults.nysc.totals||{},color:'#f97316'}];
-        const gt={dss:0,ht:0,cust:0,lt:0,issues:0,total:0};
+        const gt={dss:0,ht:0,cust:0,notConn:0,lt:0,issues:0,total:0};
         groups.forEach(g=>{Object.keys(gt).forEach(k=>gt[k]+=g.data[k]||0);});
-        document.getElementById('grandTotalBody').innerHTML=groups.map((g,i)=>`<tr style="background:${i%2===0?'#faf5ff':'#fff'};"><td style="border:1px solid #e9d5ff;padding:6px 8px;"><span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:10px;height:10px;background:${g.color};border-radius:50%;"></span>${g.name}</span></td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.dss||0}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.ht||0}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.cust||0}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.lt||0}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.issues||0}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;font-weight:600;">${g.data.total||0}</td></tr>`).join('');
-        document.getElementById('grandTotalFoot').innerHTML=`<tr><td style="border:1px solid #e9d5ff;padding:6px 8px;">GRAND TOTAL</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.dss}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.ht}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.cust}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.lt}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.issues}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.total}</td></tr>`;
+        document.getElementById('grandTotalBody').innerHTML=groups.map((g,i)=>`<tr style="background:${i%2===0?'#faf5ff':'#fff'};"><td style="border:1px solid #e9d5ff;padding:6px 8px;"><span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:10px;height:10px;background:${g.color};border-radius:50%;"></span>${g.name}</span></td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.dss||0}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.ht||0}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.cust||0}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;background:#fffbeb;color:#92400e;">${g.data.notConn||0}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.lt||0}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.issues||0}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;font-weight:600;">${g.data.total||0}</td></tr>`).join('');
+        document.getElementById('grandTotalFoot').innerHTML=`<tr><td style="border:1px solid #e9d5ff;padding:6px 8px;">GRAND TOTAL</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.dss}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.ht}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.cust}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;background:#fffbeb;color:#92400e;">${gt.notConn}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.lt}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.issues}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.total}</td></tr>`;
         renderFeederSummary();
     }
 
@@ -4704,7 +5136,7 @@
         const tbody=document.getElementById(`paired${capType}Body`), tfoot=document.getElementById(`paired${capType}Foot`);
         const borderColor=type==='aedcNysc'?'#bfdbfe':'#bbf7d0', bgColor1=type==='aedcNysc'?'#eff6ff':'#f0fdf4';
         const statusColors={present:{bg:'#dcfce7',color:'#166534'},absent:{bg:'#fee2e2',color:'#991b1b'},sick:{bg:'#fef3c7',color:'#92400e'},excused:{bg:'#e0e7ff',color:'#3730a3'},supervision:{bg:'#ede9fe',color:'#5b21b6'}};
-        let totals={dss:0,ht:0,cust:0,lt:0,issues:0,total:0}, html='';
+        let totals={dss:0,ht:0,cust:0,notConn:0,lt:0,issues:0,total:0}, html='';
 
         teams.forEach((team,ti)=>{
             const isTeamA=type==='aedcNysc';
@@ -4725,11 +5157,13 @@
                 // Editable cells
                 const dssCell = makeEditableCell(person.dss,grp,resultIdx,'dss',borderColor);
                 const htCell = makeEditableCell(person.ht,grp,resultIdx,'ht',borderColor);
-                const custCell = makeEditableCell(person.cust,grp,resultIdx,'cust',borderColor);
+                const custCell = ncCustCell(person,grp,resultIdx,borderColor);
+                const notConnCell = ncNotConnCell(person,grp,resultIdx,borderColor);
                 const ltCell = makeEditableCell(person.lt,grp,resultIdx,'lt',borderColor);
                 const issuesCell = makeEditableCell(person.issues,grp,resultIdx,'issues',borderColor);
-                // Remark cell
-                let remarkCell = buildRemarkCell(person, grp, resultIdx, borderColor);
+                // Remark cell (editable version, so the Not Connected pending
+                // remark shows here exactly as in the Classic table)
+                let remarkCell = buildRemarkCellEditable(person, grp, resultIdx, borderColor);
                 const rStartDate = reportResults.dateKey || null;
                 const rEndDate = reportResults.endDateKey || rStartDate;
                 const hasPersonWork = (person.total||0) > 0 && person.status === 'present';
@@ -4738,22 +5172,22 @@
                     : null;
                 const feederIdx = hasPersonWork ? resultIdx : -2;
                 const feederCell = buildFeederCell(person.username, feeder||'—', grp, feederIdx, borderColor);
-                html+=`<tr style="background:${rowBg};">${teamCell}<td style="border:1px solid ${borderColor};padding:4px 8px;">${escapeHtml(person.fullname)}${roleTag}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;">${dssCell}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;">${htCell}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;">${custCell}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;">${ltCell}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;">${issuesCell}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;font-weight:600;">${person.total}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;">${statusDisplay}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;max-width:110px;font-size:10px;">${feederCell}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;min-width:110px;">${remarkCell}</td></tr>`;
-                totals.dss+=person.dss||0;totals.ht+=person.ht||0;totals.cust+=person.cust||0;totals.lt+=person.lt||0;totals.issues+=person.issues||0;totals.total+=person.total||0;
+                html+=`<tr style="background:${rowBg};">${teamCell}<td style="border:1px solid ${borderColor};padding:4px 8px;">${escapeHtml(person.fullname)}${roleTag}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;">${dssCell}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;">${htCell}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;">${custCell}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;background:#fffbeb;">${notConnCell}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;">${ltCell}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;">${issuesCell}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;font-weight:600;">${person.total}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;">${statusDisplay}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;max-width:110px;font-size:10px;">${feederCell}</td><td style="border:1px solid ${borderColor};padding:4px 8px;text-align:center;min-width:110px;">${remarkCell}</td></tr>`;
+                totals.dss+=person.dss||0;totals.ht+=person.ht||0;totals.cust+=person.cust||0;totals.notConn+=person.notConn||0;totals.lt+=person.lt||0;totals.issues+=person.issues||0;totals.total+=person.total||0;
             });
         });
 
         tbody.innerHTML=html;
-        tfoot.innerHTML=`<tr><td style="border:1px solid ${borderColor};padding:6px 8px;" colspan="2">TOTAL (${teams.length} teams / ${teams.reduce((n,t)=>n+t.members.length,0)} members)</td><td style="border:1px solid ${borderColor};padding:6px 8px;text-align:center;">${totals.dss}</td><td style="border:1px solid ${borderColor};padding:6px 8px;text-align:center;">${totals.ht}</td><td style="border:1px solid ${borderColor};padding:6px 8px;text-align:center;">${totals.cust}</td><td style="border:1px solid ${borderColor};padding:6px 8px;text-align:center;">${totals.lt}</td><td style="border:1px solid ${borderColor};padding:6px 8px;text-align:center;">${totals.issues}</td><td style="border:1px solid ${borderColor};padding:6px 8px;text-align:center;">${totals.total}</td><td style="border:1px solid ${borderColor};padding:6px 8px;"></td><td style="border:1px solid ${borderColor};padding:6px 8px;"></td><td style="border:1px solid ${borderColor};padding:6px 8px;"></td></tr>`;
+        tfoot.innerHTML=`<tr><td style="border:1px solid ${borderColor};padding:6px 8px;" colspan="2">TOTAL (${teams.length} teams / ${teams.reduce((n,t)=>n+t.members.length,0)} members)</td><td style="border:1px solid ${borderColor};padding:6px 8px;text-align:center;">${totals.dss}</td><td style="border:1px solid ${borderColor};padding:6px 8px;text-align:center;">${totals.ht}</td><td style="border:1px solid ${borderColor};padding:6px 8px;text-align:center;">${totals.cust}</td><td style="border:1px solid ${borderColor};padding:6px 8px;text-align:center;background:#fffbeb;color:#92400e;">${totals.notConn}</td><td style="border:1px solid ${borderColor};padding:6px 8px;text-align:center;">${totals.lt}</td><td style="border:1px solid ${borderColor};padding:6px 8px;text-align:center;">${totals.issues}</td><td style="border:1px solid ${borderColor};padding:6px 8px;text-align:center;">${totals.total}</td><td style="border:1px solid ${borderColor};padding:6px 8px;"></td><td style="border:1px solid ${borderColor};padding:6px 8px;"></td><td style="border:1px solid ${borderColor};padding:6px 8px;"></td></tr>`;
     }
 
     function updatePairedGrandTotal(aedcNyscTeams, bssNyscTeams) {
-        const calcTotals=teams=>{const t={dss:0,ht:0,cust:0,lt:0,issues:0,total:0};teams.forEach(team=>{team.members.forEach(({person:p})=>{t.dss+=p.dss||0;t.ht+=p.ht||0;t.cust+=p.cust||0;t.lt+=p.lt||0;t.issues+=p.issues||0;t.total+=p.total||0;});});return t;};
+        const calcTotals=teams=>{const t={dss:0,ht:0,cust:0,notConn:0,lt:0,issues:0,total:0};teams.forEach(team=>{team.members.forEach(({person:p})=>{t.dss+=p.dss||0;t.ht+=p.ht||0;t.cust+=p.cust||0;t.notConn+=p.notConn||0;t.lt+=p.lt||0;t.issues+=p.issues||0;t.total+=p.total||0;});});return t;};
         const aN=calcTotals(aedcNyscTeams), bN=calcTotals(bssNyscTeams);
-        const gt={dss:aN.dss+bN.dss,ht:aN.ht+bN.ht,cust:aN.cust+bN.cust,lt:aN.lt+bN.lt,issues:aN.issues+bN.issues,total:aN.total+bN.total};
+        const gt={dss:aN.dss+bN.dss,ht:aN.ht+bN.ht,cust:aN.cust+bN.cust,notConn:aN.notConn+bN.notConn,lt:aN.lt+bN.lt,issues:aN.issues+bN.issues,total:aN.total+bN.total};
         const groups=[{name:'AEDC Teams',data:aN,color:'#3b82f6'},{name:'BSS / NYSC Teams',data:bN,color:'#22c55e'}];
-        document.getElementById('pairedGrandTotalBody').innerHTML=groups.map((g,i)=>`<tr style="background:${i%2===0?'#faf5ff':'#fff'};"><td style="border:1px solid #e9d5ff;padding:6px 8px;"><span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:10px;height:10px;background:${g.color};border-radius:50%;"></span>${g.name}</span></td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.dss}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.ht}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.cust}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.lt}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.issues}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;font-weight:600;">${g.data.total}</td></tr>`).join('');
-        document.getElementById('pairedGrandTotalFoot').innerHTML=`<tr><td style="border:1px solid #e9d5ff;padding:6px 8px;">GRAND TOTAL</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.dss}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.ht}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.cust}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.lt}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.issues}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.total}</td></tr>`;
+        document.getElementById('pairedGrandTotalBody').innerHTML=groups.map((g,i)=>`<tr style="background:${i%2===0?'#faf5ff':'#fff'};"><td style="border:1px solid #e9d5ff;padding:6px 8px;"><span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:10px;height:10px;background:${g.color};border-radius:50%;"></span>${g.name}</span></td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.dss}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.ht}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.cust}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;background:#fffbeb;color:#92400e;">${g.data.notConn}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.lt}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${g.data.issues}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;font-weight:600;">${g.data.total}</td></tr>`).join('');
+        document.getElementById('pairedGrandTotalFoot').innerHTML=`<tr><td style="border:1px solid #e9d5ff;padding:6px 8px;">GRAND TOTAL</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.dss}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.ht}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.cust}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;background:#fffbeb;color:#92400e;">${gt.notConn}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.lt}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.issues}</td><td style="border:1px solid #e9d5ff;padding:6px 8px;text-align:center;">${gt.total}</td></tr>`;
     }
 
     // ============================================
@@ -4860,7 +5294,7 @@
         if(!pieCtx||!barCtx)return;
         if(pieChart)pieChart.destroy(); if(barChart)barChart.destroy();
         pieChart=new Chart(pieCtx,{type:'doughnut',data:{labels:['AEDC (0)','BSS (0)','NYSC (0)'],datasets:[{...donutDataset(['blue','green','orange']),data:[0,0,0]}]},options:donutOptions()});
-        barChart=new Chart(barCtx,{type:'bar',data:{labels:['DT/DSS','HT Pole','Customer','LT Pole','Issues'],datasets:[{label:'Total',data:[0,0,0,0,0],backgroundColor:['#3b82f6','#f97316','#eab308','#22c55e','#ef4444']}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{y:{beginAtZero:true}}}});
+        barChart=new Chart(barCtx,{type:'bar',data:{labels:['DT/DSS','HT Pole','Customer','Not Conn.','LT Pole','Issues'],datasets:[{label:'Total',data:[0,0,0,0,0,0],backgroundColor:['#3b82f6','#f97316','#eab308','#d97706','#22c55e','#ef4444']}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{y:{beginAtZero:true}}}});
         updateCharts();
     }
 
@@ -4868,8 +5302,8 @@
         if(!pieChart||!barChart)return;
         const aT=reportResults.aedc.totals?.total||0,bT=reportResults.bss.totals?.total||0,nT=reportResults.nysc.totals?.total||0;
         pieChart.data.labels=[`AEDC (${aT})`,`BSS (${bT})`,`NYSC (${nT})`]; pieChart.data.datasets[0].data=[aT,bT,nT]; pieChart.update();
-        const t={dss:(reportResults.aedc.totals?.dss||0)+(reportResults.bss.totals?.dss||0)+(reportResults.nysc.totals?.dss||0),ht:(reportResults.aedc.totals?.ht||0)+(reportResults.bss.totals?.ht||0)+(reportResults.nysc.totals?.ht||0),cust:(reportResults.aedc.totals?.cust||0)+(reportResults.bss.totals?.cust||0)+(reportResults.nysc.totals?.cust||0),lt:(reportResults.aedc.totals?.lt||0)+(reportResults.bss.totals?.lt||0)+(reportResults.nysc.totals?.lt||0),issues:(reportResults.aedc.totals?.issues||0)+(reportResults.bss.totals?.issues||0)+(reportResults.nysc.totals?.issues||0)};
-        barChart.data.datasets[0].data=[t.dss,t.ht,t.cust,t.lt,t.issues]; barChart.update();
+        const t={dss:(reportResults.aedc.totals?.dss||0)+(reportResults.bss.totals?.dss||0)+(reportResults.nysc.totals?.dss||0),ht:(reportResults.aedc.totals?.ht||0)+(reportResults.bss.totals?.ht||0)+(reportResults.nysc.totals?.ht||0),cust:(reportResults.aedc.totals?.cust||0)+(reportResults.bss.totals?.cust||0)+(reportResults.nysc.totals?.cust||0),notConn:(reportResults.aedc.totals?.notConn||0)+(reportResults.bss.totals?.notConn||0)+(reportResults.nysc.totals?.notConn||0),lt:(reportResults.aedc.totals?.lt||0)+(reportResults.bss.totals?.lt||0)+(reportResults.nysc.totals?.lt||0),issues:(reportResults.aedc.totals?.issues||0)+(reportResults.bss.totals?.issues||0)+(reportResults.nysc.totals?.issues||0)};
+        barChart.data.datasets[0].data=[t.dss,t.ht,t.cust,t.notConn,t.lt,t.issues]; barChart.update();
     }
 
     function initPairedCharts() {
@@ -4877,7 +5311,7 @@
         if(!pieCtx||!barCtx)return;
         if(pairedPieChart)pairedPieChart.destroy(); if(pairedBarChart)pairedBarChart.destroy();
         pairedPieChart=new Chart(pieCtx,{type:'doughnut',data:{labels:['AEDC Teams (0)','BSS/NYSC Teams (0)'],datasets:[{...donutDataset(['blue','green']),data:[0,0]}]},options:donutOptions()});
-        pairedBarChart=new Chart(barCtx,{type:'bar',data:{labels:['DT/DSS','HT Pole','Customer','LT Pole','Issues'],datasets:[{label:'Total',data:[0,0,0,0,0],backgroundColor:['#3b82f6','#f97316','#eab308','#22c55e','#ef4444']}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{y:{beginAtZero:true}}}});
+        pairedBarChart=new Chart(barCtx,{type:'bar',data:{labels:['DT/DSS','HT Pole','Customer','Not Conn.','LT Pole','Issues'],datasets:[{label:'Total',data:[0,0,0,0,0,0],backgroundColor:['#3b82f6','#f97316','#eab308','#d97706','#22c55e','#ef4444']}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{y:{beginAtZero:true}}}});
         updatePairedCharts(buildTeamData('aedcNysc'),buildTeamData('bssNysc'));
     }
 
@@ -4885,9 +5319,9 @@
         if(!pairedPieChart||!pairedBarChart)return;
         const aTotal=aedcNyscTeams.reduce((s,t)=>s+t.teamTotal,0), bTotal=bssNyscTeams.reduce((s,t)=>s+t.teamTotal,0);
         pairedPieChart.data.labels=[`AEDC Teams (${aTotal})`,`BSS/NYSC Teams (${bTotal})`]; pairedPieChart.data.datasets[0].data=[aTotal,bTotal]; pairedPieChart.update();
-        const allTeams=[...aedcNyscTeams,...bssNyscTeams], t={dss:0,ht:0,cust:0,lt:0,issues:0};
-        allTeams.forEach(team=>{team.members.forEach(({person:p})=>{t.dss+=p.dss||0;t.ht+=p.ht||0;t.cust+=p.cust||0;t.lt+=p.lt||0;t.issues+=p.issues||0;});});
-        pairedBarChart.data.datasets[0].data=[t.dss,t.ht,t.cust,t.lt,t.issues]; pairedBarChart.update();
+        const allTeams=[...aedcNyscTeams,...bssNyscTeams], t={dss:0,ht:0,cust:0,notConn:0,lt:0,issues:0};
+        allTeams.forEach(team=>{team.members.forEach(({person:p})=>{t.dss+=p.dss||0;t.ht+=p.ht||0;t.cust+=p.cust||0;t.notConn+=p.notConn||0;t.lt+=p.lt||0;t.issues+=p.issues||0;});});
+        pairedBarChart.data.datasets[0].data=[t.dss,t.ht,t.cust,t.notConn,t.lt,t.issues]; pairedBarChart.update();
     }
 
     // ============================================
@@ -5295,6 +5729,8 @@
                 'DT/DSS':r.dss||0,
                 'HT Pole':r.ht||0,
                 'Customer':r.cust||0,
+                'Not Connected (pending)':r.notConn||0,
+                'Not Connected (approved)':r.notConnApproved||0,
                 'LT Pole':r.lt||0,
                 'Issues':r.issues||0,
                 'Total':r.total||0,
@@ -5320,6 +5756,8 @@
                     'DT/DSS': r.dss||0,
                     'HT Pole': r.ht||0,
                     'Customer': r.cust||0,
+                    'Not Connected (pending)': r.notConn||0,
+                    'Not Connected (approved)': r.notConnApproved||0,
                     'LT Pole': r.lt||0,
                     'Issues': r.issues||0,
                     'Total': r.total||0,
@@ -5455,6 +5893,10 @@
             // Snapshot current violations (from live data if available, else last saved)
             const currentViolations = _buildUnauthorizedViolations();
             const dashData={...reportResults,savedAt:Date.now(),savedBy:currentUser.email,remarksData,feederOverrides,feederCompletionStatus,
+                // Not Connected approvals, same model as remarksData: stored
+                // with the dashboard as an array of {u,d,n} records so the
+                // public view and Command Center see the same approved figures.
+                notConnApprovals: (typeof EihNotConn !== 'undefined') ? EihNotConn.approvalsToRecords(notConnApprovals) : [],
                 unauthViolations: currentViolations.length ? currentViolations : unauthSavedViolations,
                 unauthDismissed: unauthDismissed,
                 unauthManualEntries: unauthManualEntries};
@@ -5592,6 +6034,10 @@
             };
 
             remarksData = reportResults.remarksData || {};
+            // Restore Not Connected approvals and re-derive every row's
+            // effective Cust / pending count from them, so the numbers on
+            // screen always match the approvals stored with this dashboard.
+            notConnApprovals = (typeof EihNotConn !== 'undefined') ? EihNotConn.approvalsFromRecords(reportResults.notConnApprovals) : {};
             feederOverrides = reportResults.feederOverrides ? {...reportResults.feederOverrides} : {};
             if (reportResults.feederCompletionStatus) { const keepDone = {}; Object.entries(feederCompletionStatus).forEach(([f, st]) => { if (/^complet/i.test(String(st || '').trim())) keepDone[f] = st; }); feederCompletionStatus = { ...reportResults.feederCompletionStatus, ...keepDone }; /* a feeder already marked Completed stays Completed: opening an older saved dashboard never reopens it */ }
             // Restore unauthorized mapping data
@@ -5605,6 +6051,7 @@
                 setTeamPairings(normalizePairings(reportResults.pairings));
             }
 
+            ncRecomputeAllRows();
             currentViewMode = 'legacy';
             updateDashboard();
             setTimeout(()=>initCharts(), 100);
@@ -5644,12 +6091,13 @@
         let endDate=isRange?document.getElementById('publicEndDate').value:startDate;
         if(!startDate){showStatus('Please select a date','error');return;}
         if(isRange&&startDate!==endDate){
-            const aggregated={aedc:{results:[],totals:{dss:0,ht:0,cust:0,lt:0,issues:0,total:0}},bss:{results:[],totals:{dss:0,ht:0,cust:0,lt:0,issues:0,total:0}},nysc:{results:[],totals:{dss:0,ht:0,cust:0,lt:0,issues:0,total:0}},dateRange:`(${startDate} to ${endDate})`,formattedDate:`${formatDateFull(startDate)} to ${formatDateFull(endDate)}`,dateKey:`${startDate}_to_${endDate}`,isDateRange:true};
+            const aggregated={aedc:{results:[],totals:{dss:0,ht:0,cust:0,notConn:0,lt:0,issues:0,total:0}},bss:{results:[],totals:{dss:0,ht:0,cust:0,notConn:0,lt:0,issues:0,total:0}},nysc:{results:[],totals:{dss:0,ht:0,cust:0,notConn:0,lt:0,issues:0,total:0}},dateRange:`(${startDate} to ${endDate})`,formattedDate:`${formatDateFull(startDate)} to ${formatDateFull(endDate)}`,dateKey:`${startDate}_to_${endDate}`,isDateRange:true};
             const personData={aedc:{},bss:{},nysc:{}};
             const personProvData={aedc:{},bss:{},nysc:{}};
             const start=new Date(startDate),end=new Date(endDate);
             let loaded=0,totalDays=0;
             let latestPairings=null;
+            let mergedNcRecords=[]; // Not Connected approvals from every loaded day
             showStatus('Loading date range…','info');
             for(let d=new Date(start);d<=end;d.setDate(d.getDate()+1)){
                 totalDays++;
@@ -5660,6 +6108,9 @@
                     if(!dayRaw) continue;
                     loaded++;
                     if(dayRaw.pairings)latestPairings=dayRaw.pairings;
+                    // Merge this day's Not Connected approvals (keys carry
+                    // their own date, so days never clash).
+                    if(dayRaw.notConnApprovals) mergedNcRecords = mergedNcRecords.concat(toArray(dayRaw.notConnApprovals));
                     // merge each day's saved call-back notice rows into the range view
                     if(dayRaw.cbfSnapshot){
                         if(!aggregated.cbfSnapshot)aggregated.cbfSnapshot={rows:[],noAccessTotal:0,ok:0};
@@ -5673,8 +6124,15 @@
                         const savedResults=toArray(saved?.results);
                         savedResults.forEach(r=>{
                             const key=r.username||r.fullname;
-                            if(!personData[g][key])personData[g][key]={username:r.username,fullname:r.fullname,dss:0,ht:0,cust:0,lt:0,issues:0,total:0,statusCounts:{present:0,absent:0,sick:0,excused:0},excuseRemark:r.excuseRemark||'',excuseApproval:r.excuseApproval||'pending',zeroRemark:r.zeroRemark||''};
+                            if(!personData[g][key])personData[g][key]={username:r.username,fullname:r.fullname,dss:0,ht:0,cust:0,custBase:0,notConn:0,notConnApproved:0,notConnTotal:0,notConnByDate:{},lt:0,issues:0,total:0,statusCounts:{present:0,absent:0,sick:0,excused:0},excuseRemark:r.excuseRemark||'',excuseApproval:r.excuseApproval||'pending',zeroRemark:r.zeroRemark||''};
                             personData[g][key].dss+=r.dss||0;personData[g][key].ht+=r.ht||0;personData[g][key].cust+=r.cust||0;personData[g][key].lt+=r.lt||0;personData[g][key].issues+=r.issues||0;personData[g][key].total+=r.total||0;
+                            personData[g][key].notConn+=r.notConn||0;personData[g][key].notConnApproved+=r.notConnApproved||0;
+                            // Not Connected split: rows saved before this
+                            // change carry no split fields — their whole Cust
+                            // was counted, so it is all base.
+                            personData[g][key].custBase += (r.custBase !== undefined) ? (r.custBase||0) : (r.cust||0);
+                            personData[g][key].notConnTotal += r.notConnTotal||0;
+                            Object.entries(r.notConnByDate||{}).forEach(([dk,n])=>{ personData[g][key].notConnByDate[dk]=(personData[g][key].notConnByDate[dk]||0)+(n||0); });
                             personData[g][key].statusCounts[r.status||'present']++;
                             const dayOfWeek=new Date(dk).getDay();
                             const isWeekend=(dayOfWeek===0||dayOfWeek===6);
@@ -5692,8 +6150,14 @@
                         const savedProv=toArray(dayRaw[g]?.provisionalResults);
                         savedProv.forEach(r=>{
                             const key=r.id||r.username||r.fullname;
-                            if(!personProvData[g][key])personProvData[g][key]={id:r.id,username:r.username,isProvisional:true,fullname:r.fullname,dss:0,ht:0,cust:0,lt:0,issues:0,total:0,dayLabels:[],statusCounts:{present:0,absent:0,sick:0,excused:0},excuseRemark:r.excuseRemark||'',excuseApproval:r.excuseApproval||'pending'};
+                            if(!personProvData[g][key])personProvData[g][key]={id:r.id,username:r.username,isProvisional:true,fullname:r.fullname,dss:0,ht:0,cust:0,custBase:0,notConn:0,notConnApproved:0,notConnTotal:0,notConnByDate:{},lt:0,issues:0,total:0,dayLabels:[],statusCounts:{present:0,absent:0,sick:0,excused:0},excuseRemark:r.excuseRemark||'',excuseApproval:r.excuseApproval||'pending'};
                             personProvData[g][key].dss+=r.dss||0;personProvData[g][key].ht+=r.ht||0;personProvData[g][key].cust+=r.cust||0;personProvData[g][key].lt+=r.lt||0;personProvData[g][key].issues+=r.issues||0;personProvData[g][key].total+=r.total||0;
+                            personProvData[g][key].notConn+=r.notConn||0;personProvData[g][key].notConnApproved+=r.notConnApproved||0;
+                            personProvData[g][key].custBase += (r.custBase !== undefined) ? (r.custBase||0) : (r.cust||0);
+                            personProvData[g][key].notConnTotal += r.notConnTotal||0;
+                            Object.entries(r.notConnByDate||{}).forEach(([dk,n])=>{ personProvData[g][key].notConnByDate[dk]=(personProvData[g][key].notConnByDate[dk]||0)+(n||0); });
+                            if (r.ncApprovalUsername) personProvData[g][key].ncApprovalUsername = r.ncApprovalUsername;
+                            if (r.ncApprovalFrozen) personProvData[g][key].ncApprovalFrozen = true;
                             personProvData[g][key].dayLabels.push(...(r.dayLabels||[]));
                             personProvData[g][key].statusCounts[r.status||'present']++;
                             if(r.status==='excused'&&r.excuseRemark){personProvData[g][key].excuseRemark=r.excuseRemark;personProvData[g][key].excuseApproval=r.excuseApproval||'pending';}
@@ -5716,7 +6180,14 @@
                 aggregated[g].provisionalResults.sort((a,b)=>b.total-a.total);
             });
             if(latestPairings)aggregated.pairings=latestPairings;
-            if(loaded>0){reportResults=aggregated;currentViewMode='legacy';updateDashboard();setTimeout(()=>initCharts(),100);setTimeout(()=>{try{buildCallbackFormPanel();}catch(e){console.error(e);}},250);showStatus(`Loaded ${loaded} of ${totalDays} days`,'success');}
+            aggregated.notConnApprovals = mergedNcRecords;
+            if(loaded>0){
+                reportResults=aggregated;
+                // Restore the merged approvals and re-derive every row's
+                // effective Cust / pending count from them.
+                notConnApprovals = (typeof EihNotConn !== 'undefined') ? EihNotConn.approvalsFromRecords(mergedNcRecords) : {};
+                ncRecomputeAllRows();
+                currentViewMode='legacy';updateDashboard();setTimeout(()=>initCharts(),100);setTimeout(()=>{try{buildCallbackFormPanel();}catch(e){console.error(e);}},250);showStatus(`Loaded ${loaded} of ${totalDays} days`,'success');}
             else showStatus('No saved dashboards in range','warning');
         } else {
             await loadDashboardByDate(startDate);
@@ -8277,14 +8748,22 @@ function buildRemarkCellEditable(r, group, index, borderColor) {
     const shown = ov
         ? `<span style="font-size:10px;color:#1d4ed8;font-weight:700;">📝 ${escapeHtml(ov)}</span>`
         : (auto ? `<span style="font-size:10px;font-weight:700;color:${c.fg};">${auto}</span>` : base);
+    // Not Connected pending approval: appended to whatever remark is shown
+    // (manual or automatic) — never stored, so it can never duplicate on
+    // re-render, and it disappears the moment the captures are approved.
+    const pend = (typeof EihNotConn !== 'undefined')
+        ? EihNotConn.pendingRemarkText(r.notConn || 0)
+        : ((r.notConn || 0) > 0 ? 'Not Connected pending review and approval by supervisor' : '');
+    const pendHtml = pend ? `<div style="font-size:9px;color:#b45309;font-weight:700;line-height:1.3;">⚠️ ${escapeHtml(pend)}</div>` : '';
     if (isAdminMode) {
         return `<div style="display:flex;flex-direction:column;gap:3px;align-items:center;">
             ${shown}
+            ${pendHtml}
             ${auto ? base : ''}
             <input class="remark-input" style="width:150px;font-size:9px;" value="${escapeHtml(ov)}" placeholder="edit remark…" onchange="setCustomRemark('${r.username}', this.value)" title="Overrides the automatic '% of target' remark. Leave blank to restore it.">
         </div>`;
     }
-    return shown;
+    return shown + pendHtml;
 }
 function setCustomRemark(username, value) {
     remarksData[username] = remarksData[username] || {};
@@ -8380,16 +8859,20 @@ function bfComputeRow(group, username, fullname, dateKey) {
     const dss  = (processDataSheet(uploadedData.dss, d, d).totals.get(username)) || 0;
     const ht   = (processDataSheet(uploadedData.ht, d, d).totals.get(username)) || 0;
     const lt   = (processDataSheet(uploadedData.lt, d, d).totals.get(username)) || 0;
-    const cust = (processDataSheet(uploadedData.cust, d, d).totals.get(username)) || 0;
+    const custData = processCustSheet(uploadedData.cust, d, d);
+    const split = ncSplitForUser(custData, username, [dateKey]);
     const issues = (processDataSheet(uploadedData.issues, d, d).totals.get(username)) || 0;
-    const total = dss + ht + cust + lt + issues;
-    let status = 'present', excuseRemark = '', excuseApproval = 'pending';
-    if (total === 0 && group === 'nysc' && typeof shouldBeExcused === 'function' && shouldBeExcused(fullname, dateKey)) {
-        status = 'excused'; excuseRemark = 'On CDS'; excuseApproval = 'approved';
+    const row = { username, fullname, dss, ht, cust: 0, custBase: split.custBase,
+        notConnByDate: split.notConnByDate, notConn: 0, notConnApproved: 0,
+        notConnTotal: 0, lt, issues, total: 0, status: 'present',
+        excuseRemark: '', excuseApproval: 'pending', zeroRemark: '',
+        savedFeeder: '' };
+    ncApplyToRow(row);
+    if (row.total === 0 && group === 'nysc' && typeof shouldBeExcused === 'function' && shouldBeExcused(fullname, dateKey)) {
+        row.status = 'excused'; row.excuseRemark = 'On CDS'; row.excuseApproval = 'approved';
     }
-    return { username, fullname, dss, ht, cust, lt, issues, total, status,
-        excuseRemark, excuseApproval, zeroRemark: '',
-        savedFeeder: total > 0 ? (getTopFeeder(username, dateKey, dateKey) || '') : '' };
+    row.savedFeeder = row.total > 0 ? (getTopFeeder(username, dateKey, dateKey) || '') : '';
+    return row;
 }
 async function runStaffBackfill() {
     if (!firebaseInitialized || !currentUser) { showStatus('Please login as admin', 'error'); return; }
@@ -8430,8 +8913,8 @@ async function runStaffBackfill() {
                     list.push(row);
                 }
                 list.sort((a, b) => (b.total || 0) - (a.total || 0));
-                const totals = { dss:0, ht:0, cust:0, lt:0, issues:0, total:0 };
-                list.forEach(r => { totals.dss+=r.dss||0; totals.ht+=r.ht||0; totals.cust+=r.cust||0; totals.lt+=r.lt||0; totals.issues+=r.issues||0; totals.total+=r.total||0; });
+                const totals = { dss:0, ht:0, cust:0, notConn:0, lt:0, issues:0, total:0 };
+                list.forEach(r => { totals.dss+=r.dss||0; totals.ht+=r.ht||0; totals.cust+=r.cust||0; totals.notConn+=r.notConn||0; totals.lt+=r.lt||0; totals.issues+=r.issues||0; totals.total+=r.total||0; });
                 saved[group].results = list;
                 saved[group].totals = totals;
                 saved.savedAt = Date.now();
@@ -10092,6 +10575,12 @@ const CC_GR = ['aedc', 'bss', 'nysc'], CC_GN = { aedc: 'AEDC', bss: 'BSS', nysc:
 const ccE = v => escapeHtml(String(v == null ? '' : v));
 /* manual remark typed in the Classic view (remarksData[username].customRemark); export rows carry it as r.customRemark */
 function ccRem(r) { if (r && r.customRemark) return String(r.customRemark); try { return String(((typeof remarksData !== 'undefined' && remarksData[r.username]) || {}).customRemark || '').trim(); } catch (e) { return ''; } }
+/* Not Connected pending approval (Dec 2026 rule): shown in the Remark
+   column and on attendance chips until a supervisor approves it. Kept as
+   a literal here (not EihNotConn) because this whole script is embedded
+   verbatim into the exported HTML, where not-connected.js is not loaded. */
+const NC_PENDING_REMARK = 'Not Connected pending review and approval by supervisor';
+function ccNcPending(r) { return (r && (r.notConn || 0) > 0) ? NC_PENDING_REMARK : ''; }
 /* manual status typed in the Classic view (remarksData[username].customStatus, e.g. "On RPU task");
    export rows carry it as r.customStatus. Blank restores the automatic "N ✓ (N%)" status. */
 function ccStatusOv(r) {
@@ -10122,7 +10611,7 @@ function ccFeederEntries() {
 function ccView() { return ccRows().filter(r => !ccSel || r.f === ccSel); }
 function ccKpis() {
   const v = ccView(), t = k => v.reduce((a, r) => a + (r[k] || 0), 0), T = ccTarget();
-  const d = [['Total captures', t('total')], ['Customers', t('cust')], ['DT/DSS + HT', t('dss') + t('ht')], ['LT poles', t('lt')], ['Met target', v.filter(r => ccRowKey(r, T) === 'met').length], ['Issues', t('issues')]];
+  const d = [['Total captures', t('total')], ['Customers', t('cust')], ['DT/DSS + HT', t('dss') + t('ht')], ['LT poles', t('lt')], ['Met target', v.filter(r => ccRowKey(r, T) === 'met').length], ['Issues', t('issues')], ['Not Connected', t('notConn')]];
   const el = document.getElementById('ccKpis'); if (!el) return;
   el.innerHTML = d.map(([l, n]) => `<div class="card kpi"><b data-n="${n}">${n.toLocaleString()}</b><span>${l}</span></div>`).join('');
   el.querySelectorAll('[data-n]').forEach(b => { const n = +b.dataset.n; let i = 0; b.textContent = '0'; (function st() { i += Math.ceil(n / 25) || 1; b.textContent = Math.min(i, n).toLocaleString(); if (i < n) requestAnimationFrame(st); })(); });
@@ -10174,30 +10663,32 @@ function ccAlerts() {
 function ccAttendance() {
   const rows = ccRows(), c = s => rows.filter(r => r.status === s).length, ic = { absent: '🚫', sick: '🤒', excused: '📝', supervision: '🕵️' };
   document.getElementById('ccAttT').textContent = `Attendance · ${c('present')} present · ${c('absent')} absent · ${c('excused')} excused · ${c('sick')} sick · ${c('supervision')} on supervision`;
-  const chips = rows.filter(r => r.status !== 'present').map(r => `<span>${ic[r.status] || '•'} ${ccE(r.fullname)}${ccRem(r) ? ' — <b class="cc-manual">' + ccE(ccRem(r)) + '</b>' : (r.status === 'excused' && r.excuseRemark ? ' — ' + ccE(r.excuseRemark) : '')}</span>`)
-    .concat(rows.filter(r => r.status === 'present' && !r.total).map(r => { const cs = ccStatusOv(r); return `<span>🟡 ${ccE(r.fullname)} · ${cs ? ccE(cs) : 'zero entries'}${ccRem(r) ? ' — <b class="cc-manual">' + ccE(ccRem(r)) + '</b>' : ''}</span>`; }));
+  const chips = rows.filter(r => r.status !== 'present').map(r => `<span>${ic[r.status] || '•'} ${ccE(r.fullname)}${ccRem(r) ? ' — <b class="cc-manual">' + ccE(ccRem(r)) + '</b>' : (r.status === 'excused' && r.excuseRemark ? ' — ' + ccE(r.excuseRemark) : '')}${ccNcPending(r) ? ' — <b style="color:#b45309">⚠️ ' + ccE(ccNcPending(r)) + '</b>' : ''}</span>`)
+    .concat(rows.filter(r => r.status === 'present' && !r.total).map(r => { const cs = ccStatusOv(r); return `<span>🟡 ${ccE(r.fullname)} · ${cs ? ccE(cs) : 'zero entries'}${ccRem(r) ? ' — <b class="cc-manual">' + ccE(ccRem(r)) + '</b>' : ''}${ccNcPending(r) ? ' — <b style="color:#b45309">⚠️ ' + ccE(ccNcPending(r)) + '</b>' : ''}</span>`; }));
   document.getElementById('ccCh').innerHTML = chips.join('') || '<span>🎉 Everyone present with captures</span>';
 }
 function ccTable() {
-  const el = document.getElementById('ccTbl'); if (!el) return; const T = ccTarget(), q = ccQv.toLowerCase(); let out = '', gt = [0, 0, 0, 0, 0, 0];
+  const el = document.getElementById('ccTbl'); if (!el) return; const T = ccTarget(), q = ccQv.toLowerCase(); let out = '', gt = [0, 0, 0, 0, 0, 0, 0];
   CC_GR.filter(g => ccG === 'ALL' || CC_GN[g] === ccG).forEach(g => {
     let r = ccView().filter(x => x.g === g).map(x => Object.assign(x, { k: ccRowKey(x, T) }));
     r = r.filter(x => (!ccST || x.k === ccST) && (x.fullname + ' ' + (x.f || '')).toLowerCase().includes(q));
     if (!r.length && !(reportResults[g] && reportResults[g].results.length)) return;
     r.sort((a, b) => (b.total - a.total));
-    const t = k => r.reduce((a, x) => a + (x[k] || 0), 0), keys = ['dss', 'ht', 'cust', 'lt', 'issues', 'total']; keys.forEach((k, i) => gt[i] += t(k));
+    const t = k => r.reduce((a, x) => a + (x[k] || 0), 0), keys = ['dss', 'ht', 'cust', 'notConn', 'lt', 'issues', 'total']; keys.forEach((k, i) => gt[i] += t(k));
     const lbl = { absent: 'Absent', sick: 'Sick', excused: 'Excused', supervision: 'ON SUPERVISION' }, z = n => n || '-';
-    out += `<div class="gt"><b>${CC_GN[g]} Enumerators</b> <span style="color:var(--mu)">(${r.length})</span></div><div class="tw"><table><thead><tr><th>S/N</th><th>Full Name</th><th>DT/DSS</th><th>HT</th><th>Cust</th><th>LT</th><th>Issues</th><th>Total</th><th>Status</th><th>Feeder</th><th>Remark</th></tr></thead><tbody>`
+    out += `<div class="gt"><b>${CC_GN[g]} Enumerators</b> <span style="color:var(--mu)">(${r.length})</span></div><div class="tw"><table><thead><tr><th>S/N</th><th>Full Name</th><th>DT/DSS</th><th>HT</th><th>Cust</th><th style="color:#d97706" title="Not Connected captures still pending approval — not counted in Cust / Total">Not Conn.</th><th>LT</th><th>Issues</th><th>Total</th><th>Status</th><th>Feeder</th><th>Remark</th></tr></thead><tbody>`
       + r.map((x, i) => {
         const p = Math.round((x.total || 0) / T * 100); let st, rm = '—'; const cr = ccRem(x); const cs = ccStatusOv(x);
         if (x.status !== 'present') { st = `<span class="bd ${x.status === 'supervision' ? 'su' : 'ab'}">${lbl[x.status] || x.status}</span>`; rm = ccE(x.excuseRemark || '') + (x.status === 'excused' && x.excuseApproval ? ` (${ccE(x.excuseApproval)})` : '') || '—'; }
         else if (cs) { st = `<span class="bd cs">${ccE(cs)}</span>`; rm = `${p}% of target (${p > 100 ? 'EXCEEDED' : p === 100 ? 'MET' : 'NOT MET'})` + (!x.total && x.zeroRemark ? ' · ' + ccE(x.zeroRemark) : ''); }
         else { st = `<span class="bd ${x.total >= T ? 'ok' : 'no'}">${x.total} ✓ (${p}%)</span>`; rm = `${p}% of target (${p > 100 ? 'EXCEEDED' : p === 100 ? 'MET' : 'NOT MET'})` + (!x.total && x.zeroRemark ? ' · ' + ccE(x.zeroRemark) : ''); }
         if (cr) rm = `<b class="cc-manual">📝 ${ccE(cr)}</b>`;
-        return `<tr><td class="n">${i + 1}</td><td>${ccE(x.fullname)}</td><td class="n">${z(x.dss)}</td><td class="n">${z(x.ht)}</td><td class="n">${z(x.cust)}</td><td class="n">${z(x.lt)}</td><td class="n">${z(x.issues)}</td><td class="n"><b>${x.total || 0}</b></td><td>${st}</td><td>${x.f ? '⚡ ' + ccE(x.f) : '—'}</td><td>${rm}</td></tr>`;
+        const pend = ccNcPending(x);
+        if (pend) rm = (rm === '—' ? '' : rm + ' · ') + `<span style="color:#b45309;font-weight:700;">⚠️ ${ccE(pend)}</span>`;
+        return `<tr><td class="n">${i + 1}</td><td>${ccE(x.fullname)}</td><td class="n">${z(x.dss)}</td><td class="n">${z(x.ht)}</td><td class="n">${z(x.cust)}${(x.notConnApproved || 0) > 0 ? ` <span style="color:#15803d;font-size:10px;">(+${x.notConnApproved})</span>` : ''}</td><td class="n" style="color:#92400e;background:rgba(217,119,6,.08)">${z(x.notConn)}</td><td class="n">${z(x.lt)}</td><td class="n">${z(x.issues)}</td><td class="n"><b>${x.total || 0}</b></td><td>${st}</td><td>${x.f ? '⚡ ' + ccE(x.f) : '—'}</td><td>${rm}</td></tr>`;
       }).join('') + `</tbody><tfoot><tr><td></td><td>TOTAL (${r.length})</td>${keys.map(k => `<td class="n">${t(k)}</td>`).join('')}<td colspan="3"></td></tr></tfoot></table></div>`;
   });
-  if (ccG === 'ALL' && !ccSel && !ccST && !q) out += `<div class="gt"><b>Grand Total</b> — DT/DSS ${gt[0]} · HT ${gt[1]} · Customers ${gt[2]} · LT ${gt[3]} · Issues ${gt[4]} · <b style="color:var(--ac)">${gt[5]}</b></div>`;
+  if (ccG === 'ALL' && !ccSel && !ccST && !q) out += `<div class="gt"><b>Grand Total</b> — DT/DSS ${gt[0]} · HT ${gt[1]} · Customers ${gt[2]} · Not Connected ${gt[3]} · LT ${gt[4]} · Issues ${gt[5]} · <b style="color:var(--ac)">${gt[6]}</b></div>`;
   el.innerHTML = out || '<div class="al">No staff match this view.</div>';
 }
 function ccDraw() { ccKpis(); ccLb(); ccAttendance(); ccTable(); renderFeederNetwork(ccFeederEntries(), ...ccRange()); }
@@ -10226,7 +10717,7 @@ function ccSetQ(v) { ccQv = v; ccTable(); }
 function ccExportScript(clone) {
   try {
     if (!clone.classList.contains('cc-on')) return '';
-    const rows = g => ((reportResults[g] && reportResults[g].results) || []).map(r => ({ username: r.username, fullname: r.fullname, dss: r.dss || 0, ht: r.ht || 0, cust: r.cust || 0, lt: r.lt || 0, issues: r.issues || 0, total: r.total || 0, status: r.status, excuseRemark: r.excuseRemark || '', excuseApproval: r.excuseApproval || '', zeroRemark: r.zeroRemark || '', customRemark: ccRem(r), customStatus: ccStatusOv(r), savedFeeder: (r.total > 0 && r.status === 'present') ? ccFeeder(r) : '' }));
+    const rows = g => ((reportResults[g] && reportResults[g].results) || []).map(r => ({ username: r.username, fullname: r.fullname, dss: r.dss || 0, ht: r.ht || 0, cust: r.cust || 0, custBase: r.custBase || 0, notConn: r.notConn || 0, notConnApproved: r.notConnApproved || 0, notConnTotal: r.notConnTotal || 0, notConnByDate: r.notConnByDate || {}, lt: r.lt || 0, issues: r.issues || 0, total: r.total || 0, status: r.status, excuseRemark: r.excuseRemark || '', excuseApproval: r.excuseApproval || '', zeroRemark: r.zeroRemark || '', customRemark: ccRem(r), customStatus: ccStatusOv(r), savedFeeder: (r.total > 0 && r.status === 'present') ? ccFeeder(r) : '' }));
     const rr = { aedc: { results: rows('aedc') }, bss: { results: rows('bss') }, nysc: { results: rows('nysc') }, dateKey: reportResults.dateKey, endDateKey: reportResults.endDateKey, formattedDate: reportResults.formattedDate, ccDt: reportResults.ccDt || null };
     const g = id => { const x = document.getElementById(id); return x ? x.innerHTML : ''; }, c3 = document.getElementById('ccAl3c');
     const payload = { on: true, target: ccTarget(), rr, al1: g('ccAl1'), al2: g('ccAl2'), al3: g('ccAl3'), al3show: !c3 || c3.style.display !== 'none' };
@@ -10374,7 +10865,7 @@ async function saveAddPerf() {
     if (!fresh) throw new Error('That date is no longer saved');
     const grp = normGroup(fresh[group]);
     // a person is on one row only: take them out of any group first, then add the new row
-    const row = { username, fullname, dss, ht, cust, lt, issues, total, status: 'present', excuseRemark: '', excuseApproval: 'pending', zeroRemark: '', savedFeeder: feeder, addedManually: true };
+    const row = { username, fullname, dss, ht, cust, custBase: cust, notConn: 0, notConnApproved: 0, notConnTotal: 0, notConnByDate: {}, lt, issues, total, status: 'present', excuseRemark: '', excuseApproval: 'pending', zeroRemark: '', savedFeeder: feeder, addedManually: true };
     const updates = {};
     ['aedc', 'bss', 'nysc'].forEach(g => {
       const gg = normGroup(fresh[g]);
@@ -10382,7 +10873,7 @@ async function saveAddPerf() {
       if (g === group) results = results.concat([row]);
       else if (results.length === gg.results.length) return;
       results.sort((a, b) => (b.total || 0) - (a.total || 0));
-      const t = { dss: 0, ht: 0, cust: 0, lt: 0, issues: 0, total: 0 };
+      const t = { dss: 0, ht: 0, cust: 0, notConn: 0, lt: 0, issues: 0, total: 0 };
       results.forEach(r => { Object.keys(t).forEach(k => { t[k] += Number(r[k]) || 0; }); });
       updates[`dashboards/${date}/${g}`] = Object.assign({}, gg, { results, totals: Object.assign({}, gg.totals, t) });
     });
