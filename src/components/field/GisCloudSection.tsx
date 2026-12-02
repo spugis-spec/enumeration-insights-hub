@@ -30,14 +30,18 @@ import {
   downloadAllToDirectory,
   downloadStoredGisCloudFile,
   extractCsvFromZip,
+  failedGisCloudJobs,
+  gisCloudSectionSummary,
   hasDirectoryPicker,
   innerCsvFilename,
   isGisCloudDashboardAck,
   loadGisCloudConfig,
   loadGisCloudJobs,
+  loadGisCloudSectionCollapsed,
   loadSavedGisCloudCredentials,
   listGisCloudFiles,
   makeMockZip,
+  mergeGisCloudJobResults,
   mockCsvForJob,
   newGisCloudJob,
   openDashboardMergeTool,
@@ -45,6 +49,7 @@ import {
   saveGisCloudCredentials,
   saveGisCloudFile,
   saveGisCloudJobs,
+  saveGisCloudSectionCollapsed,
   sendGisCloudFileToDashboard,
   uid,
   validateJobs,
@@ -114,6 +119,18 @@ export function GisCloudSection({
   const [dashboardStatus, setDashboardStatus] = useState<Record<string, { state: "sent" | "attached" | "failed"; detail: string }>>({});
   const [running, setRunning] = useState(false);
   const [testingLogin, setTestingLogin] = useState(false);
+  /** Which job (if any) a single-job retry is running for right now. */
+  const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
+  /** A "Retry all failed" sequence is running (jobs retried one by one). */
+  const [retryingAll, setRetryingAll] = useState(false);
+  /** Collapsed by default — the section is long; remembered per browser. */
+  const [collapsed, setCollapsed] = useState<boolean>(() => loadGisCloudSectionCollapsed());
+  const toggleCollapsed = () =>
+    setCollapsed((prev) => {
+      const next = !prev;
+      saveGisCloudSectionCollapsed(next);
+      return next;
+    });
   const [run, setRun] = useState<GisCloudRun | null>(null);
   const [logLines, setLogLines] = useState<string[]>([]);
   const [attached, setAttached] = useState<GisCloudStoredFile[]>([]);
@@ -314,7 +331,7 @@ export function GisCloudSection({
 
   /** Mock run done entirely in the browser — no runner, no credentials needed. */
   const runMockInBrowser = useCallback(
-    async (jobsToRun: GisCloudJob[]) => {
+    async (jobsToRun: GisCloudJob[], opts?: { retry?: boolean }) => {
       const runId = uid();
       const results: GisCloudJobResult[] = jobsToRun.map((j) => ({
         jobId: j.id,
@@ -329,17 +346,37 @@ export function GisCloudSection({
           return { ...prev, jobs: prev.jobs.map((r) => (r.jobId === id ? { ...r, status, ...extra } : r)) };
         });
       };
-      setRun({
-        id: runId,
-        state: "running",
-        mode: "mock",
-        testLoginOnly: false,
-        startedAt: new Date().toISOString(),
-        jobs: results,
-        files: [],
-        log: [],
-      });
-      appendLog("Mock / dry-run mode — generating sample CSVs in the browser (no GISCloud login).");
+      if (opts?.retry) {
+        // A retry keeps the run already on screen and only resets the
+        // retried jobs to queued, so a success updates in place.
+        setRun((prev) =>
+          prev
+            ? { ...prev, state: "running", jobs: mergeGisCloudJobResults(prev.jobs, results) }
+            : {
+                id: runId,
+                state: "running",
+                mode: "mock",
+                testLoginOnly: false,
+                startedAt: new Date().toISOString(),
+                jobs: results,
+                files: [],
+                log: [],
+              },
+        );
+        appendLog(`Retrying ${jobsToRun.length} job(s) in mock mode — generating sample CSVs in the browser.`);
+      } else {
+        setRun({
+          id: runId,
+          state: "running",
+          mode: "mock",
+          testLoginOnly: false,
+          startedAt: new Date().toISOString(),
+          jobs: results,
+          files: [],
+          log: [],
+        });
+        appendLog("Mock / dry-run mode — generating sample CSVs in the browser (no GISCloud login).");
+      }
       // One timestamp for the whole run, shared by every file name.
       const filenames = buildRunFilenames(jobsToRun);
       for (const job of jobsToRun) {
@@ -361,81 +398,163 @@ export function GisCloudSection({
         appendLog(`[${job.project} / ${job.layer}] mock file attached: ${filename} (${rows} rows)`);
       }
       setRun((prev) => (prev ? { ...prev, state: "done", finishedAt: new Date().toISOString() } : prev));
-      appendLog("Mock run finished — files are in the GISCloud downloads list below and in Upload history.");
-      toast.success("Mock run finished — sample files attached to Data Uploads.");
+      if (opts?.retry) {
+        appendLog("Mock retry finished — retried files are in the GISCloud downloads list below and in Upload history.");
+        toast.success("Mock retry finished — sample files attached to Data Uploads.");
+      } else {
+        appendLog("Mock run finished — files are in the GISCloud downloads list below and in Upload history.");
+        toast.success("Mock run finished — sample files attached to Data Uploads.");
+      }
     },
     [attachFile],
   );
 
+  /**
+   * Poll GET /runs/:id until the run finishes. Resolves with the final run
+   * (or null when a retry gives up because the runner stopped answering).
+   * For a retry (`opts.retry`) the polled run holds only the retried jobs,
+   * so its results are merged into the run already on screen instead of
+   * replacing it — a job that then succeeds updates in place, one that
+   * fails again stays failed and retryable.
+   */
   const pollRun = useCallback(
-    (runId: string) => {
-      if (pollRef.current != null) window.clearInterval(pollRef.current);
-      pollRef.current = window.setInterval(async () => {
-        try {
-          const res = await fetchWithTimeout(`${config.runnerUrl.replace(/\/$/, "")}/api/giscloud/runs/${runId}`, {}, 8000);
-          if (!res.ok) return;
-          const data = (await res.json()) as GisCloudRun;
-          setRun(data);
-          setLogLines(data.log.map((l) => `${new Date(l.t).toLocaleTimeString()} — ${l.msg}`));
-          if (data.state !== "running") {
-            if (pollRef.current != null) window.clearInterval(pollRef.current);
-            pollRef.current = null;
-            setRunning(false);
-            setTestingLogin(false);
-            if (data.testLoginOnly) {
-              if (data.state === "done") toast.success("GISCloud login works.");
-              else toast.error(data.error ?? "Login failed — see the run log.");
+    (runId: string, opts?: { retry?: boolean }): Promise<GisCloudRun | null> => {
+      return new Promise((resolve) => {
+        if (pollRef.current != null) window.clearInterval(pollRef.current);
+        // How many of the retry run's log lines have been appended already
+        // (each poll returns the whole log, so only the new tail is added).
+        let appendedLogLines = 0;
+        // Consecutive failed polls — only a retry gives up on these, so a
+        // "Retry all failed" sequence cannot hang forever when the runner
+        // dies mid-retry. A normal run keeps polling, as before.
+        let consecutiveErrors = 0;
+        const stop = () => {
+          if (pollRef.current != null) window.clearInterval(pollRef.current);
+          pollRef.current = null;
+        };
+        pollRef.current = window.setInterval(async () => {
+          try {
+            const res = await fetchWithTimeout(`${config.runnerUrl.replace(/\/$/, "")}/api/giscloud/runs/${runId}`, {}, 8000);
+            if (!res.ok) {
+              consecutiveErrors++;
+              if (opts?.retry && consecutiveErrors >= 10) {
+                stop();
+                setRunning(false);
+                setTestingLogin(false);
+                // The run is over but the retried jobs never finished —
+                // leave them failed (with a reason) so they can be
+                // retried again, instead of stuck mid-flight.
+                setRun((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        state: "done",
+                        jobs: prev.jobs.map((r) =>
+                          r.status === "queued" || r.status === "logging-in" || r.status === "opening-project" || r.status === "finding-layer" || r.status === "exporting"
+                            ? { ...r, status: "failed", error: "Runner stopped responding — try the retry again." }
+                            : r,
+                        ),
+                      }
+                    : prev,
+                );
+                appendLog("Retry stopped — the runner stopped responding. Start the runner and retry the failed jobs again.");
+                toast.error("Retry stopped — the runner stopped responding.");
+                resolve(null);
+              }
               return;
             }
-            // Attach every downloaded file (fetch it from the runner, then log it).
-            let attachedCount = 0;
-            for (const job of data.jobs) {
-              if (job.status !== "downloaded" || !job.filename) continue;
-              try {
-                const fileRes = await fetchWithTimeout(
-                  `${config.runnerUrl.replace(/\/$/, "")}/api/giscloud/downloads/${encodeURIComponent(job.filename)}`,
-                  {},
-                  30_000,
-                );
-                if (!fileRes.ok) throw new Error(`runner returned ${fileRes.status}`);
-                // The runner file is a .zip — unzip it to get the CSV text
-                // for the Dashboard boxes, and keep the zip bytes for Download.
-                const zipBlob = await fileRes.blob();
-                const text = await extractCsvFromZip(zipBlob);
-                const src = jobs.find((j) => j.id === job.jobId) ?? { project: job.project, layer: job.layer, format: job.format as GisCloudFormat, outputFolder: "", id: job.jobId };
-                await attachFile(src, job.filename, text, zipBlob);
-                attachedCount++;
-              } catch (e) {
-                appendLog(`[${job.project} / ${job.layer}] could not attach ${job.filename}: ${e instanceof Error ? e.message : String(e)}`);
-              }
+            consecutiveErrors = 0;
+            const data = (await res.json()) as GisCloudRun;
+            if (opts?.retry) {
+              setRun((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      state: "running",
+                      jobs: mergeGisCloudJobResults(prev.jobs, data.jobs),
+                      files: [...prev.files, ...data.files.filter((f) => !prev.files.some((p) => p.filename === f.filename))],
+                    }
+                  : prev,
+              );
+              const newLines = data.log.slice(appendedLogLines);
+              appendedLogLines = data.log.length;
+              if (newLines.length)
+                setLogLines((prev) => [...prev, ...newLines.map((l) => `${new Date(l.t).toLocaleTimeString()} — ${l.msg}`)]);
+            } else {
+              setRun(data);
+              setLogLines(data.log.map((l) => `${new Date(l.t).toLocaleTimeString()} — ${l.msg}`));
             }
-            if (attachedCount) toast.success(`Attached ${attachedCount} GISCloud file(s) to Data Uploads.`);
-            else if (data.jobs.some((j) => j.status === "failed")) toast.error("GISCloud run finished with failures — see the run log.");
+            if (data.state !== "running") {
+              stop();
+              setRunning(false);
+              setTestingLogin(false);
+              if (data.testLoginOnly) {
+                if (data.state === "done") toast.success("GISCloud login works.");
+                else toast.error(data.error ?? "Login failed — see the run log.");
+                resolve(data);
+                return;
+              }
+              // Attach every downloaded file (fetch it from the runner, then log it).
+              let attachedCount = 0;
+              for (const job of data.jobs) {
+                if (job.status !== "downloaded" || !job.filename) continue;
+                try {
+                  const fileRes = await fetchWithTimeout(
+                    `${config.runnerUrl.replace(/\/$/, "")}/api/giscloud/downloads/${encodeURIComponent(job.filename)}`,
+                    {},
+                    30_000,
+                  );
+                  if (!fileRes.ok) throw new Error(`runner returned ${fileRes.status}`);
+                  // The runner file is a .zip — unzip it to get the CSV text
+                  // for the Dashboard boxes, and keep the zip bytes for Download.
+                  const zipBlob = await fileRes.blob();
+                  const text = await extractCsvFromZip(zipBlob);
+                  const src = jobs.find((j) => j.id === job.jobId) ?? { project: job.project, layer: job.layer, format: job.format as GisCloudFormat, outputFolder: "", id: job.jobId };
+                  await attachFile(src, job.filename, text, zipBlob);
+                  attachedCount++;
+                } catch (e) {
+                  appendLog(`[${job.project} / ${job.layer}] could not attach ${job.filename}: ${e instanceof Error ? e.message : String(e)}`);
+                }
+              }
+              if (attachedCount) toast.success(`Attached ${attachedCount} GISCloud file(s) to Data Uploads.`);
+              if (opts?.retry) {
+                setRun((prev) => {
+                  if (!prev) return prev;
+                  // exactOptionalPropertyTypes: `error` can't be set to
+                  // undefined, so set it only when the retry run has one
+                  // and drop a stale one when it doesn't.
+                  const next: GisCloudRun = { ...prev, state: data.state, finishedAt: data.finishedAt ?? new Date().toISOString() };
+                  if (data.error !== undefined) next.error = data.error;
+                  else delete next.error;
+                  return next;
+                });
+                const stillFailed = data.jobs.filter((j) => j.status === "failed");
+                if (stillFailed.length) toast.error(`Retry finished — ${stillFailed.length} job(s) still failing. See the run log.`);
+                else if (data.jobs.length) toast.success("Retry finished — the failed job(s) downloaded.");
+              } else if (data.jobs.some((j) => j.status === "failed")) {
+                toast.error("GISCloud run finished with failures — see the run log.");
+              }
+              resolve(data);
+            }
+          } catch {
+            /* keep polling; a transient runner hiccup shouldn't kill the run */
           }
-        } catch {
-          /* keep polling; a transient runner hiccup shouldn't kill the run */
-        }
-      }, 1000);
+        }, 1000);
+      });
     },
     [attachFile, config.runnerUrl, jobs],
   );
 
-  const startRun = async (testLoginOnly: boolean) => {
-    const jobErrors = testLoginOnly ? [] : validateJobs(jobs);
-    if (jobErrors.length) {
-      jobErrors.forEach((e) => toast.error(e));
-      return;
-    }
-    if (!config.mockMode && (!config.email.trim() || !password)) {
-      toast.error("Enter your GISCloud email and password (or turn on Mock mode to test without them).");
-      return;
-    }
-    if (config.rememberLogin && config.email.trim() && password) saveGisCloudCredentials(config.email.trim(), password);
-    if (!config.rememberLogin) clearSavedGisCloudCredentials();
-
-    setLogLines([]);
-    setRun(null);
-
+  /**
+   * Run jobs through the runner (or the browser mock when the runner is
+   * down and mock mode is on) and wait until the run finishes. This is
+   * the same path a full run takes — a retry just passes fewer jobs and
+   * `retry: true`, so results merge into the run on screen instead of
+   * starting a new one. No new runner endpoint: POST /api/giscloud/run
+   * already accepts any subset of jobs.
+   */
+  const executeJobs = async (jobsToRun: GisCloudJob[], opts: { retry: boolean; testLoginOnly?: boolean }): Promise<void> => {
+    const testLoginOnly = opts.testLoginOnly ?? false;
     // Check the runner FIRST and use the returned result (v1 read the
     // `runnerOnline` state here, which was still the old render's value).
     // Mock mode: prefer the runner (tests the server too); fall back to a
@@ -445,7 +564,7 @@ export function GisCloudSection({
       if (!online) {
         setRunning(true);
         try {
-          await runMockInBrowser(jobs);
+          await runMockInBrowser(jobsToRun, { retry: opts.retry });
         } finally {
           setRunning(false);
         }
@@ -465,7 +584,9 @@ export function GisCloudSection({
     appendLog(
       testLoginOnly
         ? "Testing login only — no projects will be opened."
-        : `Starting GISCloud run (${config.mockMode ? "mock" : "live"} mode, ${jobs.length} job(s), one at a time).`,
+        : opts.retry
+          ? `Retrying ${jobsToRun.length} job(s) (${config.mockMode ? "mock" : "live"} mode, one at a time).`
+          : `Starting GISCloud run (${config.mockMode ? "mock" : "live"} mode, ${jobsToRun.length} job(s), one at a time).`,
     );
     try {
       const res = await fetchWithTimeout(`${config.runnerUrl.replace(/\/$/, "")}/api/giscloud/run`, {
@@ -478,7 +599,7 @@ export function GisCloudSection({
           // The password is sent only to the local runner (localhost) and is
           // never logged or stored by it.
           password,
-          jobs,
+          jobs: jobsToRun,
           mock: config.mockMode,
           headed: config.headed,
           testLoginOnly,
@@ -489,7 +610,7 @@ export function GisCloudSection({
         throw new Error(data.error ?? `Runner returned ${res.status}.`);
       }
       const { runId } = (await res.json()) as { runId: string };
-      pollRun(runId);
+      await pollRun(runId, { retry: opts.retry });
     } catch (e) {
       setRunning(false);
       setTestingLogin(false);
@@ -503,6 +624,75 @@ export function GisCloudSection({
       } else {
         toast.error(`Could not start the run: ${msg}`);
       }
+    }
+  };
+
+  const startRun = async (testLoginOnly: boolean) => {
+    const jobErrors = testLoginOnly ? [] : validateJobs(jobs);
+    if (jobErrors.length) {
+      jobErrors.forEach((e) => toast.error(e));
+      return;
+    }
+    if (!config.mockMode && (!config.email.trim() || !password)) {
+      toast.error("Enter your GISCloud email and password (or turn on Mock mode to test without them).");
+      return;
+    }
+    if (config.rememberLogin && config.email.trim() && password) saveGisCloudCredentials(config.email.trim(), password);
+    if (!config.rememberLogin) clearSavedGisCloudCredentials();
+
+    setLogLines([]);
+    setRun(null);
+    await executeJobs(jobs, { retry: false, testLoginOnly });
+  };
+
+  /**
+   * Re-run one failed job only, through the same run path — the runner
+   * opens the project and exports just that layer. The result updates
+   * the job's row in place; a job that fails again stays failed and can
+   * be retried again. Returns once the retry finishes.
+   */
+  const retryJob = async (job: GisCloudJob) => {
+    if (running) return;
+    const jobErrors = validateJobs([job]);
+    if (jobErrors.length) {
+      jobErrors.forEach((e) => toast.error(e));
+      return;
+    }
+    if (!config.mockMode && (!config.email.trim() || !password)) {
+      toast.error("Enter your GISCloud email and password (or turn on Mock mode to test without them).");
+      return;
+    }
+    setRetryingJobId(job.id);
+    appendLog(`Retrying ${job.project} / ${job.layer} — one job only.`);
+    try {
+      await executeJobs([job], { retry: true });
+    } finally {
+      setRetryingJobId(null);
+    }
+  };
+
+  /**
+   * Retry every failed job of the last run, one after another — never in
+   * parallel, because the runner opens one map at a time. Each result is
+   * reported in the log as it lands; a job that fails again stays failed.
+   */
+  const retryAllFailed = async () => {
+    if (running || !run) return;
+    const failed = failedGisCloudJobs(run);
+    if (!failed.length) return;
+    setRetryingAll(true);
+    appendLog(`Retrying ${failed.length} failed job(s), one at a time…`);
+    try {
+      for (const fj of failed) {
+        const job = jobs.find((j) => j.id === fj.jobId);
+        if (!job) {
+          appendLog(`Skipping ${fj.project} / ${fj.layer} — that job was removed from the list.`);
+          continue;
+        }
+        await retryJob(job);
+      }
+    } finally {
+      setRetryingAll(false);
     }
   };
 
@@ -638,9 +828,16 @@ export function GisCloudSection({
           ? "text-muted-foreground"
           : "text-accent";
 
+  const failedCount = failedGisCloudJobs(run).length;
+
   return (
     <Section
       title={title}
+      collapsible={{
+        collapsed,
+        onToggle: toggleCollapsed,
+        summary: gisCloudSectionSummary({ mockMode: config.mockMode, runnerOnline, runnerPlaywright, run }),
+      }}
       actions={
         <span
           className={
@@ -884,6 +1081,14 @@ export function GisCloudSection({
             Run {run.id} · {run.mode === "mock" ? "Mock" : "Live"}
             {run.state === "running" ? " — running…" : run.state === "done" ? " — finished" : " — failed"}
           </h3>
+          {failedCount > 0 && run.state !== "running" && (
+            <div className="mb-2">
+              <Button variant="outline" size="sm" disabled={running} onClick={() => void retryAllFailed()}>
+                {retryingAll ? <Loader2 className="animate-spin" /> : <RefreshCw />}{" "}
+                {retryingAll ? "Retrying failed jobs…" : `Retry all failed (${failedCount})`}
+              </Button>
+            </div>
+          )}
           <ul className="space-y-1 text-sm">
             {run.jobs.map((j) => (
               <li key={j.jobId} className="flex flex-wrap items-center gap-2">
@@ -900,6 +1105,24 @@ export function GisCloudSection({
                 <span className={statusTone(j.status)}>{GIS_CLOUD_JOB_STATUS_LABELS[j.status]}</span>
                 {j.filename && <span className="text-muted-foreground">{j.filename}{j.rows ? ` · ${j.rows.toLocaleString()} rows` : ""}</span>}
                 {j.error && <span className="text-destructive">{j.error}</span>}
+                {j.status === "failed" && run.state !== "running" && (
+                  jobs.some((job) => job.id === j.jobId) ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={running}
+                      onClick={() => {
+                        const job = jobs.find((jj) => jj.id === j.jobId);
+                        if (job) void retryJob(job);
+                      }}
+                      aria-label={`Retry ${j.project} / ${j.layer}`}
+                    >
+                      {retryingJobId === j.jobId ? <Loader2 className="animate-spin" /> : <RefreshCw />} Retry
+                    </Button>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">Job removed from the list — add it back to retry.</span>
+                  )
+                )}
               </li>
             ))}
             {run.testLoginOnly && run.state === "done" && (

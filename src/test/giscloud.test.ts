@@ -7,16 +7,24 @@ import {
   dashboardSlotForJob,
   DEFAULT_GIS_CLOUD_JOBS,
   extractCsvFromZip,
+  failedGisCloudJobs,
+  gisCloudSectionSummary,
+  GIS_CLOUD_SECTION_COLLAPSED_KEY,
   gisCloudFormatLinkText,
   groupGisCloudJobsByProject,
   layerSourceName,
   loadGisCloudJobs,
+  loadGisCloudSectionCollapsed,
   makeMockZip,
+  mergeGisCloudJobResults,
   mockCsvForJob,
+  saveGisCloudSectionCollapsed,
   sendGisCloudFileToDashboard,
   slugifyName,
   validateJobs,
   type GisCloudJob,
+  type GisCloudJobResult,
+  type GisCloudRun,
 } from "@/lib/giscloud";
 
 const job = (over: Partial<GisCloudJob> = {}): GisCloudJob => ({
@@ -243,5 +251,117 @@ describe("sendGisCloudFileToDashboard", () => {
     expect(sendGisCloudFileToDashboard(iframe, { ...file, format: "SHP" }, "issues", { project: "P", layer: "L" })).toBe(false);
     expect(sendGisCloudFileToDashboard(null, file, "issues", { project: "P", layer: "L" })).toBe(false);
     expect(postMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe("retry list logic (v8)", () => {
+  const result = (over: Partial<GisCloudJobResult> = {}): GisCloudJobResult => ({
+    jobId: "j1",
+    project: "AEDC Feeder Asset Registration",
+    layer: "Issue Log",
+    format: "CSV",
+    status: "downloaded",
+    ...over,
+  });
+  const run = (jobs: GisCloudJobResult[], over: Partial<GisCloudRun> = {}): GisCloudRun => ({
+    id: "run-1",
+    state: "done",
+    mode: "live",
+    testLoginOnly: false,
+    startedAt: new Date().toISOString(),
+    jobs,
+    files: [],
+    log: [],
+    ...over,
+  });
+
+  it("failedGisCloudJobs returns only the failed jobs, in run order", () => {
+    expect(failedGisCloudJobs(null)).toEqual([]);
+    expect(
+      failedGisCloudJobs(
+        run([
+          result({ jobId: "j1", status: "downloaded" }),
+          result({ jobId: "j2", layer: "HT Pole", status: "failed", error: "no such layer" }),
+          result({ jobId: "j3", layer: "LT Pole", status: "queued" }),
+          result({ jobId: "j4", layer: "Distribution Substation", status: "failed", error: "timed out" }),
+        ]),
+      ).map((j) => j.jobId),
+    ).toEqual(["j2", "j4"]);
+  });
+
+  it("mergeGisCloudJobResults replaces a retried job in place and leaves the rest alone", () => {
+    const prev = [
+      result({ jobId: "j1", status: "downloaded", filename: "issue_log-csv-20261129-1531.zip", rows: 10 }),
+      result({ jobId: "j2", layer: "HT Pole", status: "failed", error: "no such layer" }),
+      result({ jobId: "j3", layer: "LT Pole", status: "downloaded", filename: "lt_pole-csv-20261129-1531.zip" }),
+    ];
+    const merged = mergeGisCloudJobResults(prev, [
+      result({ jobId: "j2", layer: "HT Pole", status: "downloaded", filename: "ht_pole-csv-20261129-1540.zip", rows: 42 }),
+    ]);
+    // Same order, same untouched rows — only j2 changed, in its old slot.
+    expect(merged.map((j) => j.jobId)).toEqual(["j1", "j2", "j3"]);
+    expect(merged[0]).toEqual(prev[0]);
+    expect(merged[2]).toEqual(prev[2]);
+    expect(merged[1]).toEqual(
+      expect.objectContaining({ jobId: "j2", status: "downloaded", filename: "ht_pole-csv-20261129-1540.zip", rows: 42 }),
+    );
+  });
+
+  it("a job that fails again stays failed with its new error, and stays retryable", () => {
+    const prev = [result({ jobId: "j2", layer: "HT Pole", status: "failed", error: "no such layer" })];
+    const merged = mergeGisCloudJobResults(prev, [
+      result({ jobId: "j2", layer: "HT Pole", status: "failed", error: "export timed out" }),
+    ]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]!.status).toBe("failed");
+    expect(merged[0]!.error).toBe("export timed out");
+    expect(failedGisCloudJobs(run(merged)).map((j) => j.jobId)).toEqual(["j2"]);
+  });
+
+  it("appends a result for a job the screen has never seen", () => {
+    const merged = mergeGisCloudJobResults([result({ jobId: "j1" })], [result({ jobId: "j9", layer: "LT Pole" })]);
+    expect(merged.map((j) => j.jobId)).toEqual(["j1", "j9"]);
+  });
+});
+
+describe("collapsed section persistence (v8)", () => {
+  it("is collapsed by default and remembers the choice under a stable key", () => {
+    window.localStorage.clear();
+    expect(GIS_CLOUD_SECTION_COLLAPSED_KEY).toBe("eih_giscloud_section_collapsed");
+    expect(loadGisCloudSectionCollapsed()).toBe(true);
+    saveGisCloudSectionCollapsed(false);
+    expect(window.localStorage.getItem(GIS_CLOUD_SECTION_COLLAPSED_KEY)).toBe("0");
+    expect(loadGisCloudSectionCollapsed()).toBe(false);
+    saveGisCloudSectionCollapsed(true);
+    expect(window.localStorage.getItem(GIS_CLOUD_SECTION_COLLAPSED_KEY)).toBe("1");
+    expect(loadGisCloudSectionCollapsed()).toBe(true);
+  });
+});
+
+describe("gisCloudSectionSummary (v8)", () => {
+  const base = { mockMode: false, runnerOnline: true as boolean | null, runnerPlaywright: true as boolean | null, run: null as GisCloudRun | null };
+  it("shows runner state and 'No run yet' before any run", () => {
+    expect(gisCloudSectionSummary(base)).toBe("Runner online · No run yet");
+    expect(gisCloudSectionSummary({ ...base, runnerOnline: false })).toBe("Runner offline · No run yet");
+    expect(gisCloudSectionSummary({ ...base, runnerOnline: null })).toBe("Checking runner… · No run yet");
+    expect(gisCloudSectionSummary({ ...base, mockMode: true, runnerOnline: false })).toBe("Mock mode · No run yet");
+    expect(gisCloudSectionSummary({ ...base, runnerPlaywright: false })).toBe("Runner online — Playwright missing · No run yet");
+  });
+  it("summarises the last run, failures included", () => {
+    const r: GisCloudRun = {
+      id: "run-1",
+      state: "done",
+      mode: "live",
+      testLoginOnly: false,
+      startedAt: new Date().toISOString(),
+      jobs: [
+        { jobId: "j1", project: "P", layer: "L", format: "CSV", status: "downloaded" },
+        { jobId: "j2", project: "P", layer: "L2", format: "CSV", status: "failed", error: "x" },
+      ],
+      files: [],
+      log: [],
+    };
+    expect(gisCloudSectionSummary({ ...base, run: r })).toBe("Runner online · last run: 1 downloaded, 1 failed");
+    expect(gisCloudSectionSummary({ ...base, run: { ...r, state: "running" } })).toBe("Runner online · running…: 1 downloaded, 1 failed");
   });
 });
