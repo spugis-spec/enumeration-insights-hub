@@ -19,7 +19,7 @@ import {
   mergeGisCloudJobResults,
   mockCsvForJob,
   saveGisCloudSectionCollapsed,
-  sendGisCloudFileToDashboard,
+  sendGisCloudFileToMergeTool,
   slugifyName,
   validateJobs,
   type GisCloudJob,
@@ -234,23 +234,58 @@ describe("dashboardSlotForJob", () => {
   });
 });
 
-describe("sendGisCloudFileToDashboard", () => {
-  const file = { filename: "issue_log-csv-20261129-1531.zip", text: "A,B\n1,2\n", format: "CSV" };
-  it("posts a CSV (inside its .zip download) into the Dashboard iframe's window, with the inner CSV name", () => {
+describe("sendGisCloudFileToMergeTool (v12 — merge first, then attach)", () => {
+  const file = { filename: "issue_log-csv-20261129-1531.zip", text: "A,B\n1,2\n", format: "CSV", blob: new Blob(["zip-bytes"], { type: "application/zip" }) };
+  it("posts the downloaded .zip into the Dashboard iframe for the Merge Feeders tool — NOT into an upload box", async () => {
     const postMessage = vi.fn();
     const iframe = { contentWindow: { postMessage } } as unknown as HTMLIFrameElement;
-    expect(sendGisCloudFileToDashboard(iframe, file, "issues", { project: "AEDC Feeder Asset Registration", layer: "Issue Log" })).toBe(true);
+    expect(await sendGisCloudFileToMergeTool(iframe, file, { project: "AEDC Feeder Asset Registration", layer: "Issue Log" })).toBe(true);
     expect(postMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ type: "giscloud-file", slot: "issues", filename: file.filename, innerFilename: "issue_log.csv" }),
+      expect.objectContaining({ type: "giscloud-merge-file", filename: file.filename, blob: file.blob }),
       window.location.origin,
     );
+    // No direct-to-box message is ever posted for a GISCloud file.
+    expect(postMessage.mock.calls.every((c) => (c[0] as { type?: string }).type !== "giscloud-file")).toBe(true);
   });
-  it("refuses non-CSV formats (the Dashboard boxes only take spreadsheets) and a missing iframe", () => {
+  it("rebuilds a zip from the CSV text when the stored file kept only the text", async () => {
     const postMessage = vi.fn();
     const iframe = { contentWindow: { postMessage } } as unknown as HTMLIFrameElement;
-    expect(sendGisCloudFileToDashboard(iframe, { ...file, format: "SHP" }, "issues", { project: "P", layer: "L" })).toBe(false);
-    expect(sendGisCloudFileToDashboard(null, file, "issues", { project: "P", layer: "L" })).toBe(false);
+    const { blob, ...textOnly } = file;
+    expect(await sendGisCloudFileToMergeTool(iframe, textOnly, { project: "P", layer: "Issue Log" })).toBe(true);
+    const sent = postMessage.mock.calls[0][0] as { type: string; blob: Blob };
+    expect(sent.type).toBe("giscloud-merge-file");
+    expect(sent.blob).toBeInstanceOf(Blob);
+    expect(await extractCsvFromZip(sent.blob)).toBe(file.text);
+  });
+  it("refuses non-CSV formats (the tool reads .zip files) and a missing iframe", async () => {
+    const postMessage = vi.fn();
+    const iframe = { contentWindow: { postMessage } } as unknown as HTMLIFrameElement;
+    expect(await sendGisCloudFileToMergeTool(iframe, { ...file, format: "SHP" }, { project: "P", layer: "L" })).toBe(false);
+    expect(await sendGisCloudFileToMergeTool(null, file, { project: "P", layer: "L" })).toBe(false);
     expect(postMessage).not.toHaveBeenCalled();
+  });
+  it("the old direct-to-box route is gone from the library and the section", () => {
+    const lib = readFileSync("src/lib/giscloud.ts", "utf8");
+    // No such function is defined or called any more (a doc comment may
+    // still name it as the thing that was removed).
+    expect(lib).not.toContain("export function sendGisCloudFileToDashboard");
+    expect(lib).not.toContain("sendGisCloudFileToDashboard(iframe");
+    const section = readFileSync("src/components/field/GisCloudSection.tsx", "utf8");
+    expect(section).not.toContain("sendToDashboard(");
+    expect(section).not.toContain("sendGisCloudFileToDashboard(iframe");
+    expect(section).toContain("sendGisCloudFileToMergeTool");
+    expect(section).toContain("sendToMergeTool");
+  });
+  it("the legacy page loads merge files into the Merge Feeders tool (accumulated, then Load)", () => {
+    const page = readFileSync("public/legacy/index.html", "utf8");
+    expect(page).toContain('"giscloud-merge-file"');
+    expect(page).toContain("__giscloudMergePending");
+    expect(page).toContain("mf-zipInput");
+    expect(page).toContain("mf-loadBtn");
+    expect(page).toContain("giscloud-merge-file-loaded");
+    expect(page).toContain("giscloud-merge-file-error");
+    // The tool's own attach (merged output -> upload boxes) is untouched.
+    expect(page).toContain("attachProcessed");
   });
 });
 
@@ -430,5 +465,85 @@ describe("downloading status (v11)", () => {
     expect(
       gisCloudSectionSummary({ mockMode: false, runnerOnline: true, runnerPlaywright: true, run: r }),
     ).toBe("Runner online · running…: 0 downloaded, 1 downloading");
+  });
+});
+
+describe("two project tabs in parallel (v12 — 2026-12-03 18:51 run, 2/5)", () => {
+  const runner = readFileSync("server/giscloud/runner.mjs", "utf8");
+  it("opens one tab per project in the same browser/context and runs the groups concurrently", () => {
+    expect(runner).toContain("context.newPage()");
+    expect(runner).toContain("Promise.allSettled(batch.map((group, k) => exportProjectGroup(batchPages[k], group, ctx)))");
+    // Max 2 tabs at a time, and the first group reuses the login tab.
+    expect(runner).toContain("groups.slice(i, i + 2)");
+    expect(runner).toContain("batchPages.push(page); // first group reuses the login tab");
+    // No more "finish project 1, go home, open project 2" between groups.
+    expect(runner).toContain("Two tabs open");
+    // The second tab shares the login but verifies it instead of assuming it.
+    expect(runner).toContain("ensureLoggedIn");
+  });
+  it("a tab whose project never opens is retried once sequentially in the surviving tab, and the log says so", () => {
+    expect(runner).toContain("did not open in its own tab — retrying sequentially in the other tab");
+    expect(runner).toContain("exportProjectGroup(survivor, batch[k], ctx)");
+    // A failure in one tab never aborts the other tab's group.
+    expect(runner).toContain("Promise.allSettled");
+  });
+  it("mock mode runs the two groups side by side too (same shape as live)", () => {
+    expect(runner).toContain("Mock: two tabs");
+    expect(runner).toContain("mockFailLayer");
+    expect(runner).toContain("mockOneJob");
+  });
+  it("the v11 overlap guard and background saves still hold", () => {
+    expect(runner).toContain("activeLiveRunId");
+    expect(runner).toContain("409");
+    expect(runner).toContain("pendingSaves");
+    expect(runner).toContain('"downloading"');
+    expect(runner).toContain("await Promise.allSettled(pendingSaves)");
+  });
+});
+
+describe("click-ahead pickup — state-aware steps (v12)", () => {
+  const runner = readFileSync("server/giscloud/runner.mjs", "utf8");
+  it("checks the current state before each step and picks up from his click", () => {
+    expect(runner).toContain("isLayerSelected(page, job.layer)");
+    expect(runner).toContain("layer already selected — continuing from your click.");
+    expect(runner).toContain("isExportDialogOpen(page)");
+    expect(runner).toContain("Export dialog already open — continuing from your click.");
+    expect(runner).toContain("isDownloadStepVisible(page)");
+    expect(runner).toContain("download step already showing — continuing from your click.");
+    expect(runner).toContain("waitForDownloadAlreadyStarted(page, 3000)");
+    expect(runner).toContain("download already started — continuing from your click.");
+  });
+  it("verifies the selected layer is this job's layer and corrects a different one", () => {
+    expect(runner).toContain("selectedLayerName(page)");
+    expect(runner).toContain("clicking the right layer instead.");
+  });
+  it("recovers when the map view was left instead of failing the job", () => {
+    expect(runner).toContain("the map view was left — re-opening");
+    expect(runner).toContain("return exportOneLayer(page, job, ctx, { recovered: true })");
+  });
+});
+
+describe("row-count read + runner version stamp (v12 — 2026-12-03 18:51 log)", () => {
+  const runner = readFileSync("server/giscloud/runner.mjs", "utf8");
+  it("logs the real row-count error and retries once instead of swallowing it", () => {
+    expect(runner).toContain("countRowsForFile");
+    expect(runner).toContain("row count read failed");
+    expect(runner).toContain("retrying once");
+    expect(runner).toContain("row count unknown (");
+    // The old bare-catch warning is gone.
+    expect(runner).not.toContain("warning: could not read the CSV inside ${filename}, row count unknown.");
+    expect(runner).toContain("readCsvTextFromZip");
+  });
+  it("stamps the runner version in the run log, in /health, and at startup", () => {
+    expect(runner).toContain('const RUNNER_VERSION = "v12"');
+    expect(runner).toContain("GISCloud runner ${RUNNER_VERSION} — Run started");
+    expect(runner).toContain("version: RUNNER_VERSION");
+    expect(runner).toContain("GISCloud runner ${RUNNER_VERSION} listening");
+  });
+  it("the section shows the runner version next to the online status", () => {
+    const section = readFileSync("src/components/field/GisCloudSection.tsx", "utf8");
+    expect(section).toContain("runnerVersion");
+    expect(section).toContain("Runner online${runnerVersion");
+    expect(section).toContain("version unknown — restart the runner");
   });
 });

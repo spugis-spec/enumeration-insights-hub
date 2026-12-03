@@ -308,3 +308,41 @@ describe("GisCloudSection retry (v8)", () => {
     }
   }, 30_000);
 });
+
+describe("GisCloudSection merge-first routing (v12)", () => {
+  it("mock run sends downloaded files to the Merge Feeders tool, never straight to an upload box", async () => {
+    const iframe = document.createElement("iframe");
+    iframe.id = "dashboard-iframe";
+    document.body.appendChild(iframe);
+    const postMessage = vi.spyOn(iframe.contentWindow!, "postMessage").mockImplementation(() => {});
+    try {
+      renderSection({ onUploadsChanged: () => {}, dashboardIframeId: "dashboard-iframe" });
+      fireEvent.click(screen.getByRole("button", { name: /Run automation \(5 jobs\)/ }));
+
+      await waitFor(
+        () => expect(screen.getByText(/GISCloud downloads attached to Data Uploads/)).toBeTruthy(),
+        { timeout: 10_000 },
+      );
+      // Every file was posted to the Merge Feeders tool as its zip…
+      // (wait for all five posts — the Attached list heading appears
+      // after the first file, long before the run finishes).
+      await waitFor(
+        () => expect(postMessage.mock.calls.filter((c) => (c[0] as { type?: string }).type === "giscloud-merge-file")).toHaveLength(5),
+        { timeout: 15_000 },
+      );
+      const types = postMessage.mock.calls.map((c) => (c[0] as { type?: string }).type);
+      // …and none was ever posted straight into an upload box.
+      expect(types).not.toContain("giscloud-file");
+      for (const call of postMessage.mock.calls) {
+        const msg = call[0] as { blob?: unknown };
+        expect(msg.blob).toBeInstanceOf(Blob);
+      }
+      // The log says what actually happened now — one status line per file.
+      expect(screen.getAllByText(/Sent to Merge Feeders tool/)).toHaveLength(5);
+      expect(screen.queryByText(/is in the .* upload box/)).toBeNull();
+    } finally {
+      postMessage.mockRestore();
+      iframe.remove();
+    }
+  }, 20_000);
+});
