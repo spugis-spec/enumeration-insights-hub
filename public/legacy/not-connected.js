@@ -41,6 +41,16 @@
         return String(value == null ? '' : value).trim().toLowerCase() === 'not connected';
     }
 
+    /** True only for the exact value "Direct" (case-insensitive, trimmed). */
+    function isDirect(value) {
+        return String(value == null ? '' : value).trim().toLowerCase() === 'direct';
+    }
+
+    /** True only for the exact value "Indirect" (case-insensitive, trimmed). */
+    function isIndirect(value) {
+        return String(value == null ? '' : value).trim().toLowerCase() === 'indirect';
+    }
+
     /** The split applies to this dashboard date (YYYY-MM-DD) on/after the cutoff. */
     function isSplitDate(dateKey) {
         return typeof dateKey === 'string' && dateKey >= NOT_CONN_CUTOFF;
@@ -57,10 +67,14 @@
      *   rows: parsed sheet rows (objects).
      *   opts: { timeCol, userCol, connCol, startDateKey, endDateKey,
      *           toDateKey } — toDateKey(cellValue) => 'YYYY-MM-DD' or ''.
-     * Returns { totals, daily } where each value is { base, notConn }:
-     *   base    = Direct / Indirect / blank / other rows (plus ALL rows
-     *             on dates before the cutoff),
-     *   notConn = "Not Connected" rows on/after the cutoff only.
+     * Returns { totals, daily } where each value is { base, notConn, direct, indirect }:
+     *   base     = Direct / Indirect / blank / other rows (plus ALL rows
+     *              on dates before the cutoff),
+     *   notConn  = "Not Connected" rows on/after the cutoff only,
+     *   direct   = "Direct" rows (display breakdown of the base; counted
+     *              on every date, including before the cutoff),
+     *   indirect = "Indirect" rows (same). Blank / other rows are in base
+     *              only — they are never counted as Direct or Indirect.
      * Rows outside [startDateKey, endDateKey] or without a username or
      * a parseable date are ignored — same as processDataSheet.
      */
@@ -74,15 +88,18 @@
             var dk = opts.toDateKey ? opts.toDateKey(row[opts.timeCol]) : '';
             if (!dk) return;
             if (dk < opts.startDateKey || dk > opts.endDateKey) return;
-            var notConn = isSplitDate(dk) && isNotConnected(row[opts.connCol]);
+            var conn = row[opts.connCol];
+            var notConn = isSplitDate(dk) && isNotConnected(conn);
+            var direct = !notConn && isDirect(conn);
+            var indirect = !notConn && isIndirect(conn);
             var t = totals.get(username);
-            if (!t) { t = { base: 0, notConn: 0 }; totals.set(username, t); }
-            if (notConn) t.notConn++; else t.base++;
+            if (!t) { t = { base: 0, notConn: 0, direct: 0, indirect: 0 }; totals.set(username, t); }
+            if (notConn) t.notConn++; else { t.base++; if (direct) t.direct++; if (indirect) t.indirect++; }
             var dm = daily.get(username);
             if (!dm) { dm = new Map(); daily.set(username, dm); }
             var d = dm.get(dk);
-            if (!d) { d = { base: 0, notConn: 0 }; dm.set(dk, d); }
-            if (notConn) d.notConn++; else d.base++;
+            if (!d) { d = { base: 0, notConn: 0, direct: 0, indirect: 0 }; dm.set(dk, d); }
+            if (notConn) d.notConn++; else { d.base++; if (direct) d.direct++; if (indirect) d.indirect++; }
         });
         return { totals: totals, daily: daily };
     }
@@ -158,6 +175,8 @@
         NOT_CONN_CUTOFF: NOT_CONN_CUTOFF,
         NOT_CONN_PENDING_REMARK: NOT_CONN_PENDING_REMARK,
         isNotConnected: isNotConnected,
+        isDirect: isDirect,
+        isIndirect: isIndirect,
         isSplitDate: isSplitDate,
         approvalKey: approvalKey,
         splitCustRows: splitCustRows,
