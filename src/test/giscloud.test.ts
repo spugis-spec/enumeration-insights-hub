@@ -365,3 +365,70 @@ describe("gisCloudSectionSummary (v8)", () => {
     expect(gisCloudSectionSummary({ ...base, run: { ...r, state: "running" } })).toBe("Runner online · running…: 1 downloaded, 1 failed");
   });
 });
+
+describe("background downloads + overlap guard (v11 — 2026-12-03 live run, 2/5)", () => {
+  const runner = readFileSync("server/giscloud/runner.mjs", "utf8");
+  it("does NOT await saveAs before moving on: the download saves in the background", () => {
+    // The only saveAs call lives inside the background task pushed to
+    // pendingSaves — the job loop itself never awaits it, so it closes
+    // the dialog and moves to the next layer while the file lands.
+    expect(runner.match(/download\.saveAs\(filePath\)/g)).toHaveLength(1);
+    const pushAt = runner.indexOf("pendingSaves.push(");
+    const saveAt = runner.indexOf("download.saveAs(filePath)");
+    const closeAt = runner.indexOf("await closeExportDialog(page);", saveAt);
+    expect(pushAt).toBeGreaterThan(-1);
+    expect(saveAt).toBeGreaterThan(pushAt);
+    expect(closeAt).toBeGreaterThan(saveAt);
+    expect(runner).toContain("pendingSaves");
+    expect(runner).toContain('"downloading"');
+  });
+  it("waits for every background save before the run reports done, and fails jobs whose save never lands", () => {
+    expect(runner).toContain("await Promise.allSettled(pendingSaves)");
+    expect(runner).toContain("Download did not finish before the run ended");
+    expect(runner).toContain("FAILED while saving");
+  });
+  it("never closes the browser while a background save is still landing", () => {
+    const finallyBlock = runner.slice(runner.indexOf("} finally {", runner.indexOf("async function runLive")));
+    expect(finallyBlock).toContain("Promise.allSettled(pendingSaves)");
+    expect(finallyBlock.indexOf("Promise.allSettled(pendingSaves)")).toBeLessThan(finallyBlock.indexOf("browser?.close()"));
+  });
+  it("rejects a second live run while one is in progress (409, naming the in-progress run)", () => {
+    expect(runner).toContain("activeLiveRunId");
+    expect(runner).toContain("409");
+    expect(runner).toContain("already in progress");
+    expect(runner).toContain("inProgressRunId");
+    // Mock runs are exempt — they touch no browser and no GISCloud session.
+    expect(runner).toContain("if (!body.mock) {");
+  });
+  it("openProject retries once after the list renders, and tells a list that never loaded apart from a genuinely missing project", () => {
+    expect(runner).toContain("attempt <= 2");
+    expect(runner).toContain("did not finish loading");
+    expect(runner).toContain("is not in your Maps Shared With Me list");
+    // The project is still opened once per group — no re-open mid-group.
+    expect(runner).toContain("groupJobsByProject(run.jobs)");
+    expect(runner).toContain("Continue with the next job instead of aborting the whole run.");
+  });
+});
+
+describe("downloading status (v11)", () => {
+  it("has a 'Downloading in background' label and shows in the collapsed summary", async () => {
+    const { GIS_CLOUD_JOB_STATUS_LABELS } = await import("@/lib/giscloud");
+    expect(GIS_CLOUD_JOB_STATUS_LABELS.downloading).toBe("Downloading in background");
+    const r: GisCloudRun = {
+      id: "run-1",
+      state: "running",
+      mode: "live",
+      testLoginOnly: false,
+      startedAt: new Date().toISOString(),
+      jobs: [
+        { jobId: "j1", project: "P", layer: "L", format: "CSV", status: "downloading", filename: "l-csv-20261203-1618.zip" },
+        { jobId: "j2", project: "P", layer: "L2", format: "CSV", status: "queued" },
+      ],
+      files: [],
+      log: [],
+    };
+    expect(
+      gisCloudSectionSummary({ mockMode: false, runnerOnline: true, runnerPlaywright: true, run: r }),
+    ).toBe("Runner online · running…: 0 downloaded, 1 downloading");
+  });
+});

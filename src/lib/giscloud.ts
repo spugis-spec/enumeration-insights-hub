@@ -132,6 +132,7 @@ export type GisCloudJobStatus =
   | "opening-project"
   | "finding-layer"
   | "exporting"
+  | "downloading"
   | "downloaded"
   | "failed";
 
@@ -141,6 +142,9 @@ export const GIS_CLOUD_JOB_STATUS_LABELS: Record<GisCloudJobStatus, string> = {
   "opening-project": "Opening project",
   "finding-layer": "Finding layer",
   exporting: "Exporting",
+  // v11: the download has started and its file is saving in the
+  // background while the next layer in the same project is exported.
+  downloading: "Downloading in background",
   downloaded: "Downloaded",
   failed: "Failed",
 };
@@ -357,8 +361,9 @@ export function gisCloudSectionSummary(opts: {
   if (!run) return `${runner} · No run yet`;
   const done = run.jobs.filter((j) => j.status === "downloaded").length;
   const failed = run.jobs.filter((j) => j.status === "failed").length;
+  const downloading = run.jobs.filter((j) => j.status === "downloading").length;
   const state = run.state === "running" ? "running…" : run.testLoginOnly ? "login test" : "last run";
-  return `${runner} · ${state}: ${done} downloaded${failed ? `, ${failed} failed` : ""}`;
+  return `${runner} · ${state}: ${done} downloaded${downloading ? `, ${downloading} downloading` : ""}${failed ? `, ${failed} failed` : ""}`;
 }
 
 /**
