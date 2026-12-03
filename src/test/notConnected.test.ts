@@ -68,6 +68,19 @@ describe("Not Connected split — pure module (public/legacy/not-connected.js)",
     expect(nc.isSplitDate("2025-06-15")).toBe(false);
   });
 
+  it("isDirect / isIndirect match only the exact value, case-insensitive and trimmed", () => {
+    expect(nc.isDirect("Direct")).toBe(true);
+    expect(nc.isDirect("  DIRECT ")).toBe(true);
+    expect(nc.isDirect("Indirect")).toBe(false);
+    expect(nc.isDirect("")).toBe(false);
+    expect(nc.isDirect(null)).toBe(false);
+    expect(nc.isIndirect("Indirect")).toBe(true);
+    expect(nc.isIndirect("  indirect")).toBe(true);
+    expect(nc.isIndirect("Direct")).toBe(false);
+    expect(nc.isIndirect("Not Connected")).toBe(false);
+    expect(nc.isIndirect("")).toBe(false);
+  });
+
   it("splitCustRows: Direct/Indirect/blank count in base, Not Connected separated, only from the cutoff", () => {
     const rows = [
       row("ada", "2026-12-02T09:00:00", "Direct"),
@@ -89,10 +102,13 @@ describe("Not Connected split — pure module (public/legacy/not-connected.js)",
     });
     // ada: 2026-11-30 → both rows base (pre-cutoff, even the Not Connected one);
     // 2026-12-02 → Direct + Indirect + blank + other = 4 base, 2 Not Connected.
-    expect(totals.get("ada")).toEqual({ base: 6, notConn: 2 });
-    expect(daily.get("ada")!.get("2026-11-30")).toEqual({ base: 2, notConn: 0 });
-    expect(daily.get("ada")!.get("2026-12-02")).toEqual({ base: 4, notConn: 2 });
-    expect(totals.get("bayo")).toEqual({ base: 0, notConn: 1 });
+    // Direct / Indirect are counted separately too: blank and "Something else"
+    // stay in base only, never in either part; pre-cutoff Direct still counts
+    // as Direct (the breakdown is display only, the split is what is gated).
+    expect(totals.get("ada")).toEqual({ base: 6, notConn: 2, direct: 2, indirect: 1 });
+    expect(daily.get("ada")!.get("2026-11-30")).toEqual({ base: 2, notConn: 0, direct: 1, indirect: 0 });
+    expect(daily.get("ada")!.get("2026-12-02")).toEqual({ base: 4, notConn: 2, direct: 1, indirect: 1 });
+    expect(totals.get("bayo")).toEqual({ base: 0, notConn: 1, direct: 0, indirect: 0 });
     expect(totals.has("")).toBe(false);
   });
 
@@ -163,7 +179,7 @@ const fixturePath = join(process.env.HOME || "", "workspace/user/files/customer_
 const hasFixture = existsSync(fixturePath);
 
 describe("Not Connected split — real fixture (customer_enumeration_MERGED_0_fte6.csv)", () => {
-  it.skipIf(!hasFixture)("splits the 159,637 real rows exactly: base 132,439 / Not Connected 27,198", () => {
+  it.skipIf(!hasFixture)("splits the 159,637 real rows exactly: base 132,439 / Not Connected 27,198", { timeout: 60000 }, () => {
     const parsed = parseCsv(readFileSync(fixturePath, "utf8"));
     expect(parsed.length).toBe(159637);
     // Pretend every row happened on 2026-12-02 (post-cutoff) to exercise the split on real data.
@@ -171,10 +187,13 @@ describe("Not Connected split — real fixture (customer_enumeration_MERGED_0_ft
       timeCol: "time", userCol: "username", connCol: "connection_status",
       startDateKey: "2026-12-01", endDateKey: "2026-12-31", toDateKey: () => "2026-12-02",
     });
-    let base = 0, notConn = 0;
-    post.totals.forEach((v: { base: number; notConn: number }) => { base += v.base; notConn += v.notConn; });
+    let base = 0, notConn = 0, direct = 0, indirect = 0;
+    post.totals.forEach((v: { base: number; notConn: number; direct: number; indirect: number }) => { base += v.base; notConn += v.notConn; direct += v.direct; indirect += v.indirect; });
     expect(base).toBe(132439); // Direct 77,503 + Indirect 54,935 + blank 1
     expect(notConn).toBe(27198);
+    expect(direct).toBe(77503);
+    expect(indirect).toBe(54935);
+    expect(direct + indirect + 1).toBe(base); // the 1 blank row is in base only
     expect(base + notConn).toBe(159637);
     // Spot-check named users from the file's first rows: Celetine Akor has
     // Not Connected rows; and some user has only Direct/Indirect rows.
@@ -248,9 +267,9 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
       row("ada", "2026-11-30T09:00:00", "Not Connected"),
     ];
     const out = (sb as any).processCustSheet(rows, new Date("2026-11-30"), new Date("2026-12-02"));
-    expect(out.splitTotals.get("ada")).toEqual({ base: 2, notConn: 1 });
-    expect(out.splitDaily.get("ada").get("2026-11-30")).toEqual({ base: 1, notConn: 0 });
-    expect(out.splitDaily.get("ada").get("2026-12-02")).toEqual({ base: 1, notConn: 1 });
+    expect(out.splitTotals.get("ada")).toEqual({ base: 2, notConn: 1, direct: 1, indirect: 0 });
+    expect(out.splitDaily.get("ada").get("2026-11-30")).toEqual({ base: 1, notConn: 0, direct: 0, indirect: 0 });
+    expect(out.splitDaily.get("ada").get("2026-12-02")).toEqual({ base: 1, notConn: 1, direct: 1, indirect: 0 });
     // The old all-rows totals are still there for any other consumer.
     expect(out.totals.get("ada")).toBe(3);
   });
@@ -283,6 +302,49 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
     expect((sb.reportResults as any).aedc.totals.cust).toBe(13);
     expect((sb.reportResults as any).aedc.totals.notConn).toBe(0);
     expect((sb.reportResults as any).aedc.totals.total).toBe(16);
+  });
+
+  it("ncCustDisplay / ncCustCell / ncTotalsCustDisplay: stacked Direct/Indirect lines in small font, main number intact", () => {
+    const sb = makePageSandbox();
+    loadPageFns(sb, ["ncDirectIndirectLines", "ncCustDisplay", "ncTotalsCustDisplay", "ncCustCell"]);
+    const ada = splitRow({ cust: 12, custBase: 12, custDirect: 8, custIndirect: 4, notConn: 5, total: 15 });
+    const disp = (sb as any).ncCustDisplay(ada);
+    expect(disp).toContain("12");
+    expect(disp).toContain("Direct 8");
+    expect(disp).toContain("Indirect 4");
+    expect(disp).toContain("font-size:10px");
+    expect(disp.indexOf("Direct 8")).toBeLessThan(disp.indexOf("Indirect 4"));
+    // Approved part still shows, above the lines.
+    const bola = splitRow({ cust: 11, custBase: 8, custDirect: 5, custIndirect: 3, notConn: 0, notConnApproved: 3, total: 14 });
+    expect((sb as any).ncCustDisplay(bola)).toContain("(+3)");
+    expect((sb as any).ncCustDisplay(bola)).toContain("Direct 5");
+    // A 0 part is still shown, and a 0 Cust with split data shows 0, not '-'.
+    const chidi = splitRow({ cust: 0, custBase: 0, custDirect: 0, custIndirect: 0, notConn: 7, total: 3 });
+    const chidiDisp = (sb as any).ncCustDisplay(chidi);
+    expect(chidiDisp).toContain("Direct 0");
+    expect(chidiDisp).toContain("Indirect 0");
+    expect(chidiDisp.startsWith("0")).toBe(true);
+    // Old rows with no split data render exactly as before.
+    expect((sb as any).ncCustDisplay(splitRow({ cust: 12, notConnApproved: 0 }))).toBe("12");
+    expect((sb as any).ncCustDisplay({ cust: 0 })).toBe("-");
+    expect((sb as any).ncDirectIndirectLines({ cust: 12 })).toBe("");
+    expect((sb as any).ncDirectIndirectLines(splitRow())).toBe("");
+    // Totals show the summed parts the same way.
+    expect((sb as any).ncTotalsCustDisplay({ cust: 23, custDirect: 13, custIndirect: 7 })).toContain("Direct 13");
+    expect((sb as any).ncTotalsCustDisplay({ cust: 23, custDirect: 13, custIndirect: 7 })).toContain("Indirect 7");
+    expect((sb as any).ncTotalsCustDisplay({ cust: 23 })).toBe("23");
+    // ncCustCell: the editable span holds only the main number; the lines
+    // sit outside it, and the (+N) suffix is still there.
+    const cell = (sb as any).ncCustCell(bola, "aedc", 0, "#bfdbfe");
+    expect(cell).toContain("(+3)");
+    expect(cell).toContain("Direct 5");
+    expect(cell).toContain("Indirect 3");
+    expect(cell).toContain(`onblur="updateFieldValue('aedc',0,'cust',this.textContent.trim())"`);
+    expect(cell).toContain(">11<"); // editable span contains only the number
+    sb.isAdminMode = false;
+    const pub = (sb as any).ncCustCell(bola, "aedc", 0, "#bfdbfe");
+    expect(pub).toContain("Direct 5");
+    expect(pub).not.toContain("contenteditable");
   });
 
   it("ncBackfillRow keeps pre-change saved rows counting exactly as before", () => {
@@ -352,6 +414,51 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
     expect(pub).toContain("Not Connected pending review and approval by supervisor");
   });
 
+  it("renderLegacyDashboardTable (Classic): Cust shows Direct/Indirect stacked under the number, footer sums them", () => {
+    document.body.innerHTML = '<table><tbody id="dashboardAedcBody"></tbody><tfoot id="dashboardAedcFoot"></tfoot></table>';
+    const rowA = splitRow({ cust: 12, custBase: 12, custDirect: 8, custIndirect: 4, notConn: 5, notConnApproved: 0, notConnTotal: 5, notConnByDate: { "2026-12-02": 5 }, total: 15 });
+    const rowB = splitRow({ username: "bola", fullname: "Bola B", cust: 11, custBase: 8, custDirect: 5, custIndirect: 3, notConn: 0, notConnApproved: 3, notConnTotal: 3, notConnByDate: { "2026-12-02": 3 }, total: 14 });
+    const sb = makePageSandbox({
+      reportResults: {
+        dateKey: "2026-12-02", endDateKey: "2026-12-02", isDateRange: false,
+        aedc: { results: [rowA, rowB], totals: { dss: 5, ht: 2, cust: 23, custDirect: 13, custIndirect: 7, notConn: 5, lt: 0, issues: 0, total: 29 }, provisionalResults: [] },
+        bss: { results: [], totals: {}, provisionalResults: [] },
+        nysc: { results: [], totals: {}, provisionalResults: [] },
+      },
+      buildFeederCell: () => "—",
+    });
+    loadPageFns(sb, ["perfColor", "perfExpectedDays", "perfPct", "perfRowTarget", "perfOutcomeLabel", "perfAutoRemark", "buildRemarkCell", "buildRemarkCellEditable", "buildStatusCellWithOverride",
+      "makeEditableCell", "ncDirectIndirectLines", "ncCustDisplay", "ncTotalsCustDisplay", "ncCustCell", "ncNotConnCell", "renderLegacyDashboardTable"]);
+    (sb as any).renderLegacyDashboardTable("aedc");
+    const body = document.getElementById("dashboardAedcBody")!.innerHTML;
+    const foot = document.getElementById("dashboardAedcFoot")!.innerHTML;
+    expect(body).toContain("Direct 8");
+    expect(body).toContain("Indirect 4");
+    expect(body).toContain("Direct 5");
+    expect(body).toContain("Indirect 3");
+    expect(body).toContain("(+3)");
+    // Footer: Cust 23 with summed Direct 13 / Indirect 7.
+    expect(foot).toContain("Direct 13");
+    expect(foot).toContain("Indirect 7");
+    // A row with no split data shows no breakdown lines.
+    const sb2 = makePageSandbox({
+      reportResults: {
+        dateKey: "2026-12-02", endDateKey: "2026-12-02", isDateRange: false,
+        aedc: { results: [splitRow()], totals: { dss: 2, ht: 1, cust: 10, notConn: 3, lt: 0, issues: 0, total: 13 }, provisionalResults: [] },
+        bss: { results: [], totals: {}, provisionalResults: [] },
+        nysc: { results: [], totals: {}, provisionalResults: [] },
+      },
+      buildFeederCell: () => "—",
+    });
+    loadPageFns(sb2, ["perfColor", "perfExpectedDays", "perfPct", "perfRowTarget", "perfOutcomeLabel", "perfAutoRemark", "buildRemarkCell", "buildRemarkCellEditable", "buildStatusCellWithOverride",
+      "makeEditableCell", "ncDirectIndirectLines", "ncCustDisplay", "ncTotalsCustDisplay", "ncCustCell", "ncNotConnCell", "renderLegacyDashboardTable"]);
+    (sb2 as any).renderLegacyDashboardTable("aedc");
+    const oldBody = document.getElementById("dashboardAedcBody")!.innerHTML;
+    expect(oldBody).not.toContain("Direct");
+    expect(oldBody).not.toContain("Indirect");
+    expect(oldBody).not.toContain("(+"); // no (+N) suffix without approvals
+  });
+
   it("renderLegacyDashboardTable (Classic): Cust shows 12 (+3), Not Conn. has the admin Approve button, footer adds up", () => {
     document.body.innerHTML = '<table><tbody id="dashboardAedcBody"></tbody><tfoot id="dashboardAedcFoot"></tfoot></table>';
     const rowA = splitRow({ cust: 12, custBase: 9, notConn: 5, notConnApproved: 3, notConnTotal: 8, notConnByDate: { "2026-12-02": 5, "2026-12-03": 3 }, total: 15 });
@@ -365,7 +472,7 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
       buildFeederCell: () => "—",
     });
     loadPageFns(sb, ["perfColor", "perfExpectedDays", "perfPct", "perfRowTarget", "perfOutcomeLabel", "perfAutoRemark", "buildRemarkCell", "buildRemarkCellEditable", "buildStatusCellWithOverride",
-      "makeEditableCell", "ncCustDisplay", "ncCustCell", "ncNotConnCell", "renderLegacyDashboardTable"]);
+      "makeEditableCell", "ncDirectIndirectLines", "ncCustDisplay", "ncTotalsCustDisplay", "ncCustCell", "ncNotConnCell", "renderLegacyDashboardTable"]);
     (sb as any).renderLegacyDashboardTable("aedc");
     const body = document.getElementById("dashboardAedcBody")!.innerHTML;
     const foot = document.getElementById("dashboardAedcFoot")!.innerHTML;
@@ -401,10 +508,12 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
       NC_PENDING_REMARK: nc.NOT_CONN_PENDING_REMARK,
     });
     sb.ccE = (v: unknown) => escapeHtmlFn(String(v == null ? "" : v));
-    loadPageFns(sb, ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccNcPending", "ccTable"]);
+    loadPageFns(sb, ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccNcPending", "ccDirectIndirectLines", "ccCustFooterCell", "ccTable"]);
     (sb as any).ccTable();
     const out = document.getElementById("ccTbl")!.innerHTML;
-    expect(out).toContain("Not Conn.");
+    // The sub-heading is stacked: "Not" over "Connected".
+    expect(out).toContain("Not<br>Connected");
+    expect(out).not.toContain("Not Conn.");
     expect(out).toContain("(+3)");
     expect(out).toContain("Not Connected pending review and approval by supervisor");
     expect(out).toContain("Not Connected 5"); // grand total line
@@ -427,8 +536,9 @@ describe("Not Connected split — wiring in public/legacy/index.html", () => {
     // The pending sentence is the same literal in the module and in the
     // Command Center script (which is embedded into exports verbatim).
     expect(html).toContain(nc.NOT_CONN_PENDING_REMARK);
-    // The split column is a shared "Customer" heading in every table.
+    // The split column is a shared "Customer" heading in every table, and
+    // the second sub-heading is stacked "Not" over "Connected" in small font.
     expect(html.match(/>Customer<\/th>/g)!.length).toBeGreaterThanOrEqual(7);
-    expect(html).toContain("Not Conn.");
+    expect(html).toContain("Not<br>Connected");
   });
 });
