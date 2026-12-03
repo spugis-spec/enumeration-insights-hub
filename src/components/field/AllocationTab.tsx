@@ -18,16 +18,16 @@ import { DtFileCheckDialog } from "./DtFileCheckDialog";
 import { DtAppearedDialog } from "./DtAppearedDialog";
 import { DtExportDialog } from "./DtExportDialog";
 import { buildKml, dtKey, loadDtCoords, loadLookupCoords, ownCoords, type UnassignedRow } from "@/lib/dtCoords";
-
-const DEFAULT_KEY = "eih_alloc_default";
-type FeederDefault = { feederId: string; statusF: string };
-const readDefault = (): FeederDefault | null => {
-  try {
-    if (typeof window === "undefined") return null;
-    const v = JSON.parse(window.localStorage.getItem(DEFAULT_KEY) || "null");
-    return v && typeof v.feederId === "string" ? { feederId: v.feederId, statusF: typeof v.statusF === "string" ? v.statusF : "assigned" } : null;
-  } catch { return null; }
-};
+import {
+  clearCloudDefault,
+  clearLocalDefault,
+  firstFeederWithOpenWork,
+  loadCloudDefault,
+  readLocalDefault,
+  saveCloudDefault,
+  saveLocalDefault,
+  type FeederDefault,
+} from "@/lib/field/feederDefault";
 
 export function AllocationTab({ m, isAdmin = false }: { m: Model; isAdmin?: boolean }) {
   const refresh = useRefresh();
@@ -48,30 +48,83 @@ export function AllocationTab({ m, isAdmin = false }: { m: Model; isAdmin?: bool
   const [appearedOpen, setAppearedOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [kmlBusy, setKmlBusy] = useState(false);
-  // "Keep as default": this feeder and filter (for example Assigned (Ongoing)) open first, every time, on this device.
-  // It is a per-device preference, so it applies to whoever uses this device — and it is the
-  // feeder that decides whether the 📌 button shows as saved (the saved filter comes along on entry).
-  const [def, setDef] = useState<FeederDefault | null>(() => readDefault());
+  // "Keep as default": this feeder and filter (for example Assigned (Ongoing)) open first, every time.
+  // v11: the default is saved in the cloud (users/{uid}.allocDefaultFeeder) as well as this
+  // browser's localStorage, so it survives closing the browser, clearing site data, and
+  // switching devices. The cloud copy wins when the two disagree; localStorage is the fast
+  // first paint and the offline fallback.
+  const [def, setDef] = useState<FeederDefault | null>(() => readLocalDefault());
+  const [cloudChecked, setCloudChecked] = useState(false);
+  /** The saved default is not in the current feeder list — say so, never silently fall back. */
+  const [defaultMissing, setDefaultMissing] = useState<FeederDefault | null>(null);
   const appliedDef = useRef(false);
   const userPicked = useRef(false);
   useEffect(() => {
-    // Apply as soon as the saved feeder is in the list, even if the data arrived in stages —
-    // but never after the user has picked a feeder by hand during this visit.
-    if (appliedDef.current || userPicked.current || !def) return;
-    if (m.feederById.has(def.feederId)) { appliedDef.current = true; setFeederId(def.feederId); setStatusF(def.statusF); }
-  }, [def, m]);
+    // Cloud first: read the saved default from the user's profile, then
+    // let the initial-pick effect below run (it waits for cloudChecked).
+    let cancelled = false;
+    void loadCloudDefault().then((cloud) => {
+      if (cancelled) return;
+      if (cloud) {
+        setDef((prev) => {
+          if (!prev || prev.feederId !== cloud.feederId || prev.statusF !== cloud.statusF) saveLocalDefault(cloud);
+          return cloud;
+        });
+      }
+      setCloudChecked(true);
+    });
+    return () => { cancelled = true; };
+  }, []);
+  useEffect(() => {
+    // First pick only — never after the user has picked a feeder by hand
+    // during this visit, and never before the cloud copy has been checked
+    // (otherwise a stale local "no default" would win over the cloud one).
+    // Data can arrive in stages, so this runs whenever the feeder list
+    // changes until the first pick is made.
+    if (!cloudChecked || appliedDef.current || userPicked.current || !m.feeders.length) return;
+    if (def) {
+      if (m.feederById.has(def.feederId)) {
+        appliedDef.current = true;
+        setFeederId(def.feederId);
+        setStatusF(def.statusF);
+      } else {
+        // Saved default is not in the current list (renamed / removed /
+        // not loaded): keep the saved choice visible with a notice, and
+        // do NOT silently open the first feeder in the list.
+        appliedDef.current = true;
+        setDefaultMissing(def);
+      }
+      return;
+    }
+    // No default saved at all: open the first feeder that actually has
+    // open work (unassigned or assigned DTs), never a completed /
+    // no-work feeder just because it is first in the list.
+    const open = firstFeederWithOpenWork(m);
+    if (open && open !== feederId) setFeederId(open);
+    appliedDef.current = true;
+  }, [def, m, cloudChecked, feederId]);
   const isDefault = !!def && def.feederId === feederId;
   /** Every deliberate feeder change goes through here, so the saved default stops applying. */
   function pickFeeder(id: string) { userPicked.current = true; setFeederId(id); }
-  function saveDefault() {
+  async function saveDefault() {
     const d = { feederId, statusF };
-    try { window.localStorage.setItem(DEFAULT_KEY, JSON.stringify(d)); } catch { /* private mode: not saved */ }
+    saveLocalDefault(d);
     setDef(d);
-    toast.success("Saved as your default", { description: "This feeder and filter will open first next time." });
+    setDefaultMissing(null);
+    try {
+      await saveCloudDefault(d);
+      toast.success("Saved as your default", { description: "This feeder and filter will open first next time — on this device and any other device you sign in on." });
+    } catch (e: any) {
+      // Local copy still applies on this device; say plainly that the
+      // cloud copy did not stick, instead of pretending it did.
+      toast.success("Saved as your default on this device", { description: `Could not save it to the cloud (${e?.message ?? "not signed in"}), so it won't follow you to another device yet.` });
+    }
   }
   function clearDefault() {
-    try { window.localStorage.removeItem(DEFAULT_KEY); } catch { /* ignore */ }
+    clearLocalDefault();
+    void clearCloudDefault();
     setDef(null);
+    setDefaultMissing(null);
     toast.message("Default cleared");
   }
 
@@ -377,7 +430,7 @@ export function AllocationTab({ m, isAdmin = false }: { m: Model; isAdmin?: bool
               {!feederMatches.some((f) => f.feeder_id === feederId) && feeder && <option value={feederId}>{feeder.feeder_name} ({feeder.feeder_id})</option>}
               {feederMatches.map((f) => {
                 const s = feederStats(m, f.feeder_id);
-                return <option key={f.feeder_id} value={f.feeder_id}>{f.locked ? "🔒 " : ""}{f.feeder_name} ({f.feeder_id}) · {s.unassigned} not assigned</option>;
+                return <option key={f.feeder_id} value={f.feeder_id}>{def?.feederId === f.feeder_id ? "📌 " : ""}{f.locked ? "🔒 " : ""}{f.feeder_name} ({f.feeder_id}) · {s.unassigned} not assigned</option>;
               })}
             </select>
                 {fq.trim() && <span className="self-center text-xs text-muted-foreground">{feederMatches.length} feeder{feederMatches.length === 1 ? "" : "s"} match</span>}
@@ -388,6 +441,11 @@ export function AllocationTab({ m, isAdmin = false }: { m: Model; isAdmin?: bool
                 </Button>
                 {def && !isDefault && <span className="text-xs text-muted-foreground">Opens on: {m.feederById.get(def.feederId)?.feeder_name ?? def.feederId}</span>}
               </div>
+              {defaultMissing && (
+                <p className="rounded-md bg-warning/15 p-2 text-xs font-bold">
+                  ⚠ Your default feeder ({m.feederById.get(defaultMissing.feederId)?.feeder_name ?? defaultMissing.feederId}) is not in the current list — pick another feeder above, then use “📌 Keep this feeder + filter as my default” to save it as the new default.
+                </p>
+              )}
             </div>
             <div className="space-y-2">
               <div className="text-xs font-bold uppercase tracking-wide text-muted-foreground">2 · Show</div>

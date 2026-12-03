@@ -450,7 +450,7 @@ export function GisCloudSection({
                         ...prev,
                         state: "done",
                         jobs: prev.jobs.map((r) =>
-                          r.status === "queued" || r.status === "logging-in" || r.status === "opening-project" || r.status === "finding-layer" || r.status === "exporting"
+                          r.status === "queued" || r.status === "logging-in" || r.status === "opening-project" || r.status === "finding-layer" || r.status === "exporting" || r.status === "downloading"
                             ? { ...r, status: "failed", error: "Runner stopped responding — try the retry again." }
                             : r,
                         ),
@@ -605,6 +605,26 @@ export function GisCloudSection({
           testLoginOnly,
         }),
       }, 10_000);
+      // v11 — the runner refuses a second live run while one is in
+      // progress (409, with the in-progress run's id): a page refresh
+      // loses this tab's `running` state, so without this the user could
+      // start a second browser that fights the first. Follow the run
+      // that is already going instead of starting another.
+      if (res.status === 409) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string; runId?: string; inProgressRunId?: string };
+        const msg = data.error ?? "A GISCloud run is already in progress — wait for it to finish before starting another.";
+        appendLog(msg);
+        toast.error(msg);
+        const inProgressId = data.inProgressRunId ?? data.runId;
+        if (inProgressId) {
+          appendLog(`Following the run already in progress (${inProgressId})…`);
+          await pollRun(inProgressId, { retry: opts.retry });
+        } else {
+          setRunning(false);
+          setTestingLogin(false);
+        }
+        return;
+      }
       if (!res.ok) {
         const data = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(data.error ?? `Runner returned ${res.status}.`);
@@ -628,6 +648,10 @@ export function GisCloudSection({
   };
 
   const startRun = async (testLoginOnly: boolean) => {
+    // v11: never start a second run from this tab while one is running —
+    // the runner also refuses it (409), but the buttons are disabled here
+    // first so the user is never left wondering why nothing happened.
+    if (running) return;
     const jobErrors = testLoginOnly ? [] : validateJobs(jobs);
     if (jobErrors.length) {
       jobErrors.forEach((e) => toast.error(e));
@@ -1074,6 +1098,12 @@ export function GisCloudSection({
           {checkingRunner ? "Checking runner…" : "Check runner"}
         </Button>
       </div>
+      {running && (
+        <p className="mt-2 text-xs font-bold text-accent">
+          Run in progress… Run, Retry and Test login are disabled until it finishes. Downloads save in the
+          background while the next layer in the same project is exported — a big file no longer blocks the rest.
+        </p>
+      )}
 
       {run && (
         <div className="mt-4">

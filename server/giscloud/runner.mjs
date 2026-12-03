@@ -134,6 +134,17 @@ function mockCsvForJob(job) {
 /** @type {Map<string, any>} */
 const runs = new Map();
 
+/**
+ * The live (browser) run currently in progress, if any. A second live run
+ * must not start while one is running: two Playwright browsers would fight
+ * over the same GISCloud session, and the second run's jobs fail with
+ * "Project not found" — exactly what the 2026-12-03 live run showed (the
+ * first run was still exporting the big customer_enumeration file while
+ * the later Enumeration Map jobs were already marked failed). Mock runs
+ * are exempt — they touch no browser and no GISCloud session.
+ */
+let activeLiveRunId = null;
+
 function newRun(body) {
   const run = {
     id: uid(),
@@ -460,41 +471,63 @@ async function goToSharedMaps(page, baseUrl, run, logLine) {
  * box is only a fallback, checked for at most 2s. Waits for
  * "Loading map! Please wait..." to disappear before returning, because
  * the top toolbar (including Export Layer) is disabled until the map loads.
+ *
+ * v11 — the list takes a few seconds to render after "Maps Shared With
+ * Me" is clicked, and searching for the project too early reported
+ * "Project not found" for a project that was right there (2026-12-03
+ * live run). So: try, wait 5s, retry once, and only then fail — and say
+ * WHICH it was: a list that never finished loading ("Loading" still
+ * showing) is a different problem from a project name that genuinely is
+ * not in the shared list, and the next log has to tell them apart.
  */
 async function openProject(page, project) {
   const projectRe = new RegExp(`^${escapeRegExp(project)}$`);
-  let opened = false;
-  for (const make of [roleLink(projectRe), textClick(projectRe)]) {
-    try {
-      const loc = make(page).first();
-      if ((await loc.count()) > 0 && (await loc.isVisible({ timeout: 5000 }).catch(() => false))) {
-        await loc.click();
-        opened = true;
-        break;
-      }
-    } catch {
-      /* try the next locator, then the search-box fallback */
-    }
-  }
-  if (!opened) {
-    for (const sel of SELECTORS.search) {
-      const loc = page.locator(sel).first();
-      if ((await loc.count()) > 0 && (await loc.isVisible({ timeout: 2000 }).catch(() => false))) {
-        await loc.fill(project);
-        await page.keyboard.press("Enter");
-        await page.waitForTimeout(1000);
-        break;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    for (const make of [roleLink(projectRe), textClick(projectRe)]) {
+      try {
+        const loc = make(page).first();
+        if ((await loc.count()) > 0 && (await loc.isVisible({ timeout: 5000 }).catch(() => false))) {
+          await loc.click();
+          await page
+            .getByText(/Loading map/i)
+            .waitFor({ state: "detached", timeout: 30_000 })
+            .catch(() => {});
+          await page.waitForLoadState("networkidle", { timeout: 30_000 }).catch(() => {});
+          return;
+        }
+      } catch {
+        /* try the next locator, then the search-box fallback / retry */
       }
     }
-    await clickFirst(page, [roleLink(projectRe), textClick(projectRe)], `project "${project}"`).catch((e) => {
-      throw new Error(`Project not found: "${project}". Check the exact name under Maps Shared With Me. (${e.message})`);
-    });
+    if (attempt === 1) {
+      // Search-box fallback, then a short wait so the list can finish
+      // rendering before the retry.
+      for (const sel of SELECTORS.search) {
+        const loc = page.locator(sel).first();
+        if ((await loc.count()) > 0 && (await loc.isVisible({ timeout: 2000 }).catch(() => false))) {
+          await loc.fill(project);
+          await page.keyboard.press("Enter");
+          await page.waitForTimeout(1000);
+          break;
+        }
+      }
+      await page.waitForTimeout(5000);
+    }
   }
-  await page
-    .getByText(/Loading map/i)
-    .waitFor({ state: "detached", timeout: 30_000 })
-    .catch(() => {});
-  await page.waitForLoadState("networkidle", { timeout: 30_000 }).catch(() => {});
+  // Two attempts and still nothing — distinguish the two causes.
+  const stillLoading = await page
+    .getByText(/loading/i)
+    .first()
+    .isVisible({ timeout: 1000 })
+    .catch(() => false);
+  if (stillLoading) {
+    throw new Error(
+      `The shared-maps list did not finish loading for project "${project}" — it was still showing "Loading" after waiting. Try the run again.`,
+    );
+  }
+  throw new Error(
+    `Project not found: "${project}" is not in your Maps Shared With Me list. Check the exact name under Maps Shared With Me.`,
+  );
 }
 
 /**
@@ -605,6 +638,13 @@ async function runLive(run, body) {
 
   const baseUrl = (body.baseUrl || DEFAULT_BASE_URL).replace(/\/$/, "") + "/";
   let browser;
+  /**
+   * Downloads saving in the background (v11): once a layer's download has
+   * STARTED, its save runs here while the runner moves on to the next
+   * layer in the same project — the run must not close the browser until
+   * every one of these has settled, or a file is lost mid-save.
+   */
+  const pendingSaves = [];
   try {
     log(run, `Launching Chromium (headless=${!body.headed})…`);
     browser = await playwright.chromium.launch({ headless: !body.headed });
@@ -650,7 +690,10 @@ async function runLive(run, body) {
     // in sequence, and only return home when switching projects. His 5
     // jobs are 2 in Feeder Asset Registration + 3 in Customer Enumeration
     // Map, so this cuts 5 map-opens to 2. One timestamp for the whole run,
-    // shared by every file name.
+    // shared by every file name. v11: once a layer's download has STARTED,
+    // its save runs in the background (pendingSaves) while the next layer
+    // in the same project is exported — a big file never blocks the rest
+    // of the group, and the project is never re-opened mid-group.
     const filenames = buildRunFilenames(run.jobs, run.runStamp);
     const groups = groupJobsByProject(run.jobs);
     for (const group of groups) {
@@ -764,29 +807,45 @@ async function runLive(run, body) {
           }
           if (!download) throw new Error(`Export timed out: no download started within 2 minutes for layer "${job.layer}". The export may still be generating in GISCloud — try again.`);
 
-          // The download is a zip (live: issue_log-csv.zip) — save it as a
-          // .zip under the run's shared timestamp, not as .csv.
+          // The download has STARTED — save it in the background and move
+          // on to the next layer in this SAME project right away, instead
+          // of waiting for a big file (customer_enumeration, 159,637 rows)
+          // to finish landing. The old code awaited saveAs here, so the
+          // run sat on "Exporting" for minutes and the later jobs looked
+          // stuck (2026-12-03 live run). The job reads "downloading"
+          // until its save finishes, then flips to "downloaded" with the
+          // row count. The project is never re-opened mid-group: the
+          // dialog is closed and the next layer is clicked in this map.
           const filename = filenames[job.jobId];
           const dir = path.join(OUTPUT_DIR, safeFolder(src.outputFolder ?? ""));
           await fs.mkdir(dir, { recursive: true });
           const filePath = path.join(dir, filename);
-          await download.saveAs(filePath);
-          const stat = await fs.stat(filePath);
-          // Row count comes from the CSV inside the zip, not from the zip bytes.
-          let rows = null;
-          if (job.format === "CSV") {
-            try {
-              const csvText = await extractCsvText(await fs.readFile(filePath));
-              rows = csvText == null ? 0 : countCsvRows(csvText);
-            } catch {
-              rows = 0;
-              log(run, `[${job.project} / ${job.layer}] warning: could not read the CSV inside ${filename}, row count unknown.`);
-            }
-          }
-          if (rows != null) run.files.push({ filename, size: stat.size, rows });
-          else run.files.push({ filename, size: stat.size, rows: 0 });
-          setJob(run, job, "downloaded", { filename, rows: rows ?? undefined });
-          log(run, `[${job.project} / ${job.layer}] downloaded: ${filename} (${stat.size} bytes)`);
+          setJob(run, job, "downloading", { filename });
+          log(run, `[${job.project} / ${job.layer}] download started: ${filename} — saving in the background, moving on to the next layer…`);
+          pendingSaves.push(
+            (async () => {
+              await download.saveAs(filePath);
+              const stat = await fs.stat(filePath);
+              // Row count comes from the CSV inside the zip, not from the zip bytes.
+              let rows = null;
+              if (job.format === "CSV") {
+                try {
+                  const csvText = await extractCsvText(await fs.readFile(filePath));
+                  rows = csvText == null ? 0 : countCsvRows(csvText);
+                } catch {
+                  rows = 0;
+                  log(run, `[${job.project} / ${job.layer}] warning: could not read the CSV inside ${filename}, row count unknown.`);
+                }
+              }
+              run.files.push({ filename, size: stat.size, rows: rows ?? 0 });
+              setJob(run, job, "downloaded", { filename, rows: rows ?? undefined });
+              log(run, `[${job.project} / ${job.layer}] downloaded: ${filename} (${stat.size} bytes)`);
+            })().catch((err) => {
+              const message = err instanceof Error ? err.message : String(err);
+              setJob(run, job, "failed", { filename, error: `Download failed while saving ${filename}: ${message}` });
+              log(run, `[${job.project} / ${job.layer}] FAILED while saving ${filename}: ${message}`);
+            }),
+          );
           // Close the Export dialog before the next layer in this project,
           // best-effort only — a stuck dialog must not block the next job.
           await closeExportDialog(page);
@@ -805,17 +864,39 @@ async function runLive(run, body) {
       // goToSharedMaps() (Home, then reload fallback), so there is no
       // need to navigate home here.
     }
+    // Every background save must have settled before the run reports
+    // "done": a job still "downloading" here means its save never
+    // finished, so it is failed, not downloaded — no file is lost and no
+    // run claims success while a save is still pending.
+    await Promise.allSettled(pendingSaves);
+    for (const job of run.jobs) {
+      if (job.status === "downloading") {
+        setJob(run, job, "failed", { error: `Download did not finish before the run ended (${job.filename ?? "no file"}). Try the retry.` });
+        log(run, `[${job.project} / ${job.layer}] FAILED: download did not finish before the run ended.`);
+      }
+    }
     run.state = run.jobs.some((j) => j.status === "downloaded") || run.jobs.length === 0 ? "done" : "error";
     if (run.state === "error") run.error = "All jobs failed — see the per-job errors and the run log.";
     run.finishedAt = new Date().toISOString();
     log(run, `Run finished: ${run.jobs.filter((j) => j.status === "downloaded").length}/${run.jobs.length} job(s) downloaded.`);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    // A failure mid-run must not leave jobs stuck on "downloading": let
+    // the background saves finish, then fail any that never landed.
+    await Promise.allSettled(pendingSaves);
+    for (const job of run.jobs) {
+      if (job.status === "downloading") {
+        setJob(run, job, "failed", { error: `Download did not finish — the run failed (${job.filename ?? "no file"}).` });
+      }
+    }
     run.state = "error";
     run.error = message;
     run.finishedAt = new Date().toISOString();
     log(run, `Run failed: ${message}`);
   } finally {
+    // Never close the browser while a background save is still landing —
+    // closing it would kill the download mid-save.
+    await Promise.allSettled(pendingSaves);
     await browser?.close().catch(() => {});
   }
 }
@@ -916,10 +997,35 @@ const server = http.createServer(async (req, res) => {
       for (const j of jobs) {
         if (!j.project?.trim() || !j.layer?.trim()) return sendJson(res, 400, { error: "Every job needs a project name and a layer name." });
       }
+      // v11 — never start a second live (browser) run while one is in
+      // progress. The UI disables its buttons while a run is running, but
+      // a page refresh loses that state, and a second browser then fights
+      // the first over the same GISCloud session (the 2026-12-03 run: the
+      // first run was still exporting customer_enumeration while the later
+      // Enumeration Map jobs were already failed with "Project not
+      // found"). The 409 names the in-progress run so the UI can keep
+      // polling that one instead of starting another. Mock runs are exempt.
+      if (!body.mock) {
+        const active = activeLiveRunId ? runs.get(activeLiveRunId) : null;
+        if (active && active.state === "running") {
+          return sendJson(res, 409, {
+            error: `A GISCloud run is already in progress (${active.id}, started ${active.startedAt}) — wait for it to finish before starting another.`,
+            runId: active.id,
+            inProgressRunId: active.id,
+          });
+        }
+      }
       const run = newRun({ ...body, jobs, testLoginOnly: isTestLogin });
       log(run, `Run started (${run.mode}${isTestLogin ? ", test login only" : ""}, ${jobs.length} job(s)).`);
       // Run in the background; the UI polls GET /runs/:id.
-      (body.mock ? runMock(run, { ...body, jobs }) : runLive(run, { ...body, jobs })).catch((err) => {
+      const task = body.mock ? runMock(run, { ...body, jobs }) : runLive(run, { ...body, jobs });
+      if (!body.mock) {
+        activeLiveRunId = run.id;
+        task.finally(() => {
+          if (activeLiveRunId === run.id) activeLiveRunId = null;
+        });
+      }
+      task.catch((err) => {
         run.state = "error";
         run.error = err instanceof Error ? err.message : String(err);
         run.finishedAt = new Date().toISOString();

@@ -34,7 +34,18 @@ service cloud.firestore {
           && !exists(/databases/$(database)/documents/meta/setup)
           && getAfter(/databases/$(database)/documents/meta/setup).data.adminUid == request.auth.uid);
 
-      allow update, delete: if isHubAdmin() || isAdmin();
+      // v11: anyone may update ONLY their own default-feeder preference
+      // (allocDefaultFeeder) on their own profile — that is what makes the
+      // Field Manager default feeder survive a browser clear / a device
+      // switch. Everything else on a profile still needs an admin. Note:
+      // rules only take effect after deploying them
+      // (`firebase deploy --only firestore:rules`); until then an admin
+      // can still save a default, and everyone else falls back to this
+      // device only.
+      allow update: if isHubAdmin() || isAdmin()
+        || (isOwner(userId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["allocDefaultFeeder"]));
+      allow delete: if isHubAdmin() || isAdmin();
     }
 
     // ---------- Existing app ----------
