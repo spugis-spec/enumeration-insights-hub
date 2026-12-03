@@ -635,7 +635,7 @@ export async function deleteGisCloudFile(filename: string): Promise<void> {
 
 /** Message the React side posts into the Dashboard iframe (legacy/index.html). */
 export interface GisCloudDashboardMessage {
-  type: "giscloud-file" | "giscloud-open-merge-tool";
+  type: "giscloud-file" | "giscloud-open-merge-tool" | "giscloud-merge-file";
   /** The download name, e.g. issue_log-csv-20261129-1531.zip — kept as-is
    * so the iframe replies with the name the section knows the file by. */
   filename?: string;
@@ -647,6 +647,9 @@ export interface GisCloudDashboardMessage {
   innerFilename?: string;
   /** File text (CSV). Only CSV/Excel can go into the Dashboard upload boxes. */
   text?: string;
+  /** The downloaded .zip itself — for "giscloud-merge-file", the Merge
+   * Feeders tool reads zips, so the zip bytes are what it needs. */
+  blob?: Blob;
   slot?: DashboardSlot;
   project?: string;
   layer?: string;
@@ -655,44 +658,57 @@ export interface GisCloudDashboardMessage {
 /** The iframe replies with one of these (same-origin only). */
 export type GisCloudDashboardAck =
   | { type: "giscloud-file-attached"; filename: string; slot: DashboardSlot; rows: number }
-  | { type: "giscloud-file-error"; filename: string; error: string };
+  | { type: "giscloud-file-error"; filename: string; error: string }
+  | { type: "giscloud-merge-file-loaded"; filename: string; files: number }
+  | { type: "giscloud-merge-file-error"; filename: string; error: string };
 
 export function isGisCloudDashboardAck(d: unknown): d is GisCloudDashboardAck {
   return (
     typeof d === "object" &&
     d !== null &&
     ((d as { type?: string }).type === "giscloud-file-attached" ||
-      (d as { type?: string }).type === "giscloud-file-error")
+      (d as { type?: string }).type === "giscloud-file-error" ||
+      (d as { type?: string }).type === "giscloud-merge-file-loaded" ||
+      (d as { type?: string }).type === "giscloud-merge-file-error")
   );
 }
 
 /**
  * Post a downloaded file into the Dashboard iframe so it lands in the
- * Dashboard's own "Upload Data Files" box (the legacy page's in-memory
- * `uploadedData`), exactly as if the user had uploaded it by hand.
- * Returns false when there is no Dashboard iframe on this page (e.g. the
- * section is rendered somewhere else) — the caller should then fall back
- * to the Download button. Only CSV files can be sent: the Dashboard boxes
- * parse spreadsheets with SheetJS, so SHP/KML/GPX/DXF have nowhere to go.
- * The download itself is a .zip, so the message also carries the inner CSV
- * name (issue_log.csv) — that is the name the bridge checks and the box
- * parses, while the reply still names the .zip the section knows.
+ * Merge Feeders tool's Step 1 (its "Upload zip file(s)" input) — NOT
+ * straight into an Upload Data Files box. Merge first, then attach:
+ * the raw GISCloud export has to go through the Merge Feeders tool
+ * (which merges ring_main_unit rows into the DT/Substation file and
+ * streamlines the columns) before the merged output is attached to the
+ * boxes by the tool's own attachProcessed() — exactly as if the user
+ * had picked the zip in the tool by hand. Returns false when there is
+ * no Dashboard iframe on this page (the caller falls back to the
+ * Download button and a plain log line) or when the file has no zip to
+ * send: only CSV downloads carry a .zip, so SHP/KML/GPX/DXF have
+ * nowhere to go in the tool either and stay in the runner's downloads
+ * folder. The iframe replies with "giscloud-merge-file-loaded" once the
+ * tool has loaded the file (see isGisCloudDashboardAck).
+ *
+ * v12 replaces the old direct path (sendGisCloudFileToDashboard, which
+ * posted the raw CSV into an upload box and skipped the merge) — that
+ * function is gone, so the direct route cannot come back by accident.
  */
-export function sendGisCloudFileToDashboard(
+export async function sendGisCloudFileToMergeTool(
   iframe: HTMLIFrameElement | null | undefined,
-  file: Pick<GisCloudStoredFile, "filename" | "text" | "format">,
-  slot: DashboardSlot,
+  file: Pick<GisCloudStoredFile, "filename" | "text" | "format" | "blob">,
   job: Pick<GisCloudJob, "project" | "layer">,
-): boolean {
+): Promise<boolean> {
   if (!iframe?.contentWindow) return false;
   if (file.format !== "CSV") return false;
+  // The merge tool reads .zip files: prefer the real download bytes,
+  // and rebuild a zip from the CSV text for older stored files that
+  // only kept the text.
+  const blob = file.blob ?? (await makeMockZip(file.text, innerCsvFilename(job.layer)));
   iframe.contentWindow.postMessage(
     {
-      type: "giscloud-file",
+      type: "giscloud-merge-file",
       filename: file.filename,
-      innerFilename: innerCsvFilename(job.layer),
-      text: file.text,
-      slot,
+      blob,
       project: job.project,
       layer: job.layer,
     } satisfies GisCloudDashboardMessage,

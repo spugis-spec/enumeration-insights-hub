@@ -2351,6 +2351,56 @@
             }
             return;
         }
+        // v12 — merge-first routing: a downloaded GISCloud zip goes into
+        // the Merge Feeders tool's Step 1 ("Upload zip file(s)") instead
+        // of straight into an Upload Data Files box. The raw export has
+        // to go through the merge (ring_main_unit rows fold into the
+        // DT/Substation file, columns are streamlined) before the tool's
+        // own attachProcessed() feeds the MERGED output to the boxes.
+        // Files are accumulated across messages (a run sends one zip per
+        // message) and the tool's Step 1 is reloaded with the whole set
+        // each time, because its loadZips() replaces its file list on
+        // every load — sending them one by one would wipe the earlier
+        // ones. No merge logic is changed here: the zip is put into the
+        // tool's own file input and its own Load button is clicked,
+        // exactly as if the user had picked the files by hand.
+        if (d.type === "giscloud-merge-file") {
+            var mergeReply = function (msg) {
+                try { window.parent.postMessage(msg, window.location.origin); } catch (err) { /* ignore */ }
+            };
+            try {
+                if (!(d.blob instanceof Blob)) throw new Error("No zip file came with this message — the file is still in the GISCloud downloads list below; open the Merge Feeders tool and pick it from the downloads folder.");
+                var mergeFile = d.blob instanceof File ? d.blob : new File([d.blob], d.filename || "giscloud-export.zip", { type: "application/zip" });
+                window.__giscloudMergePending = window.__giscloudMergePending || [];
+                var pendingMerge = window.__giscloudMergePending;
+                var dupAt = -1;
+                for (var pi = 0; pi < pendingMerge.length; pi++) if (pendingMerge[pi].name === mergeFile.name) dupAt = pi;
+                if (dupAt >= 0) pendingMerge[dupAt] = mergeFile; else pendingMerge.push(mergeFile);
+                var mfHost = document.getElementById("mfHost");
+                if (mfHost && mfHost.style.display === "none" && typeof toggleMergeTool === "function") toggleMergeTool();
+                // The tool loads its script on first open — wait until its
+                // Step 1 file input exists (up to ~20s) before loading.
+                var mergeTries = 0;
+                var loadIntoMergeTool = function () {
+                    var zipInput = document.getElementById("mf-zipInput");
+                    var loadBtn = document.getElementById("mf-loadBtn");
+                    if (!zipInput || !loadBtn) {
+                        if (mergeTries++ < 100) { setTimeout(loadIntoMergeTool, 200); return; }
+                        mergeReply({ type: "giscloud-merge-file-error", filename: d.filename, error: "The Merge Feeders tool did not finish loading — open it and pick the file from the downloads folder." });
+                        return;
+                    }
+                    var mdt = new DataTransfer();
+                    pendingMerge.forEach(function (f) { mdt.items.add(f); });
+                    zipInput.files = mdt.files;
+                    loadBtn.click();
+                    mergeReply({ type: "giscloud-merge-file-loaded", filename: d.filename, files: pendingMerge.length });
+                };
+                loadIntoMergeTool();
+            } catch (err) {
+                mergeReply({ type: "giscloud-merge-file-error", filename: d.filename || "", error: err && err.message ? err.message : String(err) });
+            }
+            return;
+        }
         if (d.type !== "giscloud-file") return;
         var reply = function (msg) {
             try { window.parent.postMessage(msg, window.location.origin); } catch (err) { /* ignore */ }

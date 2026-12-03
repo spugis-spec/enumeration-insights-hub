@@ -29,6 +29,20 @@ import http from "node:http";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readCsvTextFromZip } from "./zipRows.mjs";
+import {
+  isDownloadStepVisible,
+  isExportDialogOpen,
+  isInMap,
+  isLayerSelected,
+  selectedLayerName,
+  waitForDownloadAlreadyStarted,
+} from "./pageState.mjs";
+
+/** Runner version, stamped in every run log and in GET /health — so the
+ * next log proves which code actually ran. v12: two project tabs in
+ * parallel, click-ahead pickup. Bump this on every runner change. */
+const RUNNER_VERSION = "v12";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.GIS_PORT ?? 8787);
@@ -86,13 +100,33 @@ const buildRunFilenames = (jobs, runStamp) => {
   }
   return out;
 };
-/** Read the CSV text out of a GISCloud .zip (first .csv entry), for row counting. */
-async function extractCsvText(buffer) {
-  const { default: JSZip } = await import("jszip");
-  const zip = await JSZip.loadAsync(buffer);
-  const entry = Object.values(zip.files).find((f) => !f.dir && /\.csv$/i.test(f.name));
-  if (!entry) return null;
-  return entry.async("string");
+/** Row count of the CSV inside a finished zip file. Retries once after a
+ * short wait (a transient disk/lock hiccup on Windows), and logs the
+ * REAL error — v12: the old code swallowed any error with a bare catch
+ * ("could not read the CSV inside …"), so a zip the Dashboard read fine
+ * still reported "row count unknown" with no clue why. Returns null when
+ * the count is genuinely unknown; the caller keeps the old behaviour
+ * (rows 0, job still "downloaded"). */
+async function countRowsForFile(filePath, job, filename, run) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const text = await readCsvTextFromZip(await fs.readFile(filePath));
+      return text == null ? null : countCsvRows(text);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (attempt === 1) {
+        log(run, `[${job.project} / ${job.layer}] row count read failed (${message}) — retrying once…`);
+        await sleep(1500);
+      } else {
+        log(
+          run,
+          `[${job.project} / ${job.layer}] warning: could not read the CSV inside ${filename} — row count unknown (${message}). The zip itself is fine; the Dashboard reads the rows when you attach it.`,
+        );
+        return null;
+      }
+    }
+  }
+  return null;
 }
 async function makeMockZip(csvText, innerName) {
   const { default: JSZip } = await import("jszip");
@@ -587,33 +621,64 @@ async function downloadDuring(page, fn, timeoutMs = 120_000) {
 /* mock run (no browser, no credentials)                               */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Mock one job: generate its sample zip. `tab` is the mock tab label
+ * ("tab 1" / "tab 2") so the log shows the two projects interleaving.
+ * `body.mockFailLayer` is a mock-only test hook: a job whose layer
+ * matches it fails on purpose, so a test can prove the other tab's jobs
+ * still complete.
+ */
+async function mockOneJob(run, job, body, filenames, tab) {
+  const src = body.jobs.find((j) => (j.id ?? job.jobId) === job.jobId) ?? {};
+  setJob(run, job, "logging-in");
+  log(run, `[${tab} · ${job.project} / ${job.layer}] mock: skipping login`);
+  await sleep(250);
+  if (body.mockFailLayer && job.layer === body.mockFailLayer) {
+    setJob(run, job, "failed", { error: `Mock failure for layer "${job.layer}" (mockFailLayer test hook).` });
+    log(run, `[${tab} · ${job.project} / ${job.layer}] mock: failing on purpose (mockFailLayer)`);
+    return;
+  }
+  setJob(run, job, "opening-project");
+  await sleep(250);
+  setJob(run, job, "finding-layer");
+  await sleep(250);
+  setJob(run, job, "exporting");
+  const filename = filenames[job.jobId];
+  const dir = path.join(OUTPUT_DIR, safeFolder(src.outputFolder ?? ""));
+  await fs.mkdir(dir, { recursive: true });
+  const text = mockCsvForJob(job);
+  // A real .zip holding the CSV, like GISCloud returns — never CSV text
+  // in a file named .zip.
+  const zipBuffer = await makeMockZip(text, `${layerSource(job.layer)}.csv`);
+  const filePath = path.join(dir, filename);
+  await fs.writeFile(filePath, zipBuffer);
+  const rows = countCsvRows(text);
+  const stat = await fs.stat(filePath);
+  run.files.push({ filename, size: stat.size, rows });
+  setJob(run, job, "downloaded", { filename, rows });
+  log(run, `[${tab} · ${job.project} / ${job.layer}] mock file saved: ${filename} (${rows} rows)`);
+  await sleep(150);
+}
+
 async function runMock(run, body) {
-  log(run, "Mock / dry-run mode — no browser, no GISCloud login. Generating sample zips.");
+  log(run, `GISCloud runner ${RUNNER_VERSION} — Mock / dry-run mode, no browser, no GISCloud login. Generating sample zips.`);
   const filenames = buildRunFilenames(run.jobs, run.runStamp);
-  for (const job of run.jobs) {
-    setJob(run, job, "logging-in");
-    log(run, `[${job.project} / ${job.layer}] mock: skipping login`);
-    await sleep(250);
-    setJob(run, job, "opening-project");
-    await sleep(250);
-    setJob(run, job, "finding-layer");
-    await sleep(250);
-    setJob(run, job, "exporting");
-    const filename = filenames[job.jobId];
-    const dir = path.join(OUTPUT_DIR, safeFolder(body.jobs.find((j) => (j.id ?? job.jobId) === job.jobId)?.outputFolder ?? ""));
-    await fs.mkdir(dir, { recursive: true });
-    const text = mockCsvForJob(job);
-    // A real .zip holding the CSV, like GISCloud returns — never CSV text
-    // in a file named .zip.
-    const zipBuffer = await makeMockZip(text, `${layerSource(job.layer)}.csv`);
-    const filePath = path.join(dir, filename);
-    await fs.writeFile(filePath, zipBuffer);
-    const rows = countCsvRows(text);
-    const stat = await fs.stat(filePath);
-    run.files.push({ filename, size: stat.size, rows });
-    setJob(run, job, "downloaded", { filename, rows });
-    log(run, `[${job.project} / ${job.layer}] mock file saved: ${filename} (${rows} rows)`);
-    await sleep(150);
+  // Same shape as the live run (v12): the project groups run in two
+  // "tabs" side by side, two at a time — so the mock log proves the
+  // concurrency instead of hiding it behind one sequential loop.
+  const groups = groupJobsByProject(run.jobs);
+  for (let i = 0; i < groups.length; i += 2) {
+    const batch = groups.slice(i, i + 2);
+    if (batch.length > 1) {
+      log(run, `Mock: two tabs — ${batch.map((g) => g[0].project).join(" + ")} exporting side by side…`);
+    }
+    await Promise.all(
+      batch.map(async (group, k) => {
+        // Stagger the tabs a little so their logs interleave visibly.
+        await sleep(k * 120);
+        for (const job of group) await mockOneJob(run, job, body, filenames, `tab ${k + 1}`);
+      }),
+    );
   }
   run.state = "done";
   run.finishedAt = new Date().toISOString();
@@ -623,6 +688,289 @@ async function runMock(run, body) {
 /* ------------------------------------------------------------------ */
 /* live run (Playwright)                                               */
 /* ------------------------------------------------------------------ */
+
+/** Wait for the post-login app shell, or a login error — whichever appears first. */
+async function waitForLoginOutcome(page) {
+  return Promise.race([
+    page
+      .waitForSelector("text=/Shared with me|My maps|What can I do for you/i", { timeout: 30_000 })
+      .then(() => "ok"),
+    page
+      .waitForSelector("text=/invalid credentials|incorrect password|login failed|wrong email or password/i", { timeout: 30_000 })
+      .then(() => "bad-login"),
+  ]).catch(() => "timeout");
+}
+
+/** Fill the login form and submit on a page that is already on the viewer home page. */
+async function signInOnPage(page, body) {
+  // Live labels: "Username or email" textbox, "Password" textbox, blue "Login" button.
+  await fillByLabelOrSelector(page, /username or email/i, SELECTORS.email, body.email, "email / username");
+  await fillByLabelOrSelector(page, /^password$/i, SELECTORS.password, body.password, "password");
+  await clickFirst(
+    page,
+    [roleButton(/^login$/i), ...SELECTORS.submit.map((s) => (p) => p.locator(s))],
+    "Login",
+  );
+  // Wait for the app shell OR a login error — whichever appears first.
+  // Live post-login heading: "What can I do for you, GIS?"
+  const outcome = await waitForLoginOutcome(page);
+  if (outcome === "bad-login") throw new Error("Login failed: GISCloud rejected the email/password. Check the login details and try again.");
+  if (outcome === "timeout")
+    throw new Error("Login timed out: after signing in, the GISCloud maps page did not appear within 30 seconds.");
+}
+
+/** Open the viewer home page and sign in on it. */
+async function loginOnPage(page, body, baseUrl) {
+  await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  await signInOnPage(page, body);
+}
+
+/**
+ * A second tab in the same browser context shares the login — but check
+ * rather than assume: if the login form shows on this tab, sign in here
+ * too (same credentials, same session).
+ */
+async function ensureLoggedIn(page, body, baseUrl, run) {
+  await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  const shell = await page
+    .waitForSelector("text=/Shared with me|My maps|What can I do for you/i", { timeout: 15_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (shell) return;
+  log(run, "Second tab was not signed in yet — signing in there too.");
+  await signInOnPage(page, body);
+}
+
+/**
+ * Export ONE layer in an already-open project tab — every step is
+ * STATE-AWARE (v12): the browser is visible (headless=false) and he can
+ * click in it, so before each action the runner checks whether that step
+ * is already done and picks up from his click instead of redoing it:
+ *   (a) layer already selected in the Layer List -> do not click it;
+ *   (b) Export dialog already open -> do not click the toolbar button;
+ *   (c) "2. Download file..." already showing -> do not click the CSV link;
+ *   (d) a download already started -> do not click the download link.
+ * After picking up, the runner VERIFIES the state matches this job (the
+ * right layer is selected) and corrects it when it does not. A click is
+ * never trusted blindly. If the page is no longer in a map at all (he
+ * closed it / navigated away), the project is re-opened in this tab and
+ * the layer is retried once, instead of failing the job.
+ */
+async function exportOneLayer(page, job, ctx, opts = {}) {
+  const { run, body, baseUrl, filenames, pendingSaves } = ctx;
+  const src = body.jobs.find((j) => (j.id ?? job.jobId) === job.jobId) ?? {};
+  try {
+    setJob(run, job, "finding-layer");
+    log(run, `[${job.project} / ${job.layer}] finding layer…`);
+    // Live: layers are listed in the left-sidebar "Layer List" panel.
+    // The layer is a treeitem with a link of the same text; clicking
+    // it selects it (highlighted blue). Wait for the panel if it is
+    // there (best-effort — do not fail without it).
+    await page.waitForSelector("text=/Layer List/i", { timeout: 10_000 }).catch(() => {});
+    const layerRe = new RegExp(`^${escapeRegExp(job.layer)}$`);
+    const layerCandidates = [
+      (p) => p.getByRole("treeitem", { name: layerRe }),
+      roleLink(layerRe),
+      textClick(layerRe),
+    ];
+    if (await isLayerSelected(page, job.layer)) {
+      log(run, `[${job.project} / ${job.layer}] layer already selected — continuing from your click.`);
+    } else {
+      await clickFirst(page, layerCandidates, `layer "${job.layer}"`).catch((e) => {
+        throw new Error(`Layer not found: "${job.layer}" in project "${job.project}". Check the exact layer name. (${e.message})`);
+      });
+    }
+    // Verify the selection is THIS job's layer — he may have clicked a
+    // different one. Correct it instead of exporting the wrong layer.
+    const selected = await selectedLayerName(page);
+    if (selected && selected !== job.layer) {
+      log(run, `[${job.project} / ${job.layer}] the selected layer is "${selected}" — clicking the right layer instead.`);
+      await clickFirst(page, layerCandidates, `layer "${job.layer}"`).catch((e) => {
+        throw new Error(`Layer not found: "${job.layer}" in project "${job.project}". Check the exact layer name. (${e.message})`);
+      });
+    }
+
+    setJob(run, job, "exporting");
+    log(run, `[${job.project} / ${job.layer}] exporting as ${job.format}…`);
+    // Live: top toolbar "Export Layer" opens the Export dialog
+    // ("Layer(s) chosen for export: <layer>", "1. Select output format:").
+    // The toolbar is disabled until the map finishes loading, which
+    // openProject() already waited for.
+    if (await isExportDialogOpen(page)) {
+      log(run, `[${job.project} / ${job.layer}] Export dialog already open — continuing from your click.`);
+    } else {
+      await clickFirst(
+        page,
+        [roleButton(/^export layer$/i), ...SELECTORS.exportButton.map((re) => roleButton(re)).concat(SELECTORS.exportButton.map((re) => textClick(re)))],
+        "Export Layer",
+      );
+      await page.waitForSelector("text=/^Export$/", { timeout: 15_000 }).catch(() => {});
+    }
+
+    // Click the format LINK (see clickFormatLink — the v4 code
+    // searched for `format "CSV"`, which never appears). A fast
+    // download can also start right here, so listen briefly first —
+    // unless step 2 is already showing, which means he already
+    // clicked the format link.
+    let download = null;
+    if (await isDownloadStepVisible(page)) {
+      log(run, `[${job.project} / ${job.layer}] download step already showing — continuing from your click.`);
+    } else {
+      download = await downloadDuring(page, () => clickFormatLink(page, job.format), 5_000);
+    }
+    if (!download) {
+      // Maybe he already clicked the download link — listen briefly
+      // before clicking it ourselves, so a second click does not
+      // start a duplicate download.
+      download = await waitForDownloadAlreadyStarted(page, 3000);
+      if (download) log(run, `[${job.project} / ${job.layer}] download already started — continuing from your click.`);
+    }
+    if (!download) {
+      // Step 2 is NOT instant: a green "Exporting layer..." toast
+      // shows first, and "2. Download file..." only appears after
+      // GISCloud has generated the file (a few seconds). Wait up to
+      // 60s for it, then clear the cookie banner — live, it covered
+      // the download link and blocked the first click.
+      await page
+        .getByText("2. Download file...", { exact: true })
+        .waitFor({ timeout: 60_000 })
+        .catch(() => {});
+      await page.waitForSelector("text=/Download file/i", { timeout: 10_000 }).catch(() => {});
+      if (await dismissCookieBanner(page)) log(run, `[${job.project} / ${job.layer}] cookie banner accepted before download.`);
+      const zipRe = new RegExp(`-${escapeRegExp(String(job.format).toLowerCase())}\\.zip`, "i");
+      download = await downloadDuring(
+        page,
+        () =>
+          clickFirst(
+            page,
+            [
+              roleLink(zipRe),
+              textClick(zipRe),
+              roleLink(/-\w+\.zip/i),
+              textClick(/-\w+\.zip/i),
+              roleButton(/download/i),
+              roleLink(/download/i),
+              textClick(/download/i),
+            ],
+            "Download link",
+          ),
+        120_000,
+      );
+      if (!download) {
+        // One retry after dismissing the banner again (it can reappear).
+        if (await dismissCookieBanner(page)) {
+          log(run, `[${job.project} / ${job.layer}] cookie banner accepted — retrying download click.`);
+          download = await downloadDuring(
+            page,
+            () => clickFirst(page, [roleLink(zipRe), textClick(zipRe)], "Download link"),
+            60_000,
+          );
+        }
+      }
+    }
+    if (!download) throw new Error(`Export timed out: no download started within 2 minutes for layer "${job.layer}". The export may still be generating in GISCloud — try again.`);
+
+    // The download has STARTED — save it in the background and move
+    // on to the next layer in this SAME project right away, instead
+    // of waiting for a big file (customer_enumeration, 159,637 rows)
+    // to finish landing. The old code awaited saveAs here, so the
+    // run sat on "Exporting" for minutes and the later jobs looked
+    // stuck (2026-12-03 live run). The job reads "downloading"
+    // until its save finishes, then flips to "downloaded" with the
+    // row count. The project is never re-opened mid-group: the
+    // dialog is closed and the next layer is clicked in this map.
+    const filename = filenames[job.jobId];
+    const dir = path.join(OUTPUT_DIR, safeFolder(src.outputFolder ?? ""));
+    await fs.mkdir(dir, { recursive: true });
+    const filePath = path.join(dir, filename);
+    setJob(run, job, "downloading", { filename });
+    log(run, `[${job.project} / ${job.layer}] download started: ${filename} — saving in the background, moving on to the next layer…`);
+    pendingSaves.push(
+      (async () => {
+        await download.saveAs(filePath);
+        const stat = await fs.stat(filePath);
+        // Row count comes from the CSV inside the zip, not from the zip bytes.
+        // v12: countRowsForFile logs the REAL error and retries once —
+        // the old bare catch reported "row count unknown" for zips the
+        // Dashboard read fine (2026-12-03 18:51 log).
+        let rows = null;
+        if (job.format === "CSV") rows = await countRowsForFile(filePath, job, filename, run);
+        run.files.push({ filename, size: stat.size, rows: rows ?? 0 });
+        setJob(run, job, "downloaded", { filename, rows: rows ?? undefined });
+        log(run, `[${job.project} / ${job.layer}] downloaded: ${filename} (${stat.size} bytes)`);
+      })().catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        setJob(run, job, "failed", { filename, error: `Download failed while saving ${filename}: ${message}` });
+        log(run, `[${job.project} / ${job.layer}] FAILED while saving ${filename}: ${message}`);
+      }),
+    );
+    // Close the Export dialog before the next layer in this project,
+    // best-effort only — a stuck dialog must not block the next job.
+    await closeExportDialog(page);
+  } catch (err) {
+    // Recovery: if the page is no longer in a map at all, he probably
+    // closed the map or clicked somewhere unexpected — re-open this
+    // project in this tab and retry the layer once, instead of
+    // failing it. (A genuine "Layer not found" still fails: the page
+    // IS in a map then, so isInMap is true and this branch is skipped.)
+    if (!opts.recovered && !(await isInMap(page))) {
+      log(run, `[${job.project} / ${job.layer}] the map view was left — re-opening "${job.project}" and retrying this layer.`);
+      try {
+        await goToSharedMaps(page, baseUrl, run);
+        await openProject(page, job.project);
+        return exportOneLayer(page, job, ctx, { recovered: true });
+      } catch {
+        /* fall through and fail the job below */
+      }
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    setJob(run, job, "failed", { error: message });
+    log(run, `[${job.project} / ${job.layer}] FAILED: ${message}`);
+    // Failure isolation: close the Export dialog (best-effort) so
+    // the next layer in this same project starts from a clean map
+    // view instead of inheriting a stuck dialog.
+    await closeExportDialog(page);
+    // Continue with the next job instead of aborting the whole run.
+  }
+}
+
+/**
+ * Export one project's group of jobs in one tab. Returns { opened } —
+ * false when the project could not be opened at all (the caller may
+ * retry the group sequentially in the surviving tab). A job failure
+ * never aborts the group: the next layer in the same project is still
+ * tried, in the same map view.
+ */
+async function exportProjectGroup(page, group, ctx) {
+  const { run, baseUrl } = ctx;
+  const project = group[0].project;
+  // Open this project once for the whole group.
+  try {
+    setJob(run, group[0], "opening-project");
+    log(run, `[${project}] opening project…`);
+    await goToSharedMaps(page, baseUrl, run);
+    await openProject(page, project);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    for (const job of group) {
+      setJob(run, job, "failed", { error: message });
+      log(run, `[${job.project} / ${job.layer}] FAILED: ${message}`);
+    }
+    // Failure isolation: get back to the home page before the next
+    // project, so one bad project does not make the next group's jobs
+    // fail instantly on "Maps Shared With Me".
+    try {
+      await goToSharedMaps(page, baseUrl, run);
+    } catch {
+      await closeExportDialog(page);
+      await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
+    }
+    return { opened: false };
+  }
+
+  for (const job of group) await exportOneLayer(page, job, ctx);
+  return { opened: true };
+}
 
 async function runLive(run, body) {
   let playwright;
@@ -655,28 +1003,7 @@ async function runLive(run, body) {
     const firstJob = run.jobs[0];
     if (firstJob) setJob(run, firstJob, "logging-in");
     log(run, `Opening ${baseUrl}`);
-    await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
-    // Live labels: "Username or email" textbox, "Password" textbox, blue "Login" button.
-    await fillByLabelOrSelector(page, /username or email/i, SELECTORS.email, body.email, "email / username");
-    await fillByLabelOrSelector(page, /^password$/i, SELECTORS.password, body.password, "password");
-    await clickFirst(
-      page,
-      [roleButton(/^login$/i), ...SELECTORS.submit.map((s) => (p) => p.locator(s))],
-      "Login",
-    );
-    // Wait for the app shell OR a login error — whichever appears first.
-    // Live post-login heading: "What can I do for you, GIS?"
-    const loginOutcome = await Promise.race([
-      page
-        .waitForSelector("text=/Shared with me|My maps|What can I do for you/i", { timeout: 30_000 })
-        .then(() => "ok"),
-      page
-        .waitForSelector("text=/invalid credentials|incorrect password|login failed|wrong email or password/i", { timeout: 30_000 })
-        .then(() => "bad-login"),
-    ]).catch(() => "timeout");
-    if (loginOutcome === "bad-login") throw new Error("Login failed: GISCloud rejected the email/password. Check the login details and try again.");
-    if (loginOutcome === "timeout")
-      throw new Error("Login timed out: after signing in, the GISCloud maps page did not appear within 30 seconds.");
+    await loginOnPage(page, body, baseUrl);
     log(run, "Logged in to GISCloud.");
 
     if (body.testLoginOnly) {
@@ -686,183 +1013,55 @@ async function runLive(run, body) {
       return;
     }
 
-    // --- grouped by project: open a project once, export all its layers
-    // in sequence, and only return home when switching projects. His 5
-    // jobs are 2 in Feeder Asset Registration + 3 in Customer Enumeration
-    // Map, so this cuts 5 map-opens to 2. One timestamp for the whole run,
-    // shared by every file name. v11: once a layer's download has STARTED,
-    // its save runs in the background (pendingSaves) while the next layer
-    // in the same project is exported — a big file never blocks the rest
-    // of the group, and the project is never re-opened mid-group.
+    // --- two tabs, one per project (v12): the step that kept failing
+    // was "finish project 1, go home, open project 2" — the 2026-12-03
+    // 18:51 run failed all three Enumeration Map jobs 4 seconds after
+    // "opening project…". There is no such step any more: each project
+    // gets its own tab in the same browser and context (one login
+    // shared), both tabs export side by side, max 2 tabs at a time.
+    // His 5 jobs are 2 in Feeder Asset Registration + 3 in Customer
+    // Enumeration Map, so they run as 2 tabs. One timestamp for the
+    // whole run, shared by every file name. Inside each tab the v11
+    // behaviour holds: once a layer's download has STARTED, its save
+    // runs in the background while the next layer in the same project
+    // is exported — a big file never blocks the rest of the group, and
+    // the project is never re-opened mid-group.
     const filenames = buildRunFilenames(run.jobs, run.runStamp);
     const groups = groupJobsByProject(run.jobs);
-    for (const group of groups) {
-      const project = group[0].project;
-      // Open this project once for the whole group.
-      try {
-        setJob(run, group[0], "opening-project");
-        log(run, `[${project}] opening project…`);
-        await goToSharedMaps(page, baseUrl, run);
-        await openProject(page, project);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        for (const job of group) {
-          setJob(run, job, "failed", { error: message });
-          log(run, `[${job.project} / ${job.layer}] FAILED: ${message}`);
-        }
-        // Failure isolation: get back to the home page before the next
-        // project, so one bad project does not make the next group's jobs
-        // fail instantly on "Maps Shared With Me".
-        try {
-          await goToSharedMaps(page, baseUrl, run);
-        } catch {
-          await closeExportDialog(page);
-          await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
-        }
-        continue;
-      }
-
-      for (const job of group) {
-        const src = body.jobs.find((j) => (j.id ?? job.jobId) === job.jobId) ?? {};
-        try {
-          setJob(run, job, "finding-layer");
-          log(run, `[${job.project} / ${job.layer}] finding layer…`);
-          // Live: layers are listed in the left-sidebar "Layer List" panel.
-          // The layer is a treeitem with a link of the same text; clicking
-          // it selects it (highlighted blue). Wait for the panel if it is
-          // there (best-effort — do not fail without it).
-          await page.waitForSelector("text=/Layer List/i", { timeout: 10_000 }).catch(() => {});
-          const layerRe = new RegExp(`^${escapeRegExp(job.layer)}$`);
-          await clickFirst(
-            page,
-            [
-              (p) => p.getByRole("treeitem", { name: layerRe }),
-              roleLink(layerRe),
-              textClick(layerRe),
-            ],
-            `layer "${job.layer}"`,
-          ).catch((e) => {
-            throw new Error(`Layer not found: "${job.layer}" in project "${job.project}". Check the exact layer name. (${e.message})`);
-          });
-
-          setJob(run, job, "exporting");
-          log(run, `[${job.project} / ${job.layer}] exporting as ${job.format}…`);
-          // Live: top toolbar "Export Layer" opens the Export dialog
-          // ("Layer(s) chosen for export: <layer>", "1. Select output format:").
-          // The toolbar is disabled until the map finishes loading, which
-          // openProject() already waited for.
-          await clickFirst(
-            page,
-            [roleButton(/^export layer$/i), ...SELECTORS.exportButton.map((re) => roleButton(re)).concat(SELECTORS.exportButton.map((re) => textClick(re)))],
-            "Export Layer",
-          );
-          await page.waitForSelector("text=/^Export$/", { timeout: 15_000 }).catch(() => {});
-
-          // Click the format LINK (see clickFormatLink — the v4 code
-          // searched for `format "CSV"`, which never appears). A fast
-          // download can also start right here, so listen briefly first.
-          let download = await downloadDuring(page, () => clickFormatLink(page, job.format), 5_000);
-          if (!download) {
-            // Step 2 is NOT instant: a green "Exporting layer..." toast
-            // shows first, and "2. Download file..." only appears after
-            // GISCloud has generated the file (a few seconds). Wait up to
-            // 60s for it, then clear the cookie banner — live, it covered
-            // the download link and blocked the first click.
-            await page
-              .getByText("2. Download file...", { exact: true })
-              .waitFor({ timeout: 60_000 })
-              .catch(() => {});
-            await page.waitForSelector("text=/Download file/i", { timeout: 10_000 }).catch(() => {});
-            if (await dismissCookieBanner(page)) log(run, `[${job.project} / ${job.layer}] cookie banner accepted before download.`);
-            const zipRe = new RegExp(`-${escapeRegExp(String(job.format).toLowerCase())}\\.zip`, "i");
-            download = await downloadDuring(
-              page,
-              () =>
-                clickFirst(
-                  page,
-                  [
-                    roleLink(zipRe),
-                    textClick(zipRe),
-                    roleLink(/-\w+\.zip/i),
-                    textClick(/-\w+\.zip/i),
-                    roleButton(/download/i),
-                    roleLink(/download/i),
-                    textClick(/download/i),
-                  ],
-                  "Download link",
-                ),
-              120_000,
-            );
-            if (!download) {
-              // One retry after dismissing the banner again (it can reappear).
-              if (await dismissCookieBanner(page)) {
-                log(run, `[${job.project} / ${job.layer}] cookie banner accepted — retrying download click.`);
-                download = await downloadDuring(
-                  page,
-                  () => clickFirst(page, [roleLink(zipRe), textClick(zipRe)], "Download link"),
-                  60_000,
-                );
-              }
-            }
-          }
-          if (!download) throw new Error(`Export timed out: no download started within 2 minutes for layer "${job.layer}". The export may still be generating in GISCloud — try again.`);
-
-          // The download has STARTED — save it in the background and move
-          // on to the next layer in this SAME project right away, instead
-          // of waiting for a big file (customer_enumeration, 159,637 rows)
-          // to finish landing. The old code awaited saveAs here, so the
-          // run sat on "Exporting" for minutes and the later jobs looked
-          // stuck (2026-12-03 live run). The job reads "downloading"
-          // until its save finishes, then flips to "downloaded" with the
-          // row count. The project is never re-opened mid-group: the
-          // dialog is closed and the next layer is clicked in this map.
-          const filename = filenames[job.jobId];
-          const dir = path.join(OUTPUT_DIR, safeFolder(src.outputFolder ?? ""));
-          await fs.mkdir(dir, { recursive: true });
-          const filePath = path.join(dir, filename);
-          setJob(run, job, "downloading", { filename });
-          log(run, `[${job.project} / ${job.layer}] download started: ${filename} — saving in the background, moving on to the next layer…`);
-          pendingSaves.push(
-            (async () => {
-              await download.saveAs(filePath);
-              const stat = await fs.stat(filePath);
-              // Row count comes from the CSV inside the zip, not from the zip bytes.
-              let rows = null;
-              if (job.format === "CSV") {
-                try {
-                  const csvText = await extractCsvText(await fs.readFile(filePath));
-                  rows = csvText == null ? 0 : countCsvRows(csvText);
-                } catch {
-                  rows = 0;
-                  log(run, `[${job.project} / ${job.layer}] warning: could not read the CSV inside ${filename}, row count unknown.`);
-                }
-              }
-              run.files.push({ filename, size: stat.size, rows: rows ?? 0 });
-              setJob(run, job, "downloaded", { filename, rows: rows ?? undefined });
-              log(run, `[${job.project} / ${job.layer}] downloaded: ${filename} (${stat.size} bytes)`);
-            })().catch((err) => {
-              const message = err instanceof Error ? err.message : String(err);
-              setJob(run, job, "failed", { filename, error: `Download failed while saving ${filename}: ${message}` });
-              log(run, `[${job.project} / ${job.layer}] FAILED while saving ${filename}: ${message}`);
-            }),
-          );
-          // Close the Export dialog before the next layer in this project,
-          // best-effort only — a stuck dialog must not block the next job.
-          await closeExportDialog(page);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          setJob(run, job, "failed", { error: message });
-          log(run, `[${job.project} / ${job.layer}] FAILED: ${message}`);
-          // Failure isolation: close the Export dialog (best-effort) so
-          // the next layer in this same project starts from a clean map
-          // view instead of inheriting a stuck dialog.
-          await closeExportDialog(page);
-          // Continue with the next job instead of aborting the whole run.
+    const ctx = { run, body, baseUrl, filenames, pendingSaves };
+    for (let i = 0; i < groups.length; i += 2) {
+      const batch = groups.slice(i, i + 2);
+      const batchPages = [];
+      for (let k = 0; k < batch.length; k++) {
+        if (k === 0 && i === 0) {
+          batchPages.push(page); // first group reuses the login tab
+        } else {
+          const tab = await context.newPage();
+          await ensureLoggedIn(tab, body, baseUrl, run);
+          batchPages.push(tab);
         }
       }
-      // End of this project group — the next group's openProject() calls
-      // goToSharedMaps() (Home, then reload fallback), so there is no
-      // need to navigate home here.
+      if (batch.length > 1) {
+        log(run, `Two tabs open — ${batch.map((g) => g[0].project).join("  +  ")} exporting side by side…`);
+      }
+      const results = await Promise.allSettled(batch.map((group, k) => exportProjectGroup(batchPages[k], group, ctx)));
+      // Fallback: a group whose project never opened in its own tab
+      // gets ONE sequential retry in the surviving tab (go home, open
+      // the project there) instead of failing outright — and the log
+      // says which path was taken.
+      for (let k = 0; k < batch.length; k++) {
+        const settled = results[k];
+        const outcome = settled.status === "fulfilled" ? settled.value : { opened: false };
+        if (outcome.opened || batch.length < 2) continue;
+        const survivor = batchPages[1 - k];
+        if (!survivor) continue;
+        log(run, `[${batch[k][0].project}] did not open in its own tab — retrying sequentially in the other tab…`);
+        await exportProjectGroup(survivor, batch[k], ctx);
+      }
+      // Close the extra tabs; the login tab stays for the next batch.
+      for (const tab of batchPages) {
+        if (tab !== page) await tab.close().catch(() => {});
+      }
     }
     // Every background save must have settled before the run reports
     // "done": a job still "downloading" here means its save never
@@ -942,7 +1141,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", `http://localhost:${PORT}`);
   try {
     if (req.method === "GET" && url.pathname === "/health") {
-      return sendJson(res, 200, { ok: true, service: "giscloud-runner", playwright: await checkPlaywright(), downloadsDir: OUTPUT_DIR });
+      return sendJson(res, 200, { ok: true, service: "giscloud-runner", version: RUNNER_VERSION, playwright: await checkPlaywright(), downloadsDir: OUTPUT_DIR });
     }
     if (req.method === "GET" && url.pathname === "/api/giscloud/downloads") {
       const files = [];
@@ -1016,7 +1215,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
       const run = newRun({ ...body, jobs, testLoginOnly: isTestLogin });
-      log(run, `Run started (${run.mode}${isTestLogin ? ", test login only" : ""}, ${jobs.length} job(s)).`);
+      log(run, `GISCloud runner ${RUNNER_VERSION} — Run started (${run.mode}${isTestLogin ? ", test login only" : ""}, ${jobs.length} job(s)).`);
       // Run in the background; the UI polls GET /runs/:id.
       const task = body.mock ? runMock(run, { ...body, jobs }) : runLive(run, { ...body, jobs });
       if (!body.mock) {
@@ -1042,7 +1241,7 @@ const server = http.createServer(async (req, res) => {
 
 await fs.mkdir(OUTPUT_DIR, { recursive: true });
 server.listen(PORT, "127.0.0.1", () => {
-  console.log(`GISCloud runner listening on http://localhost:${PORT}`);
+  console.log(`GISCloud runner ${RUNNER_VERSION} listening on http://localhost:${PORT}`);
   console.log(`Downloads folder: ${OUTPUT_DIR}`);
   console.log(`Health check: http://localhost:${PORT}/health`);
 });

@@ -165,6 +165,56 @@ shown as "GIS Supervisor", no one-time code). No data was changed.
 Jobs, the GISCloud URL and the runner URL are saved in the browser's
 localStorage. Add / edit / remove jobs with the buttons in the section.
 
+### Two project tabs, side by side (v12)
+
+The step that kept failing was "finish project 1, go home, open
+project 2" — the 2026-12-03 18:51 run failed all three Enumeration Map
+jobs 4 seconds after "opening project…". There is no such step any
+more: each project opens in its **own tab** of the same browser (one
+login shared), and the two tabs export side by side, at most 2 tabs at
+a time. If a project's tab cannot open it, that group is retried once
+sequentially in the surviving tab, and the log says which path was
+taken. A failure in one tab never stops the other tab. Downloads still
+save in the background (v11) inside each tab.
+
+### Clicking ahead in the browser (v12)
+
+The runner's browser window is visible, and it is yours to click. Every
+step checks the current state first and picks up from your click: if
+the layer is already selected it is not clicked again (and if a
+different layer is selected, the runner clicks the right one); if the
+Export dialog is already open the toolbar button is skipped; if
+"2. Download file..." is already showing the CSV link is skipped; if a
+download has already started the download link is not clicked again.
+If you click somewhere unexpected and the map view is left altogether,
+the runner re-opens the project in that tab and retries the layer once
+instead of failing it.
+
+### Merge first, then attach (v12)
+
+A downloaded file no longer goes straight into a Dashboard upload box.
+It goes into the **Merge Feeders tool** (Step 1, "Upload zip file(s)"),
+the merge runs there, and only the merged output is attached to the
+Data Upload boxes by the tool's own attach — exactly as if the files
+had been picked in the tool by hand. The section's log says "Sent to
+Merge Feeders tool" and each file reads "In Merge Feeders" until the
+merged output is attached. Files stay in the runner downloads folder
+and in the section's list with Download buttons, and the upload-history
+row is still written. If the Merge Tool cannot be reached, the file is
+NOT dropped: it stays in the list with a log line telling you to open
+the Merge Feeders tool and pick it from the downloads folder.
+
+### Runner version (v12)
+
+The runner stamps its version in every run log ("GISCloud runner v12 —
+Run started …") and in `GET /health`, and the section shows it next to
+"Runner online". If Check runner says "version unknown", the process
+still running is older than v12 — restart it (Ctrl+C in the runner
+window, then `npm run giscloud`) before running again. That is what
+would have caught the 2026-12-03 18:51 run, which failed 4 seconds
+after "opening project…" — faster than the v11 retry waits — because
+it was still on the old runner process.
+
 ### File names — `<source>-csv-<YYYYMMDD-HHmm>.zip` (v4)
 
 GISCloud returns a **zip even for a CSV export** (live: `issue_log-csv.zip,
@@ -302,7 +352,9 @@ section switch.
 | **Could not find "Maps Shared With Me" on the second / later job (jobs after the first fail in 1 second)** | Fixed in v5: while inside a map viewer that link is not in the page at all, so the runner now clicks **Home** first (falling back to reloading `https://viewer.giscloud.com/`) before looking for it. If you still see this on the v4 build, use the v5 zip. |
 | **"Export timed out: no download started within 2 minutes"** | The layer may be large and still generating in GISCloud. Try again, or export it manually once to check how long it takes. Very large layers can also exceed the browser file-store limit — the file is still in the runner's downloads folder and in Upload history. |
 | **Download link does not respond / click seems blocked in the Export dialog** | The cookie banner can cover the download link (seen live on 2026-11-29). The runner now clicks "Accept cookies" before the download and retries once. If it still happens, run headed (**Show the browser window**) and click "Accept cookies" yourself, then re-run. |
-| **File is in the section's list but not in a Dashboard box** | Only CSV files go into the boxes. Check the status next to the file: if it says the file could not be put in the box, the reason is shown there. If the Dashboard iframe reloaded after the run, press **Send to Dashboard** next to the file. |
+| **File is in the section's list but not in a Dashboard box** | That is by design since v12: files go to the **Merge Feeders tool** first, and only the merged output goes into the boxes (the tool's own attach). Check the status next to the file: "In Merge Feeders" means it is loaded in the tool — open the Merge Feeders tool, run the merge, then attach. If it says the tool could not be reached, press **Send to Merge Feeders** next to the file, or open the tool and pick the file from the downloads folder. Only CSV files go into the tool. |
+| **Check runner says "version unknown"** | The runner process still running is older than v12 (it does not report a version). Restart it: Ctrl+C in the runner window, then `npm run giscloud` — or close both windows and double-click `start-all.bat`. Press **Check runner** again; it must show the version (v12). |
+| **"warning: could not read the CSV inside … — row count unknown"** | The zip itself is fine — the Dashboard reads the rows when you attach it. The runner's row-count read failed on that file (a transient read hiccup); since v12 it logs the real error and retries once before giving up, so the log now says why. The file still downloads and still attaches. |
 | **The viewer changed (selectors)** | The viewer is a single-page app and GISCloud changes its markup from time to time. If a step fails with "Could not find … on the GISCloud page", open the viewer in a normal browser, right-click the field/button that failed, Inspect it, and update the matching list in `server/giscloud/runner.mjs` (`SELECTORS` near the top of the file): `email` / `password` / `submit` (login), `sharedWithMe` (the shared-maps list), `search` (the project search box), `exportButton`. Then restart the runner. Running headed (**Show the browser window**) lets you watch exactly which step the browser gets stuck on. |
 | **A job fails but the others still run** | That is by design — one bad project/layer name does not abort the run. Fix the job and run again; only the failed jobs need re-running. |
 

@@ -50,7 +50,7 @@ import {
   saveGisCloudFile,
   saveGisCloudJobs,
   saveGisCloudSectionCollapsed,
-  sendGisCloudFileToDashboard,
+  sendGisCloudFileToMergeTool,
   uid,
   validateJobs,
   type DashboardSlot,
@@ -70,9 +70,15 @@ import {
  * Dashboard in v2 because that is where the Merge Feeders tool and the
  * "Upload Data Files" boxes are. The Dashboard itself is the legacy page
  * (public/legacy/index.html) inside an iframe, so downloaded files are
- * posted into that iframe (see sendGisCloudFileToDashboard in giscloud.ts
+ * posted into that iframe (see sendGisCloudFileToMergeTool in giscloud.ts
  * and the "GISCloud automation bridge" in legacy/index.html) and land in
- * its Upload Data Files box exactly as if uploaded by hand.
+ * the Merge Feeders tool's Step 1 — merge first, then attach: the tool
+ * merges the raw exports and its own attach feeds the MERGED output into
+ * the Upload Data Files boxes. (v12: the old direct path posted the raw
+ * CSV straight into a box and skipped the merge; that route is gone.)
+ * Each job still carries a dashboardSlot in its saved record, but the
+ * section no longer routes by it — the Merge Tool matches each processed
+ * file to its box by name and columns in its Step 5.
  *
  * The GISCloud admin will not issue an API key, so this drives the real
  * viewer (viewer.giscloud.com) with Playwright through a small local runner
@@ -114,9 +120,16 @@ export function GisCloudSection({
   const [showPassword, setShowPassword] = useState(false);
   const [runnerOnline, setRunnerOnline] = useState<boolean | null>(null);
   const [runnerPlaywright, setRunnerPlaywright] = useState<boolean | null>(null);
+  /** Runner version from GET /health (v12) — null when the running
+   * process is older than v12 and does not report one, which is how he
+   * can tell at a glance that the runner needs restarting. */
+  const [runnerVersion, setRunnerVersion] = useState<string | null>(null);
   const [checkingRunner, setCheckingRunner] = useState(false);
-  /** Per-file Dashboard delivery state: sent -> attached (iframe ack) / failed. */
-  const [dashboardStatus, setDashboardStatus] = useState<Record<string, { state: "sent" | "attached" | "failed"; detail: string }>>({});
+  /** Per-file Merge Feeders delivery state: sent -> in the tool (iframe
+   * ack) / failed. v12: files go to the Merge Feeders tool first — the
+   * merged output is what lands in the Dashboard upload boxes, via the
+   * tool's own attach, not via this section. */
+  const [dashboardStatus, setDashboardStatus] = useState<Record<string, { state: "sent" | "merge" | "attached" | "failed"; detail: string }>>({});
   const [running, setRunning] = useState(false);
   const [testingLogin, setTestingLogin] = useState(false);
   /** Which job (if any) a single-job retry is running for right now. */
@@ -179,20 +192,26 @@ export function GisCloudSection({
         const url = config.runnerUrl.replace(/\/$/, "");
         const res = await fetchWithTimeout(`${url}/health`, {}, 5000);
         if (!res.ok) throw new Error(`runner returned ${res.status}`);
-        const data = (await res.json()) as { playwright?: boolean };
+        const data = (await res.json()) as { playwright?: boolean; version?: string };
         setRunnerOnline(true);
         setRunnerPlaywright(data.playwright ?? null);
+        // v12: the runner stamps its version in /health. An older runner
+        // reports no version at all — that is the tell that the process
+        // needs restarting after an update, instead of silently serving
+        // old code (the 2026-12-03 18:51 run).
+        setRunnerVersion(typeof data.version === "string" && data.version ? data.version : null);
         if (!opts?.silent) {
           toast.success(
             data.playwright === false
               ? `Runner online at ${url}, but Playwright/Chromium is missing — run npm run giscloud:install.`
-              : `Runner online at ${url} (Playwright ready).`,
+              : `Runner online at ${url} (Playwright ready)${data.version ? ` · ${data.version}` : " · version unknown — restart the runner to pick up the latest version"}.`,
           );
         }
         return true;
       } catch (e) {
         setRunnerOnline(false);
         setRunnerPlaywright(null);
+        setRunnerVersion(null);
         if (!opts?.silent) {
           toast.error(
             `Could not reach the GISCloud runner at ${config.runnerUrl.replace(/\/$/, "")}/health (${e instanceof Error ? e.message : "connection failed"}). ${RUNNER_OFFLINE_MSG}`,
@@ -217,14 +236,26 @@ export function GisCloudSection({
     void checkRunner({ silent: true });
   }, [checkRunner]);
 
-  // The Dashboard iframe replies (same origin) when a posted file lands in
-  // its Upload Data Files box — or when it could not be attached.
+  // The Dashboard iframe replies (same origin) when a posted file lands
+  // in the Merge Feeders tool — or when it could not be loaded there.
+  // (The old "giscloud-file-attached" acks are kept for the tool's own
+  // attach path, which still feeds the merged output to the upload
+  // boxes via handleFileUpload.)
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
       if (e.origin !== window.location.origin) return;
       if (!isGisCloudDashboardAck(e.data)) return;
       const ack = e.data;
-      if (ack.type === "giscloud-file-attached") {
+      if (ack.type === "giscloud-merge-file-loaded") {
+        setDashboardStatus((prev) => ({
+          ...prev,
+          [ack.filename]: { state: "merge", detail: `In Merge Feeders tool (${ack.files} file(s) loaded) — run the merge, then attach` },
+        }));
+        appendLog(`Merge Feeders: ${ack.filename} is loaded in the tool (${ack.files} file(s) in Step 1). Run the merge there, then attach the merged files to Data Upload.`);
+      } else if (ack.type === "giscloud-merge-file-error") {
+        setDashboardStatus((prev) => ({ ...prev, [ack.filename]: { state: "failed", detail: ack.error } }));
+        appendLog(`Merge Feeders: could not load ${ack.filename} into the tool — ${ack.error}`);
+      } else if (ack.type === "giscloud-file-attached") {
         setDashboardStatus((prev) => ({
           ...prev,
           [ack.filename]: { state: "attached", detail: `In Dashboard → ${DASHBOARD_SLOT_LABELS[ack.slot]} box (${ack.rows.toLocaleString()} rows)` },
@@ -252,27 +283,33 @@ export function GisCloudSection({
     [],
   );
 
-  /** Send an already-stored file into the Dashboard iframe's upload box. */
-  const sendToDashboard = useCallback(
-    (stored: GisCloudStoredFile, job: Pick<GisCloudJob, "project" | "layer">, slot: DashboardSlot) => {
+  /**
+   * Send an already-stored file into the Dashboard iframe's Merge
+   * Feeders tool (v12 — merge first, then attach). The raw export goes
+   * to the tool's Step 1; the merged output is what lands in the
+   * Dashboard upload boxes, via the tool's own attach. Never straight
+   * into an upload box.
+   */
+  const sendToMergeTool = useCallback(
+    async (stored: GisCloudStoredFile, job: Pick<GisCloudJob, "project" | "layer">) => {
       if (!dashboardIframeId) return false;
       const iframe = document.getElementById(dashboardIframeId) as HTMLIFrameElement | null;
       if (!iframe) {
-        appendLog(`Dashboard: no Dashboard frame found on this page — use the Download button below instead.`);
+        appendLog(`Merge Feeders: no Dashboard frame found on this page — ${stored.filename} is in the Attached list below; open the Merge Feeders tool and pick it from the runner downloads folder.`);
         return false;
       }
-      const ok = sendGisCloudFileToDashboard(iframe, stored, slot, job);
+      const ok = await sendGisCloudFileToMergeTool(iframe, stored, job);
       if (!ok) {
         appendLog(
-          `Dashboard: ${stored.filename} cannot go into an upload box (only CSV files can — ${stored.format} stays in the runner's downloads folder).`,
+          `Merge Feeders: ${stored.filename} cannot go into the tool (only CSV downloads carry a zip — ${stored.format} stays in the runner's downloads folder).`,
         );
         return false;
       }
       setDashboardStatus((prev) => ({
         ...prev,
-        [stored.filename]: { state: "sent", detail: `Sent to Dashboard → ${DASHBOARD_SLOT_LABELS[slot]} box…` },
+        [stored.filename]: { state: "sent", detail: "Sent to Merge Feeders tool…" },
       }));
-      appendLog(`Dashboard: sending ${stored.filename} to the ${DASHBOARD_SLOT_LABELS[slot]} upload box…`);
+      appendLog(`Merge Feeders: sending ${stored.filename} to the Merge Feeders tool — run the merge there, then attach the merged files to Data Upload.`);
       return true;
     },
     [dashboardIframeId],
@@ -281,16 +318,17 @@ export function GisCloudSection({
   /**
    * Attach one downloaded file: (1) browser store (IndexedDB), (2) Field
    * Manager Upload history (best-effort — logUpload itself swallows
-   * errors), and (3) the Dashboard's own Upload Data Files box, via the
-   * iframe bridge — that is the Dashboard's real upload store (in-memory
-   * `uploadedData` in legacy/index.html), which is what the Merge Feeders
-   * tool reads. Only CSV files can go into the Dashboard boxes.
+   * errors), and (3) the Merge Feeders tool in the Dashboard iframe, via
+   * the iframe bridge — the tool merges the raw exports and its own
+   * attach feeds the MERGED output into the Dashboard's Upload Data
+   * Files boxes. Only CSV files can go into the tool (it reads .zip
+   * files); SHP/KML/GPX/DXF stay in the runner's downloads folder.
    */
   const attachFile = useCallback(
     async (job: GisCloudJob, filename: string, text: string, zipBlob?: Blob) => {
       const rows = job.format === "CSV" ? countCsvRows(text) : 0;
       // The stored file is the real .zip (its size); `text` is the CSV
-      // inside it, kept so the Dashboard upload boxes can still be fed.
+      // inside it, kept so the row count can be shown.
       const size = zipBlob ? zipBlob.size : new Blob([text]).size;
       const stored: GisCloudStoredFile = {
         filename,
@@ -319,14 +357,14 @@ export function GisCloudSection({
           note: `GISCloud · ${job.project} · ${job.layer} · ${job.format}${where === "too-large" ? " · kept on the runner only (over 10 MB)" : ""}`,
         });
       } catch {
-        appendLog(`Upload history: could not write the log row (are you signed in?). The file is still attached below and in the Dashboard.`);
+        appendLog(`Upload history: could not write the log row (are you signed in?). The file is still attached below and in the Merge Feeders tool.`);
       }
       setAttached((prev) => [stored, ...prev.filter((f) => f.filename !== filename)]);
-      if (dashboardIframeId) sendToDashboard(stored, job, job.dashboardSlot);
+      if (dashboardIframeId) void sendToMergeTool(stored, job);
       onUploadsChanged();
       return { rows, where };
     },
-    [dashboardIframeId, onUploadsChanged, sendToDashboard],
+    [dashboardIframeId, onUploadsChanged, sendToMergeTool],
   );
 
   /** Mock run done entirely in the browser — no runner, no credentials needed. */
@@ -399,11 +437,11 @@ export function GisCloudSection({
       }
       setRun((prev) => (prev ? { ...prev, state: "done", finishedAt: new Date().toISOString() } : prev));
       if (opts?.retry) {
-        appendLog("Mock retry finished — retried files are in the GISCloud downloads list below and in Upload history.");
-        toast.success("Mock retry finished — sample files attached to Data Uploads.");
+        appendLog("Mock retry finished — retried files are in the Merge Feeders tool and in Upload history. Open the Merge Feeders tool below, run the merge, then attach the merged files to Data Upload.");
+        toast.success("Mock retry finished — sample files sent to the Merge Feeders tool.");
       } else {
-        appendLog("Mock run finished — files are in the GISCloud downloads list below and in Upload history.");
-        toast.success("Mock run finished — sample files attached to Data Uploads.");
+        appendLog("Mock run finished — files are in the Merge Feeders tool and in Upload history. Open the Merge Feeders tool below, run the merge, then attach the merged files to Data Upload.");
+        toast.success("Mock run finished — sample files sent to the Merge Feeders tool.");
       }
     },
     [attachFile],
@@ -516,7 +554,10 @@ export function GisCloudSection({
                   appendLog(`[${job.project} / ${job.layer}] could not attach ${job.filename}: ${e instanceof Error ? e.message : String(e)}`);
                 }
               }
-              if (attachedCount) toast.success(`Attached ${attachedCount} GISCloud file(s) to Data Uploads.`);
+              if (attachedCount) {
+                toast.success(`Sent ${attachedCount} GISCloud file(s) to the Merge Feeders tool.`);
+                appendLog(`All ${attachedCount} downloaded file(s) are in the Merge Feeders tool — open it below, run the merge, then attach the merged files to the Data Upload boxes.`);
+              }
               if (opts?.retry) {
                 setRun((prev) => {
                   if (!prev) return prev;
@@ -874,19 +915,21 @@ export function GisCloudSection({
             : runnerOnline === null
               ? "Checking runner…"
               : runnerOnline
-                ? `Runner online${runnerPlaywright === false ? " (Playwright not installed — run npm run giscloud:install)" : ""}`
+                ? `Runner online${runnerVersion ? ` · ${runnerVersion}` : " · version unknown — restart the runner to pick up the latest version"}${runnerPlaywright === false ? " (Playwright not installed — run npm run giscloud:install)" : ""}`
                 : "Runner offline — start it with npm run giscloud"}
         </span>
       }
     >
       <p className="mb-3 text-sm text-muted-foreground">
         Pull layers straight from GISCloud instead of exporting them by hand. The runner logs in
-        with the details below, opens each project under <b>Maps shared with me</b>, exports the
-        layer you named, and puts the download straight into the Dashboard&apos;s{" "}
-        <b>Upload Data Files</b> boxes below — so you can open the{" "}
-        <b>Merge Feeders tool</b> right there and continue with report generation, without
-        switching sections. Jobs run <b>one at a time</b> — GISCloud only exports one layer at a time.
-        No API key is needed; this drives the real viewer with Playwright.
+        with the details below, opens each project under <b>Maps shared with me</b> in its own
+        browser tab, exports the layer you named, and sends the download into the{" "}
+        <b>Merge Feeders tool</b> below — the merge runs there first, and only the merged files
+        go into the Dashboard&apos;s <b>Upload Data Files</b> boxes, so you can continue with
+        report generation without switching sections. The two project tabs export side by side.
+        The browser window is yours to click — if you click a layer, Export Layer, CSV or the
+        download link ahead of the automation, it carries on from there. No API key is needed;
+        this drives the real viewer with Playwright.
       </p>
 
       {runnerOnline === false && (
@@ -1100,8 +1143,9 @@ export function GisCloudSection({
       </div>
       {running && (
         <p className="mt-2 text-xs font-bold text-accent">
-          Run in progress… Run, Retry and Test login are disabled until it finishes. Downloads save in the
-          background while the next layer in the same project is exported — a big file no longer blocks the rest.
+          Run in progress… Run, Retry and Test login are disabled until it finishes. The two project tabs export side
+          by side, and downloads save in the background while the next layer in the same project is exported — a big
+          file no longer blocks the rest.
         </p>
       )}
 
@@ -1256,7 +1300,7 @@ export function GisCloudSection({
                 </span>
                 {dashboardStatus[f.filename] && (
                   <span className={dashboardStatus[f.filename]!.state === "failed" ? "text-destructive" : "text-success"}>
-                    {dashboardStatus[f.filename]!.state === "attached" ? "✓ " : ""}
+                    {dashboardStatus[f.filename]!.state === "attached" ? "✓ " : dashboardStatus[f.filename]!.state === "merge" ? "🧩 " : ""}
                     {dashboardStatus[f.filename]!.detail}
                   </span>
                 )}
@@ -1266,10 +1310,10 @@ export function GisCloudSection({
                     size="sm"
                     onClick={() => {
                       const job = jobs.find((j) => j.project === f.project && j.layer === f.layer);
-                      sendToDashboard(f, job ?? { project: f.project, layer: f.layer }, job?.dashboardSlot ?? "issues");
+                      void sendToMergeTool(f, job ?? { project: f.project, layer: f.layer });
                     }}
                   >
-                    Send to Dashboard
+                    Send to Merge Feeders
                   </Button>
                 )}
                 <Button variant="outline" size="sm" onClick={() => downloadStoredGisCloudFile(f)}>
