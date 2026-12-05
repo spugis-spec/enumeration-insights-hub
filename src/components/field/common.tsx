@@ -1,6 +1,21 @@
 import { ChevronDown } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { statusLabel } from "@/lib/field/data";
+import { shortFeederName } from "@/lib/field/feederNames";
+
+/**
+ * Display-only feeder name: the short form (part after "33KV") with the
+ * full name one hover away via the title tooltip. The full name is never
+ * changed — this only affects what is rendered.
+ */
+export function FeederName({ name, className }: { name: string | null | undefined; className?: string }) {
+  const full = (name ?? "").trim();
+  return (
+    <span title={full || undefined} className={className}>
+      {shortFeederName(full)}
+    </span>
+  );
+}
 
 export function Stat({ label, value, tone = "default", sub }: { label: string; value: number | string; tone?: "default" | "success" | "danger" | "warning" | "accent"; sub?: string }) {
   const toneCls = {

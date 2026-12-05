@@ -4,6 +4,7 @@ import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { findMissingOnDates, localToday, recentCaptureDates } from "@/lib/field/stale";
 import type { DT, Model } from "@/lib/field/data";
+import { FeederName } from "./common";
 
 const short = (d: string) => new Date(d + "T00:00:00").toLocaleDateString(undefined, { day: "numeric", month: "short" });
 
@@ -77,7 +78,7 @@ export function DtCheckDialog({ m, feederId, open, onOpenChange, onComplete, bus
           <div className="text-xs font-bold uppercase tracking-wide text-muted-foreground">2 · Which feeders</div>
           <div className="inline-flex overflow-hidden rounded-md border text-sm font-bold" role="group" aria-label="Feeder scope">
             <button type="button" disabled={!feederId} className={"min-h-10 px-3 " + (scope === "feeder" ? "bg-foreground text-background" : "hover:bg-muted")} onClick={() => setScope("feeder")}>
-              This feeder{feeder ? ` (${feeder.feeder_name})` : ""}
+              This feeder{feeder ? <> (<FeederName name={feeder.feeder_name} />)</> : ""}
             </button>
             <button type="button" className={"min-h-10 px-3 " + (scope === "all" ? "bg-foreground text-background" : "hover:bg-muted")} onClick={() => setScope("all")}>All feeders</button>
           </div>

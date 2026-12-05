@@ -56,6 +56,12 @@ function makeSandbox(overrides: Record<string, unknown> = {}) {
   for (const name of ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccTable", "ccNcPending", "ccFeederStatus", "ccFeederBadge", "ccDirectIndirectLines", "ccCustFooterCell"]) {
     vm.runInContext(extractFn(html, name), sandbox);
   }
+  // shortFeederName is called by ccTable (and renderFeederNetwork) — take
+  // the ccScript copy, which wins in the live page (defined after the main
+  // script's identical copy), so the sandbox runs the real code.
+  const ccScript = html.match(/<script id="ccScript">([\s\S]*?)<\/script>/)?.[1];
+  if (!ccScript) throw new Error("ccScript not found in index.html");
+  vm.runInContext(extractFn(ccScript, "shortFeederName"), sandbox);
   return sandbox;
 }
 
@@ -251,6 +257,25 @@ describe("Command Center Not Connected in dark theme + feeder status (v9)", () =
     expect((sb as any).ccFeederBadge("x")).toContain('class="bd cs">On hold<');
   });
 
+  it("ccTable shows feeder names shortened after 33KV, with the full name on hover (v13, display only)", () => {
+    document.body.innerHTML = '<div id="ccTbl"></div><div id="ccAttT"></div><div id="ccCh"></div><div id="ccKpis"></div>';
+    const sb = ncSandbox();
+    withRows(sb, ncRows);
+    (sb as any).ccTable();
+    const out = document.getElementById("ccTbl")!.innerHTML;
+    // "132KV KATAMPE 1 TS_33KV JABI FDR" -> "JABI FDR"; "132KV KUKWABA TS_33KV FDR L31" -> "FDR L31".
+    expect(out).toContain("⚡ JABI FDR");
+    expect(out).toContain("⚡ FDR L31");
+    expect(out).toContain('title="132KV KATAMPE 1 TS_33KV JABI FDR"');
+    expect(out).toContain('title="132KV KUKWABA TS_33KV FDR L31"');
+    // Full names appear only in the hover title, never as visible cell text.
+    expect(out).not.toContain("⚡ 132KV KATAMPE");
+    expect(out).not.toContain("⚡ 132KV KUKWABA");
+    // The status lookup still used the FULL name: badges are present.
+    expect(out).toContain('class="bd ok">Completed<');
+    expect(out).toContain('class="bd su">Ongoing<');
+  });
+
   it("ccFeederStatus reads the exported Command Center payload, and the export carries feeder statuses", () => {
     const sb = makeSandbox();
     (sb as any).window = { CC_EXPORT: { fcs: { "Feeder X": "Suspended" } } };
@@ -261,7 +286,152 @@ describe("Command Center Not Connected in dark theme + feeder status (v9)", () =
   });
 });
 
+describe("Command Center Christmas themes (v13)", () => {
+  // The Command Center CSS is the `CC_CSS` template literal in the page; the
+  // export embeds it verbatim, so whatever is in CC_CSS travels to the export.
+  const ccCssStart = html.indexOf("const CC_CSS = `");
+  const ccCssEnd = html.indexOf("\n`;", ccCssStart);
+  const ccCss = html.slice(ccCssStart, ccCssEnd);
+  const ccScriptStart = html.indexOf('<script id="ccScript">');
+  const ccScript = html.slice(ccScriptStart);
+
+  it("both Christmas themes are in the picker, Christmas first, and the old themes are still there", () => {
+    expect(html).toContain('<option value="christmas"');
+    expect(html).toContain('🎄 Christmas');
+    expect(html).toContain('<option value="christmas-light"');
+    expect(html).toContain('❄️ Christmas Light');
+    expect(html.indexOf('<option value="christmas"')).toBeLessThan(html.indexOf('<option value="dark"'));
+    expect(html.indexOf('<option value="christmas-light"')).toBeLessThan(html.indexOf('<option value="dark"'));
+    for (const v of ["dark", "light", "ocean", "sunset"]) expect(html).toContain(`<option value="${v}"`);
+  });
+
+  it("Christmas is the default theme, and it persists the same way the other themes do", () => {
+    expect(html).toContain("const CC_THEMES = { dark: 1, light: 1, ocean: 1, sunset: 1, christmas: 1, 'christmas-light': 1 }");
+    expect(html).toContain("let ccTheme = 'christmas';");
+    expect(html).toContain("localStorage.getItem('eih_cc_theme') || 'christmas'");
+    expect(html).toContain("getAttribute('data-cc-theme') || 'christmas'");
+    // Switching back still works: an unknown stored value falls back to dark, not Christmas.
+    expect(html).toContain("if (!CC_THEMES[t]) t = 'dark'; ccTheme = t;");
+    expect(html).toContain("localStorage.setItem('eih_cc_theme', t)");
+  });
+
+  it("both themes define their variables, hero and page background in CC_CSS", () => {
+    expect(ccCss).toContain('#dashboardCapture.cc-on[data-cc-theme="christmas"]{--bg:#07130b');
+    expect(ccCss).toContain('#dashboardCapture.cc-on[data-cc-theme="christmas-light"]{--bg:#e9f2ec');
+    // Christmas is the rich dark one; Christmas Light is the snowy pale one with deep-green text.
+    expect(ccCss).toContain('--tx:#f0fdf4');
+    expect(ccCss).toContain('--tx:#14532d');
+    // Gold accent on the dark theme, readable amber for Not Connected on the light one.
+    expect(ccCss).toContain('--ac:#fbbf24');
+    expect(ccCss).toContain('--wa:#b45309');
+    expect(ccCss).toContain('#dashboardCapture.cc-on[data-cc-theme="christmas"] .gis-hero{background:');
+    expect(ccCss).toContain('#dashboardCapture.cc-on[data-cc-theme="christmas-light"] .gis-hero{background:');
+    // The header-band rule sets the hero background with !important, so the Christmas hero needs it too.
+    expect(ccCss).toContain('#07130b!important');
+    expect(ccCss).toContain('#92400e 100%)!important');
+    expect(ccCss).toContain('body.cc-mode[data-cc-theme="christmas"]{background-color:#07130b');
+    expect(ccCss).toContain('body.cc-mode[data-cc-theme="christmas-light"]{background-color:#e9f2ec');
+    // The light theme keeps the readable badge/card/table treatment from the plain Light theme.
+    expect(ccCss).toContain('#dashboardCapture[data-cc-theme="christmas-light"] #ccRoot .bd.ok{background:#dcfce7;color:#166534}');
+    expect(ccCss).toContain('#dashboardCapture[data-cc-theme="christmas-light"] #ccRoot .card{background:#ffffff');
+    expect(ccCss).toContain('#dashboardCapture[data-cc-theme="christmas-light"] #ccRoot th{border-bottom:2px solid var(--ln)');
+    // The old themes are untouched.
+    expect(ccCss).toContain('#dashboardCapture.cc-on[data-cc-theme="ocean"]{--bg:#1d6fa3');
+    expect(ccCss).toContain('#dashboardCapture.cc-on[data-cc-theme="sunset"]{--bg:#9a4571');
+  });
+
+  it("the tree, lights and fireworks markup sits inside #dashboardCapture, so the export clone carries it", () => {
+    const capture = html.indexOf('id="dashboardCapture"');
+    const legacy = html.indexOf("<!-- ===== LEGACY MODE CONTENT ===== -->");
+    for (const marker of ['class="cc-xmas-tree"', 'class="cc-xmas-lights"', 'id="ccXmasFw"']) {
+      const at = html.indexOf(marker);
+      expect(at).toBeGreaterThan(capture);
+      expect(at).toBeLessThan(legacy);
+    }
+    // The tree is drawn SVG shapes inside the #ccBg background svg, behind the nodes.
+    const bg = html.indexOf('id="ccBg"');
+    const tree = html.indexOf('class="cc-xmas-tree"');
+    expect(tree).toBeGreaterThan(bg);
+    expect(tree).toBeLessThan(html.indexOf("</svg>", bg));
+    expect(html).toContain('<polygon class="xst"');
+    expect(html).toContain('<rect class="xtk"');
+    // The lights are a string of bulbs across the top of the hero.
+    const hero = html.indexOf('id="gisHero"');
+    const lights = html.indexOf('class="cc-xmas-lights"');
+    expect(lights).toBeGreaterThan(hero);
+    expect((html.match(/class="cc-bulb"/g) || []).length).toBeGreaterThanOrEqual(20);
+    // The fireworks canvas is a direct child of #dashboardCapture, exempt from the CC hide rule.
+    expect(html).toContain('#dashboardCapture.cc-on>:not(.gis-hero):not(#ccRoot):not(#ccBg):not(#ccXmasFw){display:none!important}');
+  });
+
+  it("the decoration CSS lives in CC_CSS and is self-contained (no external URLs anywhere in it)", () => {
+    for (const sel of ["#ccXmasFw", ".cc-xmas-lights", ".cc-bulb", "@keyframes ccBulbGlow", "#ccBg .cc-xmas-tree", "@keyframes ccOrnTwinkle"]) {
+      expect(ccCss).toContain(sel);
+    }
+    // Lights glow in a loop with staggered delays; ornaments twinkle; fireworks never cover text.
+    expect(ccCss).toContain("animation:ccBulbGlow 1.6s ease-in-out infinite");
+    expect(ccCss).toContain("animation-delay:.4s");
+    expect(ccCss).toContain("#ccXmasFw{display:none;position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:0;opacity:.55}");
+    // The tree only shows on the Christmas themes, never on Dark/Light/Ocean/Sunset.
+    expect(ccCss).toContain('#ccBg .cc-xmas-tree{display:none}');
+    expect(ccCss).toContain('#dashboardCapture[data-cc-theme="christmas"] #ccBg .cc-xmas-tree{display:block');
+    expect(ccCss).toContain('#dashboardCapture[data-cc-theme="christmas-light"] #ccBg .cc-xmas-tree{display:block');
+    // Self-contained: no external asset references in the Command Center CSS or the decoration markup.
+    expect(ccCss).not.toMatch(/https?:\/\//);
+    expect(ccCss).not.toContain("url(");
+    expect(ccCss).not.toContain("<image");
+    const deco = html.slice(html.indexOf('class="cc-xmas-tree"'), html.indexOf('class="cc-xmas-tree"') + 1200);
+    expect(deco).not.toMatch(/https?:\/\//);
+    expect(deco).not.toContain("<image");
+  });
+
+  it("the fireworks loop is in ccScript, starts on a Christmas theme and stops on any other", () => {
+    expect(ccScript).toContain("function ccXmasFwStart()");
+    expect(ccScript).toContain("function ccXmasFwStop()");
+    expect(ccScript).toContain("function ccXmasFwApply()");
+    expect(ccScript).toContain("ccXmasFwApply();");
+    // Random bursts, looping forever, festive colours only.
+    expect(ccScript).toContain("Math.random() * 0.84");
+    expect(ccScript).toContain("requestAnimationFrame(tick)");
+    expect(ccScript).toContain("setTimeout(loop, 600 + Math.random() * 900)");
+    expect(ccScript).toContain("'#ff5b5b', '#4ade80', '#fbbf24', '#60a5fa', '#f472b6', '#ffffff'");
+    expect(ccScript).toContain("const on = ccTheme === 'christmas' || ccTheme === 'christmas-light'");
+    // The export embeds the whole ccScript, so the fireworks animate in the exported HTML too.
+    expect(html).toContain("document.getElementById('ccScript').textContent");
+    expect(html).toContain("<style>${exportCSS}${typeof CC_CSS==='string'?CC_CSS:''}</style>");
+    // The export builder strips chart canvases but keeps the fireworks canvas.
+    expect(html).toContain("clone.querySelectorAll('canvas:not(#ccXmasFw)')");
+  });
+
+  it("ccSetTheme applies a Christmas theme to the capture, the body and the picker, and falls back for unknown values", () => {
+    document.body.innerHTML = '<div id="dashboardCapture" class="cc-on" data-cc-theme="dark"></div>'
+      + '<select id="ccThemeSel"><option value="dark">Dark</option><option value="christmas">Christmas</option><option value="christmas-light">Christmas Light</option></select>';
+    const sb = makeSandbox({
+      window: { innerWidth: 1280, innerHeight: 800, addEventListener: () => {} },
+      localStorage: { getItem: () => null, setItem: () => {} },
+    });
+    const themes = html.match(/const CC_THEMES = \{[^}]*\};/);
+    if (!themes) throw new Error("CC_THEMES not found in index.html");
+    vm.runInContext(themes[0], sb);
+    const fwState = html.match(/let ccFwRAF = 0, ccFwTimer = 0, ccFwParts = \[\], ccFwCtx = null, ccFwResizeBound = false;/);
+    if (!fwState) throw new Error("fireworks state not found in index.html");
+    vm.runInContext(fwState[0], sb);
+    vm.runInContext("let ccTheme = 'dark';", sb);
+    for (const name of ["ccXmasFwStop", "ccXmasFwStart", "ccXmasFwApply", "ccSetTheme"]) {
+      vm.runInContext(extractFn(html, name), sb);
+    }
+    (sb as any).ccSetTheme("christmas");
+    expect(document.getElementById("dashboardCapture")!.getAttribute("data-cc-theme")).toBe("christmas");
+    expect((document.getElementById("ccThemeSel") as HTMLSelectElement).value).toBe("christmas");
+    (sb as any).ccSetTheme("christmas-light");
+    expect(document.getElementById("dashboardCapture")!.getAttribute("data-cc-theme")).toBe("christmas-light");
+    (sb as any).ccSetTheme("nope");
+    expect(document.getElementById("dashboardCapture")!.getAttribute("data-cc-theme")).toBe("dark");
+  });
+});
+
 describe("Command Center Direct/Indirect breakdown + stacked heading (v10)", () => {
+
   // Same 1 Dec 2026 fixture, now with the split: Adaeze Direct 8 / Indirect 4,
   // Bola Direct 5 / Indirect 3, Chidi Direct 0 / Indirect 0.
   const diRows = [

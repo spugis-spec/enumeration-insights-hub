@@ -1,12 +1,13 @@
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { feederStats, type Model } from "@/lib/field/data";
-import { Section, Stat } from "./common";
+import { shortFeederName } from "@/lib/field/feederNames";
+import { FeederName, Section, Stat } from "./common";
 
 export function OverviewTab({ m, goTo }: { m: Model; goTo: (t: string) => void }) {
   const s = feederStats(m);
   const chart = m.feeders.map((f) => {
     const fs = feederStats(m, f.feeder_id);
-    return { name: f.feeder_name.slice(0, 18), Assigned: fs.assigned, "Not assigned": fs.unassigned, Completed: fs.completed, Problem: fs.problematic + fs.access_denied };
+    return { name: shortFeederName(f.feeder_name).slice(0, 18), Assigned: fs.assigned, "Not assigned": fs.unassigned, Completed: fs.completed, Problem: fs.problematic + fs.access_denied };
   });
   const allocatedPct = s.total ? Math.round(((s.assigned + s.completed) / s.total) * 100) : 0;
 
@@ -68,7 +69,7 @@ export function OverviewTab({ m, goTo }: { m: Model; goTo: (t: string) => void }
                 const fs = feederStats(m, f.feeder_id);
                 return (
                   <tr key={f.feeder_id} className="border-t">
-                    <td className="p-2 font-bold">{f.feeder_name}<div className="text-xs font-normal text-muted-foreground">{f.feeder_id}</div></td>
+                    <td className="p-2 font-bold"><FeederName name={f.feeder_name} /><div className="text-xs font-normal text-muted-foreground">{f.feeder_id}</div></td>
                     <td>{f.area}</td><td>{fs.total}</td>
                     <td className="font-bold text-success">{fs.assigned}</td>
                     <td className="font-bold text-destructive">{fs.unassigned}</td>

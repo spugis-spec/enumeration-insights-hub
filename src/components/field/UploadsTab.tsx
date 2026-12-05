@@ -42,6 +42,7 @@ import { buildWorkEvidenceSet, lookupStatusFor, normaliseLookupStatus } from "@/
 import { Button } from "@/components/ui/button";
 import { Section } from "./common";
 import { ConfirmDialog, type ConfirmReq } from "./ConfirmDialog";
+import { FeederExtractor } from "./FeederExtractor";
 
 /**
  * Reads the first sheet. Values come back RAW (not Excel's display text) and are turned into clean strings here.
@@ -760,6 +761,7 @@ export function UploadsTab({ m, goTo }: { m: Model; goTo?: (tab: string) => void
     count: number,
     onDownload: () => void,
     onClear: () => void,
+    extra?: React.ReactNode,
   ) => (
     <Section title={title}>
       <div className="text-sm text-muted-foreground mb-3">{desc}</div>
@@ -791,6 +793,7 @@ export function UploadsTab({ m, goTo }: { m: Model; goTo?: (tab: string) => void
           <Trash2 /> Clear
         </Button>
       </div>
+      {extra}
     </Section>
   );
 
@@ -876,6 +879,14 @@ export function UploadsTab({ m, goTo }: { m: Model; goTo?: (tab: string) => void
         m.feeders.length + m.dts.length,
         () => download(() => downloadLookup(m), "rows"),
         clearLookupAsk,
+        <FeederExtractor
+          m={m}
+          disabled={!!busy}
+          onAdded={() => {
+            refresh();
+            loadUploads();
+          }}
+        />,
       )}
       {card(
         "staff",

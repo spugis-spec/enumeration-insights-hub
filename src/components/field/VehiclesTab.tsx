@@ -5,7 +5,8 @@ import { addRow, removeRow, updateRow } from "@/lib/field/db";
 import { fmtDate, useRefresh, type Model } from "@/lib/field/data";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Section, selectCls } from "./common";
+import { FeederName, Section, selectCls } from "./common";
+import { shortFeederName } from "@/lib/field/feederNames";
 import { useConfirm } from "./ConfirmDialog";
 
 const VSTATUS = ["available", "on duty", "breakdown", "maintenance", "unavailable"];
@@ -81,7 +82,7 @@ export function VehiclesTab({ m, isAdmin }: { m: Model; isAdmin: boolean }) {
                       <div className="flex gap-1">
                         <select className={selectCls + " flex-1 text-xs"} value={t.feeder_id ?? ""} onChange={(e) => upd(t.id, { feeder_id: e.target.value || null, staff: t.staff?.length ? t.staff : staffForFeeder(e.target.value) })}>
                           <option value="">— feeder —</option>
-                          {m.feeders.map((f) => <option key={f.feeder_id} value={f.feeder_id}>{f.feeder_name}</option>)}
+                          {m.feeders.map((f) => <option key={f.feeder_id} value={f.feeder_id} title={f.feeder_name}>{shortFeederName(f.feeder_name)}</option>)}
                         </select>
                         <Button size="icon" variant="ghost" onClick={() => ask({ title: "Remove this feeder drop?", danger: true, body: <p>{m.feederById.get(t.feeder_id ?? "")?.feeder_name ?? "This drop"}{t.destination ? ` · ${t.destination}` : ""} will be removed from the vehicle.</p>, confirmLabel: "Yes, remove", onConfirm: async () => { await removeRow("trips", t.id); refresh(); } })}><Trash2 className="h-4 w-4" /></Button>
                       </div>

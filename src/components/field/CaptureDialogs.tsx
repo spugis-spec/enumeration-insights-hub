@@ -9,6 +9,7 @@ import { downloadSheet } from "@/lib/field/dataTools";
 import type { CheckChoice } from "@/lib/field/captureRun";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { FeederName } from "./common";
 
 /* ---------- Which feeders and dates to check ---------- */
 export function CaptureScopeDialog({
@@ -56,7 +57,7 @@ export function CaptureScopeDialog({
               {inLookup.map((f) => (
                 <label key={f.feeder_id} className="flex cursor-pointer items-center gap-2 px-3 py-2 hover:bg-muted">
                   <input type="checkbox" checked={sel.has(f.feeder_id)} onChange={() => toggle(f.feeder_id)} />
-                  <span className="flex-1">{m.feederById.get(f.feeder_id)?.feeder_name ?? f.feeder_id} <span className="text-xs text-muted-foreground">({f.feeder_id})</span></span>
+                  <span className="flex-1"><FeederName name={m.feederById.get(f.feeder_id)?.feeder_name ?? f.feeder_id} /> <span className="text-xs text-muted-foreground">({f.feeder_id})</span></span>
                   {m.feederById.get(f.feeder_id)?.locked && <span className="rounded bg-warning/20 px-1 text-[10px] font-bold">LOCKED</span>}
                   <span className="text-xs text-muted-foreground">{f.rows.toLocaleString()} rows</span>
                 </label>

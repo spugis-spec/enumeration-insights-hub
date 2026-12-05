@@ -5,6 +5,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import type { Model } from "@/lib/field/data";
 import { buildDtExport, DT_EXPORT_GROUPS, type DtExportGroup } from "@/lib/field/dtExport";
 import { downloadSheet } from "@/lib/field/dataTools";
+import { FeederName } from "./common";
 
 /**
  * Admin-only export for one feeder: choose Completed, Ongoing, Not assigned or All DTs
@@ -33,7 +34,7 @@ export function DtExportDialog({ m, feederId, open, onOpenChange }: {
         <DialogHeader>
           <DialogTitle>Export DTs to Excel</DialogTitle>
           <p className="text-xs text-muted-foreground">
-            Feeder: <b>{feeder?.feeder_name}</b> ({feeder?.feeder_id}). Pick which DTs to include — the file lists each DT
+            Feeder: <b><FeederName name={feeder?.feeder_name} /></b> ({feeder?.feeder_id}). Pick which DTs to include — the file lists each DT
             with its status, who it is allocated to, who has worked on it and its coordinates.
           </p>
         </DialogHeader>

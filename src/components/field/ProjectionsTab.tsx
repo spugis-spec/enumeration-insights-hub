@@ -6,7 +6,8 @@ import { updateRow, safeId } from "@/lib/field/db";
 import { activeAllocs, feederStats, fmtDate, projectFeeder, statusLabel, useRefresh, type Model } from "@/lib/field/data";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Section, selectCls } from "./common";
+import { FeederName, Section, selectCls } from "./common";
+import { shortFeederName } from "@/lib/field/feederNames";
 import { SHARED_KEYS, useDailyTarget, useSharedNumber } from "@/lib/shared";
 
 function bars(doc: jsPDF, x: number, y: number, w: number, h: number, items: { label: string; value: number; color: [number, number, number] }[]) {
@@ -102,7 +103,7 @@ export function ProjectionsTab({ m, isAdmin }: { m: Model; isAdmin: boolean }) {
         <div className="flex flex-wrap gap-2">
           <select className={selectCls} value={fid} onChange={(e) => setFid(e.target.value)}>
             <option value="all">All feeders</option>
-            {m.feeders.map((f) => <option key={f.feeder_id} value={f.feeder_id}>{f.feeder_name}</option>)}
+            {m.feeders.map((f) => <option key={f.feeder_id} value={f.feeder_id} title={f.feeder_name}>{shortFeederName(f.feeder_name)}</option>)}
           </select>
           <Button onClick={allocationReport}>PDF: DT allocation report</Button>
           <Button variant="outline" onClick={projectionReport}>PDF: Completion projection</Button>
@@ -124,7 +125,7 @@ export function ProjectionsTab({ m, isAdmin }: { m: Model; isAdmin: boolean }) {
           const p = projectFeeder(m, f, opts);
           return (
             <div key={f.feeder_id} className="rounded-lg border bg-card p-4 shadow-sm">
-              <div className="font-display text-xl font-bold">{f.feeder_name}</div>
+              <div className="font-display text-xl font-bold"><FeederName name={f.feeder_name} /></div>
               <div className="mt-2 h-3 overflow-hidden rounded-full bg-muted"><div className="h-full bg-success" style={{ width: `${p.pct}%` }} /></div>
               <div className="mt-1 text-xs text-muted-foreground">{p.captured.toLocaleString()} / {p.est.toLocaleString()} points · {p.pct.toFixed(1)}%{p.bufferPct ? ` (base ${p.baseEst.toLocaleString()} ${p.bufferPct > 0 ? "+" : ""}${p.bufferPct}%)` : ""}</div>
               <div className="mt-3 grid grid-cols-2 gap-2 text-sm">
