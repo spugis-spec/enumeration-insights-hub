@@ -5466,8 +5466,8 @@
             const el = clone.querySelector('#' + id);
             if (el) el.remove();
         });
-        // Also remove any canvas elements that slipped through (except the Christmas fireworks canvas, which the export keeps)
-        clone.querySelectorAll('canvas:not(#ccXmasFw)').forEach(c => c.closest('[style*="background: white"]')?.remove() || c.remove());
+        // Also remove any canvas elements that slipped through (except the Christmas fireworks canvases, which the export keeps)
+        clone.querySelectorAll('canvas:not(#ccXmasFw):not(#ccNetFw)').forEach(c => c.closest('[style*="background: white"]')?.remove() || c.remove());
 
         // ── 3. Strip all admin-only / interactive controls ─────────────────
         // Remove elements with class admin-only, no-print, status-select dropdowns,
@@ -10524,6 +10524,12 @@ body.cc-mode[data-cc-theme="christmas-light"]{background-color:#e9f2ec!important
 /* ---- Christmas decorations: tree, lights, fireworks (self-contained, no external assets) ---- */
 #ccXmasFw{display:none;position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:0;opacity:.55}
 #dashboardCapture.cc-on[data-cc-theme="christmas"] #ccXmasFw,#dashboardCapture.cc-on[data-cc-theme="christmas-light"] #ccXmasFw{display:block}
+/* ---- Feeder-network fireworks (v14): the canvas sits BEHIND the network svg, so bursts can only ever show through the svg's empty corners — nodes and labels always paint on top. Shown only on the Christmas themes; taps pass straight through (pointer-events:none). The svg background is transparent on the Christmas themes so the bursts show through. ---- */
+#ccRoot .cc-net-wrap{position:relative;flex:1;display:flex;min-width:0;min-height:0}
+#ccNetFw{display:none;position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:0;border-radius:10px;opacity:.85}
+#dashboardCapture.cc-on[data-cc-theme="christmas"] #ccNetFw,#dashboardCapture.cc-on[data-cc-theme="christmas-light"] #ccNetFw{display:block}
+#ccRoot #ccNet{position:relative;z-index:1}
+#dashboardCapture[data-cc-theme="christmas"] #ccRoot #ccNet svg,#dashboardCapture[data-cc-theme="christmas-light"] #ccRoot #ccNet svg{background:transparent}
 .cc-xmas-lights{display:none;position:absolute;top:6px;left:12px;right:12px;z-index:1;pointer-events:none;justify-content:space-between}
 #dashboardCapture.cc-on[data-cc-theme="christmas"] .cc-xmas-lights,#dashboardCapture.cc-on[data-cc-theme="christmas-light"] .cc-xmas-lights{display:flex}
 .cc-xmas-lights .cc-bulb{width:9px;height:9px;border-radius:50%;background:#f87171;box-shadow:0 0 8px 2px #f8717188;animation:ccBulbGlow 1.6s ease-in-out infinite}
@@ -10927,7 +10933,7 @@ function ccRenderAll() {
   const seg = ['ALL', 'AEDC', 'BSS', 'NYSC'].map(g => `<button class="${g === ccG ? 'on' : ''}" onclick="ccSetG('${g}')">${g === 'ALL' ? 'All' : g}</button>`).join('');
   root.innerHTML = `<div class="seg no-print" style="margin-bottom:12px">${seg}</div><div class="kpis" id="ccKpis"></div>
 <div class="grid">
-<div class="card cc-fill"><h2>Feeder network · tap a node to filter <span id="ccHint" class="cc-hint"></span></h2><div id="ccNet"></div><div class="legend"><span>Node size = captures</span><span>Colours = feeders</span><span>Schematic layout, not to scale</span></div></div>
+<div class="card cc-fill"><h2>Feeder network · tap a node to filter <span id="ccHint" class="cc-hint"></span></h2><div class="cc-net-wrap"><div id="ccNet"></div><canvas id="ccNetFw" aria-hidden="true"></canvas></div><div class="legend"><span>Node size = captures</span><span>Colours = feeders</span><span>Schematic layout, not to scale</span></div></div>
 <div class="card cc-fill"><h2 id="ccLbT">Leaderboard</h2><div id="ccLb"></div></div>
 <div class="cc-grid" id="ccDetail" style="grid-column:1/-1"></div>
 <div class="card" style="grid-column:1/-1;--k:#a3e635"><h2>Staff performance breakdown · target ${ccTarget()}/day</h2><div class="tools"><input id="ccQ" placeholder="🔍 Search staff or feeder…" value="${ccE(ccQv)}" oninput="ccSetQ(this.value)"><span id="ccSf">${[['', 'All'], ['met', 'Met target'], ['below', 'Below'], ['off', 'Absent / Excused / Supervision / Special duty']].map(([k, l]) => `<button class="${k === ccST ? 'on' : ''}" onclick="ccSetST('${k}')">${l}</button>`).join(' ')}</span></div><div id="ccTbl"></div></div>
@@ -10937,6 +10943,10 @@ function ccRenderAll() {
 <div class="card" id="ccAl3c" style="grid-column:1/-1;--k:#fb923c"><h2>📣 Issue log reminder</h2><div id="ccAl3"></div></div>
 </div>`;
   ccSnapshot(); ccAlerts(); ccDraw();
+  /* v14: ccRenderAll rebuilds the network card (and its #ccNetFw canvas), so
+     re-apply the network fireworks here — otherwise the loop keeps drawing
+     on the detached canvas from the previous render. */
+  ccNetFwApply();
 }
 function ccSetG(g) { ccG = g; ccSel = null; ccRenderAll(); }
 function ccSetST(k) { ccST = k; ccRenderAll(); }
@@ -10999,6 +11009,45 @@ function ccXmasFwStart() {
   burst(); loop(); tick();
 }
 function ccXmasFwApply() { const on = ccTheme === 'christmas' || ccTheme === 'christmas-light'; ccXmasFwStop(); if (on) ccXmasFwStart(); }
+/* ---- Feeder-network fireworks (v14): same particle style as the main Christmas fireworks, but bursting ONLY in the corners and mid-edges of the #ccNet card (option B, as chosen), so the nodes and their labels in the middle are never covered. The canvas sits BEHIND the network svg (whose background is transparent on the Christmas themes), so nodes always paint on top; taps pass through because the canvas is pointer-events:none. ---- */
+let ccNetFwRAF = 0, ccNetFwTimer = 0, ccNetFwParts = [], ccNetFwCtx = null;
+function ccNetFwStop() {
+  if (ccNetFwRAF) { try { cancelAnimationFrame(ccNetFwRAF); } catch (e) {} ccNetFwRAF = 0; }
+  if (ccNetFwTimer) { clearTimeout(ccNetFwTimer); ccNetFwTimer = 0; }
+  ccNetFwParts = [];
+  const cv = document.getElementById('ccNetFw');
+  if (cv && ccNetFwCtx) { try { ccNetFwCtx.clearRect(0, 0, cv.width, cv.height); } catch (e) {} }
+}
+function ccNetFwStart() {
+  const cv = document.getElementById('ccNetFw'); if (!cv) return;
+  const wrap = cv.parentElement; if (!wrap) return;
+  let ctx = null; try { ctx = cv.getContext('2d'); } catch (e) { return; }
+  if (!ctx) return;
+  ccNetFwCtx = ctx;
+  /* When the card changes size, drop the old particles too: their coordinates
+     belong to the old bitmap and would otherwise pop up in the middle of the
+     new one (e.g. a burst at 95% of a 300px canvas lands mid-card at 630px). */
+  const resize = () => { const w = wrap.clientWidth || 0, h = wrap.clientHeight || 0; if (w && h && (cv.width !== w || cv.height !== h)) { cv.width = w; cv.height = h; ccNetFwParts = []; } };
+  resize();
+  const COLS = ['#ff5b5b', '#4ade80', '#fbbf24', '#60a5fa', '#f472b6', '#ffffff'];
+  const SPOTS = [[0.05, 0.07], [0.95, 0.07], [0.05, 0.93], [0.95, 0.93], [0.02, 0.5], [0.98, 0.5]];
+  const burst = () => {
+    resize();
+    const s = SPOTS[Math.floor(Math.random() * SPOTS.length)];
+    const x = cv.width * (s[0] + (Math.random() - 0.5) * 0.04), y = cv.height * (s[1] + (Math.random() - 0.5) * 0.04), c = COLS[Math.floor(Math.random() * COLS.length)];
+    for (let i = 0; i < 26; i++) { const a = Math.random() * Math.PI * 2, sp = 0.6 + Math.random() * 0.9; ccNetFwParts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 1, c }); }
+  };
+  const tick = () => {
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    ccNetFwParts = ccNetFwParts.filter(p => p.life > 0);
+    ccNetFwParts.forEach(p => { p.x += p.vx; p.y += p.vy; p.vy += 0.02; p.life -= 0.03; ctx.globalAlpha = Math.max(0, p.life) * 0.85; ctx.fillStyle = p.c; ctx.beginPath(); ctx.arc(p.x, p.y, 2.5, 0, 6.2832); ctx.fill(); });
+    ctx.globalAlpha = 1;
+    ccNetFwRAF = requestAnimationFrame(tick);
+  };
+  const loop = () => { burst(); ccNetFwTimer = setTimeout(loop, 900 + Math.random() * 1200); };
+  burst(); loop(); tick();
+}
+function ccNetFwApply() { const on = ccTheme === 'christmas' || ccTheme === 'christmas-light'; ccNetFwStop(); if (on) ccNetFwStart(); }
 function ccSetTheme(t) {
   if (!CC_THEMES[t]) t = 'dark'; ccTheme = t;
   try { if (!window.CC_EXPORT) localStorage.setItem('eih_cc_theme', t); } catch (e) {}
@@ -11006,6 +11055,7 @@ function ccSetTheme(t) {
   if (document.body.classList.contains('cc-mode')) document.body.setAttribute('data-cc-theme', t);
   const sel = document.getElementById('ccThemeSel'); if (sel) sel.value = t;
   ccXmasFwApply();
+  ccNetFwApply();
 }
 function ccApplyMode(on) {
   const el = document.getElementById('dashboardCapture'); if (!el) return;
@@ -11015,7 +11065,7 @@ function ccApplyMode(on) {
   if (!window.CC_EXPORT) document.body.classList.toggle('cc-mode', on);
   if (on && typeof ccRenderAll === 'function') ccRenderAll();
   if (!window.CC_EXPORT) document.body.classList.toggle('cc-mode', on);
-  if (on) ccSetTheme(ccTheme); else document.body.removeAttribute('data-cc-theme');
+  if (on) ccSetTheme(ccTheme); else { document.body.removeAttribute('data-cc-theme'); try { ccNetFwStop(); } catch (e) {} }
   const h = document.getElementById('dashboardDateHeader'); if (h && reportResults && reportResults.formattedDate) h.innerHTML = ccTitle();
 }
 (function ccInit() {

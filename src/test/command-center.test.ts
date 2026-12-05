@@ -399,8 +399,8 @@ describe("Command Center Christmas themes (v13)", () => {
     // The export embeds the whole ccScript, so the fireworks animate in the exported HTML too.
     expect(html).toContain("document.getElementById('ccScript').textContent");
     expect(html).toContain("<style>${exportCSS}${typeof CC_CSS==='string'?CC_CSS:''}</style>");
-    // The export builder strips chart canvases but keeps the fireworks canvas.
-    expect(html).toContain("clone.querySelectorAll('canvas:not(#ccXmasFw)')");
+    // The export builder strips chart canvases but keeps both fireworks canvases.
+    expect(html).toContain("clone.querySelectorAll('canvas:not(#ccXmasFw):not(#ccNetFw)')");
   });
 
   it("ccSetTheme applies a Christmas theme to the capture, the body and the picker, and falls back for unknown values", () => {
@@ -416,8 +416,12 @@ describe("Command Center Christmas themes (v13)", () => {
     const fwState = html.match(/let ccFwRAF = 0, ccFwTimer = 0, ccFwParts = \[\], ccFwCtx = null, ccFwResizeBound = false;/);
     if (!fwState) throw new Error("fireworks state not found in index.html");
     vm.runInContext(fwState[0], sb);
+    // ccSetTheme also applies the network fireworks (v14) — load their state + functions too.
+    const netFwState = html.match(/let ccNetFwRAF = 0, ccNetFwTimer = 0, ccNetFwParts = \[\], ccNetFwCtx = null;/);
+    if (!netFwState) throw new Error("network fireworks state not found in index.html");
+    vm.runInContext(netFwState[0], sb);
     vm.runInContext("let ccTheme = 'dark';", sb);
-    for (const name of ["ccXmasFwStop", "ccXmasFwStart", "ccXmasFwApply", "ccSetTheme"]) {
+    for (const name of ["ccXmasFwStop", "ccXmasFwStart", "ccXmasFwApply", "ccNetFwStop", "ccNetFwStart", "ccNetFwApply", "ccSetTheme"]) {
       vm.runInContext(extractFn(html, name), sb);
     }
     (sb as any).ccSetTheme("christmas");
@@ -427,6 +431,131 @@ describe("Command Center Christmas themes (v13)", () => {
     expect(document.getElementById("dashboardCapture")!.getAttribute("data-cc-theme")).toBe("christmas-light");
     (sb as any).ccSetTheme("nope");
     expect(document.getElementById("dashboardCapture")!.getAttribute("data-cc-theme")).toBe("dark");
+  });
+
+  it("v14: the network card carries its own corner-fireworks canvas in a wrapper, never inside #ccNet", () => {
+    // The canvas must be a sibling of #ccNet (inside .cc-net-wrap), so
+    // renderFeederNetwork's net.innerHTML = svg can never wipe it.
+    expect(ccScript).toContain('<div class="cc-net-wrap"><div id="ccNet"></div><canvas id="ccNetFw" aria-hidden="true"></canvas></div>');
+    const card = ccScript.indexOf("Feeder network · tap a node to filter");
+    const canvas = ccScript.indexOf('id="ccNetFw"');
+    expect(canvas).toBeGreaterThan(card);
+    expect(ccScript.indexOf('<div id="ccNet"></div>', card)).toBeLessThan(canvas);
+    // The wrapper is the canvas's parent, so it tracks the card's size.
+    expect(ccScript).toContain("const wrap = cv.parentElement");
+  });
+
+  it("v14: the network fireworks CSS shows the canvas only on Christmas themes, behind the svg, never blocking taps", () => {
+    expect(ccCss).toContain("#ccRoot .cc-net-wrap{position:relative;flex:1;display:flex;min-width:0;min-height:0}");
+    expect(ccCss).toContain('#ccNetFw{display:none;position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:0;');
+    expect(ccCss).toContain('#dashboardCapture.cc-on[data-cc-theme="christmas"] #ccNetFw');
+    expect(ccCss).toContain('#dashboardCapture.cc-on[data-cc-theme="christmas-light"] #ccNetFw{display:block}');
+    // The canvas is BEHIND the network svg, and the svg background goes
+    // transparent on the Christmas themes so bursts show through the empty
+    // corners — nodes and labels always paint on top.
+    expect(ccCss).toContain("#ccRoot #ccNet{position:relative;z-index:1}");
+    expect(ccCss).toContain('#dashboardCapture[data-cc-theme="christmas"] #ccRoot #ccNet svg');
+    expect(ccCss).toContain('#dashboardCapture[data-cc-theme="christmas-light"] #ccRoot #ccNet svg{background:transparent}');
+    // No such rule for the plain themes: Dark/Light/Ocean/Sunset stay clean.
+    expect(ccCss).not.toContain('#dashboardCapture[data-cc-theme="dark"] #ccRoot #ccNet svg');
+    expect(ccCss).not.toContain('#dashboardCapture[data-cc-theme="light"] #ccRoot #ccNet svg');
+  });
+
+  it("v14: the network fireworks loop bursts only in corners/edges, starts on Christmas, stops off it", () => {
+    expect(ccScript).toContain("function ccNetFwStart()");
+    expect(ccScript).toContain("function ccNetFwStop()");
+    expect(ccScript).toContain("function ccNetFwApply()");
+    // Corner + mid-edge spots only — nothing aimed at the middle.
+    expect(ccScript).toContain("const SPOTS = [[0.05, 0.07], [0.95, 0.07], [0.05, 0.93], [0.95, 0.93], [0.02, 0.5], [0.98, 0.5]]");
+    expect(ccScript).toContain("setTimeout(loop, 900 + Math.random() * 1200)");
+    expect(ccScript).toContain("requestAnimationFrame(tick)");
+    // Same festive colours as the main fireworks.
+    expect(ccScript).toContain("'#ff5b5b', '#4ade80', '#fbbf24', '#60a5fa', '#f472b6', '#ffffff'");
+    // ccSetTheme applies the network fireworks alongside the main ones…
+    const setTheme = extractFn(html, "ccSetTheme");
+    expect(setTheme).toContain("ccXmasFwApply();");
+    expect(setTheme).toContain("ccNetFwApply();");
+    // …and every ccRenderAll re-binds the loop to the freshly rendered
+    // canvas, so a re-render can never leave it drawing on a detached node.
+    expect(extractFn(html, "ccRenderAll")).toContain("ccNetFwApply();");
+    // …and leaving the Command Center pauses the network loop.
+    const applyMode = extractFn(html, "ccApplyMode");
+    expect(applyMode).toContain("ccNetFwStop()");
+    // The export keeps the network canvas, and the export embeds the whole
+    // ccScript, so the loop animates in the exported HTML too.
+    expect(html).toContain("clone.querySelectorAll('canvas:not(#ccXmasFw):not(#ccNetFw)')");
+    expect(html).toContain("document.getElementById('ccScript').textContent");
+  });
+
+  it("v14: the network loop really runs corner-only, and a node tap still reaches ccPick with the overlay present", () => {
+    document.body.innerHTML = '<div id="dashboardCapture" class="cc-on" data-cc-theme="dark">'
+      + '<div class="card cc-fill"><h2>Feeder network</h2><div class="cc-net-wrap">'
+      + '<div id="ccNet"><svg class="cc-svg"><g class="nd" data-f="132KV KATAMPE 1 TS_33KV JABI FDR" onclick="ccPick(this.dataset.f)"><circle r="20"></circle><text>JABI FDR</text></g></svg></div>'
+      + '<canvas id="ccNetFw" aria-hidden="true"></canvas></div></div></div>'
+      + '<select id="ccThemeSel"><option value="dark">Dark</option><option value="christmas">Christmas</option><option value="christmas-light">Christmas Light</option></select>';
+    // Apply the real CC_CSS so computed styles reflect the theme rules.
+    const style = document.createElement("style");
+    style.textContent = ccCss.slice(ccCss.indexOf("`") + 1);
+    document.head.appendChild(style);
+    const sb = makeSandbox({
+      window: { innerWidth: 1280, innerHeight: 800, addEventListener: () => {} },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      requestAnimationFrame: () => 1,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      cancelAnimationFrame: () => {},
+    });
+    vm.runInContext(html.match(/const CC_THEMES = \{[^}]*\};/)![0], sb);
+    vm.runInContext(html.match(/let ccFwRAF = 0, ccFwTimer = 0, ccFwParts = \[\], ccFwCtx = null, ccFwResizeBound = false;/)![0], sb);
+    vm.runInContext(html.match(/let ccNetFwRAF = 0, ccNetFwTimer = 0, ccNetFwParts = \[\], ccNetFwCtx = null;/)![0], sb);
+    vm.runInContext("let ccTheme = 'dark';", sb);
+    for (const name of ["ccXmasFwStop", "ccXmasFwStart", "ccXmasFwApply", "ccNetFwStop", "ccNetFwStart", "ccNetFwApply", "ccSetTheme", "ccApplyMode"]) {
+      vm.runInContext(extractFn(html, name), sb);
+    }
+    const cv = document.getElementById("ccNetFw") as HTMLCanvasElement;
+    const fakeCtx = { clearRect: () => {}, beginPath: () => {}, arc: () => {}, fill: () => {}, fillStyle: "", globalAlpha: 1 };
+    (cv as any).getContext = () => fakeCtx;
+    // `let` bindings in the vm context are lexical, not properties of the
+    // sandbox object — read them by evaluating the identifier.
+    const netParts = () => vm.runInContext("ccNetFwParts", sb) as any[];
+    const netRaf = () => vm.runInContext("ccNetFwRAF", sb) as number;
+    const cs = (el: Element) => getComputedStyle(el);
+    // Dark theme: no network fireworks at all.
+    expect(cs(cv).display).toBe("none");
+    expect(cs(cv).pointerEvents).toBe("none");
+    // Christmas theme: the canvas shows, and the loop starts.
+    (sb as any).ccSetTheme("christmas");
+    expect(document.getElementById("dashboardCapture")!.getAttribute("data-cc-theme")).toBe("christmas");
+    expect(cs(cv).display).toBe("block");
+    expect(cs(cv).pointerEvents).toBe("none");
+    expect(netParts().length).toBe(52); // two bursts: one at start, one from the first loop tick (same as the main fireworks)
+    // Every burst across many runs stays out of the middle of the card:
+    // no particle may sit inside the central 60% x 60% box.
+    const w = cv.width, h = cv.height;
+    const middle = netParts().some((p: any) => p.x > w * 0.2 && p.x < w * 0.8 && p.y > h * 0.2 && p.y < h * 0.8);
+    expect(middle).toBe(false);
+    const spots = new Set<string>();
+    for (let i = 0; i < 12; i++) {
+      (sb as any).ccNetFwStop();
+      (sb as any).ccNetFwStart();
+      expect(netParts().length).toBe(52); // two bursts: one at start, one from the first loop tick (same as the main fireworks)
+      const parts = netParts();
+      expect(parts.some((p: any) => p.x > w * 0.2 && p.x < w * 0.8 && p.y > h * 0.2 && p.y < h * 0.8)).toBe(false);
+      spots.add(`${Math.round(parts[0].x / w * 10)}:${Math.round(parts[0].y / h * 10)}`);
+    }
+    expect(spots.size).toBeGreaterThan(1); // bursts land in more than one corner/edge
+    // Leaving the Command Center pauses the loop and clears the canvas.
+    (sb as any).ccApplyMode(false);
+    expect(netParts().length).toBe(0);
+    expect(netRaf()).toBe(0);
+    // The node is still there, still clickable, still wired to ccPick —
+    // the overlay never sits between the tap and the node.
+    const node = document.querySelector('#ccNet .nd') as Element;
+    expect(node).not.toBeNull();
+    expect(node.getAttribute("onclick")).toContain("ccPick(this.dataset.f)");
+    expect(node.getAttribute("data-f")).toBe("132KV KATAMPE 1 TS_33KV JABI FDR");
+    expect((node as HTMLElement).textContent).toContain("JABI FDR");
+    document.head.removeChild(style);
   });
 });
 
