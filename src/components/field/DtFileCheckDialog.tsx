@@ -7,7 +7,8 @@ import { type CaptureRow } from "@/lib/field/captureEngine";
 import { type DT, type Model } from "@/lib/field/data";
 import { createFileCheckScan, mergeFileCheckScan, missingAssignedDts, scanFileCheckRows, type FileCheckScan } from "@/lib/field/fileCheck";
 import { localToday } from "@/lib/field/stale";
-import { selectCls } from "./common";
+import { FeederName, selectCls } from "./common";
+import { shortFeederName } from "@/lib/field/feederNames";
 import { cellText } from "./UploadsTab";
 
 const short = (d: string) => new Date(d + "T00:00:00").toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
@@ -188,7 +189,7 @@ export function DtFileCheckDialog({ m, feederId, open, onOpenChange, onComplete,
             <div className="text-xs font-bold uppercase tracking-wide text-muted-foreground">2 · Feeder to check</div>
             <select className={selectCls + " h-10 w-full"} value={feeder} disabled={working} onChange={(e) => { setFeeder(e.target.value); setPicked(new Set()); }}>
               {m.feeders.map((f) => (
-                <option key={f.feeder_id} value={f.feeder_id}>{f.feeder_name} ({f.feeder_id})</option>
+                <option key={f.feeder_id} value={f.feeder_id} title={f.feeder_name}>{shortFeederName(f.feeder_name)} ({f.feeder_id})</option>
               ))}
             </select>
           </div>
@@ -218,7 +219,7 @@ export function DtFileCheckDialog({ m, feederId, open, onOpenChange, onComplete,
         {scan && !working && dates.length > 0 && (
           <p className="text-sm">
             In <b>{fileName}</b>: <b>{scan.totalRows.toLocaleString()}</b> rows on the chosen date{dates.length === 1 ? "" : "s"} (<b>{dates.map(short).join(", ")}</b>), covering <b>{scan.dts.size}</b> DT{scan.dts.size === 1 ? "" : "s"}.
-            Of the <b>{ongoingCount}</b> ongoing DT{ongoingCount === 1 ? "" : "s"} on <b>{feederName}</b>, <b>{foundCount}</b> {foundCount === 1 ? "was" : "were"} found in the file on at least one chosen date (stays ongoing)
+            Of the <b>{ongoingCount}</b> ongoing DT{ongoingCount === 1 ? "" : "s"} on <b><FeederName name={feederName} /></b>, <b>{foundCount}</b> {foundCount === 1 ? "was" : "were"} found in the file on at least one chosen date (stays ongoing)
             and <b>{missing.length}</b> {missing.length === 1 ? "was" : "were"} not found on any chosen date (listed below). Only the ones you tick will be marked complete.
           </p>
         )}
@@ -276,7 +277,7 @@ export function DtFileCheckDialog({ m, feederId, open, onOpenChange, onComplete,
           </>
         )}
         {scan && !working && dates.length > 0 && scan.totalRows > 0 && scan.dts.size > 0 && !missing.length && (
-          <p className="rounded border bg-muted/50 p-3 text-sm">No ongoing DT on {feederName} is missing from the file on any of the chosen dates ({dates.map(short).join(", ")}) — either every one appears in the file, or the missing ones have just been completed.</p>
+          <p className="rounded border bg-muted/50 p-3 text-sm">No ongoing DT on <FeederName name={feederName} /> is missing from the file on any of the chosen dates ({dates.map(short).join(", ")}) — either every one appears in the file, or the missing ones have just been completed.</p>
         )}
       </DialogContent>
     </Dialog>

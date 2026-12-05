@@ -508,7 +508,7 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
       NC_PENDING_REMARK: nc.NOT_CONN_PENDING_REMARK,
     });
     sb.ccE = (v: unknown) => escapeHtmlFn(String(v == null ? "" : v));
-    loadPageFns(sb, ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccNcPending", "ccDirectIndirectLines", "ccCustFooterCell", "ccTable"]);
+    loadPageFns(sb, ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccNcPending", "ccDirectIndirectLines", "ccCustFooterCell", "shortFeederName", "ccTable"]);
     (sb as any).ccTable();
     const out = document.getElementById("ccTbl")!.innerHTML;
     // The sub-heading is stacked: "Not" over "Connected".

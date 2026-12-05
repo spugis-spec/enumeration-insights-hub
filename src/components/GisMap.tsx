@@ -3,6 +3,7 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { convexHull, ASSET_LABELS, type GisPoint } from "@/lib/gis";
 import { dtNameOf, type DtNames } from "@/lib/dtNames";
+import { shortFeederName } from "@/lib/field/feederNames";
 import type { DtMapMarker } from "@/lib/dtCoords";
 
 const COLORS: Record<string, string> = {
@@ -75,7 +76,7 @@ export default function GisMap({ points, showBoundaries, dtNames = {}, dtMarkers
           `<div style="font-family:inherit;min-width:180px">
             <strong>${ASSET_LABELS[p.type]}</strong><br/>
             <b>Enumerator:</b> ${esc(p.user || "—")}<br/>
-            <b>Feeder:</b> ${esc(p.feeder || "—")}<br/>
+            <b>Feeder:</b> <span title="${esc(p.feeder || "—")}">${esc(shortFeederName(p.feeder || "—"))}</span><br/>
             <b>DT Name:</b> ${esc(dtNameOf(p.dtId, dtNames) || p.dtId || "—")}<br/>
             <b>Building Code:</b> ${esc(p.building || "—")}<br/>
             <b>Date:</b> ${esc(p.date || "—")}<br/>
@@ -100,7 +101,7 @@ export default function GisMap({ points, showBoundaries, dtNames = {}, dtMarkers
             <strong>Unassigned DT</strong><br/>
             <b>DT Name:</b> ${esc(d.dtName || "—")}<br/>
             <b>DT ID:</b> ${esc(d.dtId)}<br/>
-            <b>Feeder:</b> ${esc(d.feederName || "—")}<br/>
+            <b>Feeder:</b> <span title="${esc(d.feederName || "—")}">${esc(shortFeederName(d.feederName || "—"))}</span><br/>
             <b>Location:</b> ${d.lat.toFixed(6)}, ${d.lng.toFixed(6)}
           </div>`,
         )

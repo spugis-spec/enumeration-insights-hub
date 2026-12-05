@@ -8,7 +8,8 @@ import type { Model } from "@/lib/field/data";
 import { addMany, patchMany } from "@/lib/field/db";
 import { auth } from "@/lib/field/firebase";
 import { localToday } from "@/lib/field/stale";
-import { selectCls } from "./common";
+import { FeederName, selectCls } from "./common";
+import { shortFeederName } from "@/lib/field/feederNames";
 import { cellText } from "./UploadsTab";
 
 const tick = () => new Promise<void>((r) => setTimeout(r, 0));
@@ -263,7 +264,7 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
               <div className="text-xs font-bold uppercase tracking-wide text-muted-foreground">2 · Feeder to check</div>
               <select className={selectCls + " h-10 w-full"} value={feeder} disabled={working} onChange={(e) => { setFeeder(e.target.value); setPicked(new Set()); setConfirming(false); }}>
                 {m.feeders.map((f) => (
-                  <option key={f.feeder_id} value={f.feeder_id}>{f.feeder_name} ({f.feeder_id})</option>
+                  <option key={f.feeder_id} value={f.feeder_id} title={f.feeder_name}>{shortFeederName(f.feeder_name)} ({f.feeder_id})</option>
                 ))}
               </select>
             </div>
@@ -273,7 +274,7 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
             {result && !working && rows && (
               <p className="text-sm">
                 <b>{rows.length.toLocaleString()}</b> rows read from <b>{fileName}</b>; <b>{acc!.size.toLocaleString()}</b> DT{acc!.size === 1 ? "" : "s"} appear in the file.
-                On <b>{feederName}</b>: <b>{result.totalOnFeeder}</b> DT{result.totalOnFeeder === 1 ? "" : "s"} in total, <b>{result.appearedOnFeeder}</b> appeared, of which <b>{matches.length}</b> {matches.length === 1 ? "is" : "are"} still unassigned (listed below)
+                On <b><FeederName name={feederName} /></b>: <b>{result.totalOnFeeder}</b> DT{result.totalOnFeeder === 1 ? "" : "s"} in total, <b>{result.appearedOnFeeder}</b> appeared, of which <b>{matches.length}</b> {matches.length === 1 ? "is" : "are"} still unassigned (listed below)
                 and <b>{result.appearedOnFeeder - matches.length}</b> already assigned or completed.
                 <b> {missing.length}</b> {missing.length === 1 ? "is" : "are"} not in the file at all
                 ({missingByStatus.unassigned} unassigned, {missingByStatus.assigned} assigned, {missingByStatus.completed} completed
@@ -356,7 +357,7 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
                   <Button variant="outline" className="h-9" onClick={downloadMissingCsv}>⬇ Download CSV</Button>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  Every DT on {feederName} whose DT ID never appears in this file, by its live status:
+                  Every DT on <FeederName name={feederName} /> whose DT ID never appears in this file, by its live status:
                   <b> {missingByStatus.unassigned} unassigned, {missingByStatus.assigned} assigned, {missingByStatus.completed} completed</b>.
                   Reference only — nothing here changes any DT&apos;s status. Assigned and Completed DTs stay as they are, and an
                   unassigned DT that <i>does</i> appear in the file is in the list above, ready to assign — never here.
@@ -381,10 +382,10 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
               </div>
             )}
             {showMissing && !working && !missing.length && (
-              <p className="rounded border bg-muted/50 p-3 text-sm">Every DT on {feederName} appears in this file — nothing is missing.</p>
+              <p className="rounded border bg-muted/50 p-3 text-sm">Every DT on <FeederName name={feederName} /> appears in this file — nothing is missing.</p>
             )}
             {result && !working && acc && acc.size > 0 && !matches.length && (
-              <p className="rounded border bg-muted/50 p-3 text-sm">No DT that appears in the file is still unassigned on {feederName} — everything that appeared is already assigned or completed there.</p>
+              <p className="rounded border bg-muted/50 p-3 text-sm">No DT that appears in the file is still unassigned on <FeederName name={feederName} /> — everything that appeared is already assigned or completed there.</p>
             )}
           </div>
         )}

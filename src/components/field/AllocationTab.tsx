@@ -11,7 +11,8 @@ import { activeAllocs, DT_STATUSES, feederStats, fmtDate, isPrivateDt, openDtsBy
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
-import { Section, Stat, selectCls } from "./common";
+import { FeederName, Section, Stat, selectCls } from "./common";
+import { shortFeederName } from "@/lib/field/feederNames";
 import { useConfirm } from "./ConfirmDialog";
 import { DtCheckDialog } from "./DtCheckDialog";
 import { DtFileCheckDialog } from "./DtFileCheckDialog";
@@ -398,7 +399,7 @@ export function AllocationTab({ m, isAdmin = false }: { m: Model; isAdmin?: bool
             {o.map((x) => (
               <li key={x.dt_id} className="flex items-center gap-1 border-b px-2 py-1 last:border-0">
                 <button type="button" className="flex-1 text-left hover:underline" onClick={() => goToDt(x)}>
-                  {x.dt_name || x.dt_id} <span className="text-muted-foreground">· {m.feederById.get(x.feeder_id)?.feeder_name ?? x.feeder_id}</span>
+                  {x.dt_name || x.dt_id} <span className="text-muted-foreground">· <FeederName name={m.feederById.get(x.feeder_id)?.feeder_name ?? x.feeder_id} /></span>
                 </button>
                 <button type="button" title="Mark completed" className="rounded border px-1.5 py-0.5 font-bold text-success hover:bg-success/10"
                   onClick={() => ask({ title: "Mark as completed?", body: <p><b>{x.dt_name || x.dt_id}</b> will be marked completed and its allocation closed.</p>, confirmLabel: "Yes, mark completed", onConfirm: () => completeAlloc(x) })}>✓</button>
@@ -427,10 +428,10 @@ export function AllocationTab({ m, isAdmin = false }: { m: Model; isAdmin?: bool
               <div className="flex flex-wrap gap-2">
                 <Input className="h-11 w-full sm:w-56" placeholder="Search feeder name or ID" value={fq} onChange={(e) => searchFeeder(e.target.value)} />
                 <select className={selectCls + " h-11 w-full font-bold sm:w-auto sm:min-w-72"} value={feederId} onChange={(e) => pickFeeder(e.target.value)}>
-              {!feederMatches.some((f) => f.feeder_id === feederId) && feeder && <option value={feederId}>{feeder.feeder_name} ({feeder.feeder_id})</option>}
+              {!feederMatches.some((f) => f.feeder_id === feederId) && feeder && <option value={feederId} title={feeder.feeder_name}>{shortFeederName(feeder.feeder_name)} ({feeder.feeder_id})</option>}
               {feederMatches.map((f) => {
                 const s = feederStats(m, f.feeder_id);
-                return <option key={f.feeder_id} value={f.feeder_id}>{def?.feederId === f.feeder_id ? "📌 " : ""}{f.locked ? "🔒 " : ""}{f.feeder_name} ({f.feeder_id}) · {s.unassigned} not assigned</option>;
+                return <option key={f.feeder_id} value={f.feeder_id} title={f.feeder_name}>{def?.feederId === f.feeder_id ? "📌 " : ""}{f.locked ? "🔒 " : ""}{shortFeederName(f.feeder_name)} ({f.feeder_id}) · {s.unassigned} not assigned</option>;
               })}
             </select>
                 {fq.trim() && <span className="self-center text-xs text-muted-foreground">{feederMatches.length} feeder{feederMatches.length === 1 ? "" : "s"} match</span>}
@@ -439,11 +440,11 @@ export function AllocationTab({ m, isAdmin = false }: { m: Model; isAdmin?: bool
                 <Button type="button" variant={isDefault ? "default" : "outline"} className="h-11" onClick={isDefault ? clearDefault : saveDefault}>
                   {isDefault ? "📌 Default saved · tap to clear" : "📌 Keep this feeder + filter as my default"}
                 </Button>
-                {def && !isDefault && <span className="text-xs text-muted-foreground">Opens on: {m.feederById.get(def.feederId)?.feeder_name ?? def.feederId}</span>}
+                {def && !isDefault && <span className="text-xs text-muted-foreground">Opens on: <FeederName name={m.feederById.get(def.feederId)?.feeder_name ?? def.feederId} /></span>}
               </div>
               {defaultMissing && (
                 <p className="rounded-md bg-warning/15 p-2 text-xs font-bold">
-                  ⚠ Your default feeder ({m.feederById.get(defaultMissing.feederId)?.feeder_name ?? defaultMissing.feederId}) is not in the current list — pick another feeder above, then use “📌 Keep this feeder + filter as my default” to save it as the new default.
+                  ⚠ Your default feeder (<FeederName name={m.feederById.get(defaultMissing.feederId)?.feeder_name ?? defaultMissing.feederId} />) is not in the current list — pick another feeder above, then use “📌 Keep this feeder + filter as my default” to save it as the new default.
                 </p>
               )}
             </div>
@@ -588,7 +589,7 @@ export function AllocationTab({ m, isAdmin = false }: { m: Model; isAdmin?: bool
 
       <aside className="order-first grid grid-cols-2 gap-3 self-start xl:order-none xl:sticky xl:top-4 xl:block xl:space-y-3 [&>*:first-child]:col-span-2">
         <div className="rounded-lg bg-sidebar p-4 text-sidebar-foreground">
-          <div className="text-xs uppercase tracking-wider text-sidebar-foreground/70">{feeder?.feeder_name}</div>
+          <div className="text-xs uppercase tracking-wider text-sidebar-foreground/70"><FeederName name={feeder?.feeder_name} /></div>
           <div className="mt-2 grid grid-cols-2 gap-3 text-center">
             <div><div className="font-display text-5xl font-extrabold text-success">{stats.assigned}</div><div className="text-xs font-bold uppercase">Assigned</div><div className="text-[11px] font-semibold opacity-80">(Ongoing)</div></div>
             <div><div className="font-display text-5xl font-extrabold text-destructive">{stats.unassigned}</div><div className="text-xs font-bold uppercase">Not assigned</div></div>

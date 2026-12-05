@@ -9,7 +9,7 @@ import { removeMany, safeId, upsertMany } from "@/lib/field/db";
 import { auth } from "@/lib/field/firebase";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Section, selectCls, Stat } from "./common";
+import { FeederName, Section, selectCls, Stat } from "./common";
 
 type View = "wrong" | "staff" | "resolved";
 type Item = { key: string; username: string; reason: string };
@@ -199,8 +199,8 @@ export function AlertsTab({ m, goTo }: { m: Model; goTo?: (tab: string) => void 
                         <tr key={a.key} className="border-t bg-destructive/5 align-top">
                           <td className="p-2"><input type="checkbox" checked={sel.has(a.key)} onChange={() => toggle(a.key)} /></td>
                           <td className="p-2 font-bold">{a.enumerator?.full_name || a.username}<div className="text-xs font-normal text-muted-foreground">@{a.username}{a.enumerator?.supervisor ? ` · ${a.enumerator.supervisor}` : ""}</div></td>
-                          <td className="text-xs">{mine.length ? mine.slice(0, 3).map((d) => <div key={d.dt_id}>{d.dt_name || d.dt_id} <span className="text-muted-foreground">· {m.feederById.get(d.feeder_id)?.feeder_name ?? d.feeder_id}</span></div>) : <span className="text-muted-foreground">no open DT</span>}</td>
-                          <td>{a.dt?.dt_name ?? "?"}<div className="text-xs text-muted-foreground">{a.dt_id}{a.dt ? ` · ${m.feederById.get(a.dt.feeder_id)?.feeder_name ?? a.dt.feeder_id}` : ""}</div></td>
+                          <td className="text-xs">{mine.length ? mine.slice(0, 3).map((d) => <div key={d.dt_id}>{d.dt_name || d.dt_id} <span className="text-muted-foreground">· <FeederName name={m.feederById.get(d.feeder_id)?.feeder_name ?? d.feeder_id} /></span></div>) : <span className="text-muted-foreground">no open DT</span>}</td>
+                          <td>{a.dt?.dt_name ?? "?"}<div className="text-xs text-muted-foreground">{a.dt_id}{a.dt ? <> · <FeederName name={m.feederById.get(a.dt.feeder_id)?.feeder_name ?? a.dt.feeder_id} /></> : ""}</div></td>
                           <td className="font-semibold text-destructive">{a.reason}{holders(a) && <div className="text-xs font-normal text-muted-foreground">DT holder: {holders(a)}</div>}</td>
                           <td className="font-bold">{a.count}</td>
                           <td className="text-xs">{range(a)}</td>
