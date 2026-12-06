@@ -134,6 +134,17 @@ export function GisCloudSection({
   const [testingLogin, setTestingLogin] = useState(false);
   /** Which job (if any) a single-job retry is running for right now. */
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
+  /** Which job (if any) a single-job Download is running for right now. */
+  const [downloadingJobId, setDownloadingJobId] = useState<string | null>(null);
+  /** True while any single-job action (Download or Retry) is in flight —
+   * the global `running` covers most of it, but there is a short gap
+   * before executeJobs sets it, so the per-job buttons check this too. */
+  const singleJobRunning = retryingJobId !== null || downloadingJobId !== null;
+  /** v15: which jobs are ticked to run — all ticked by default, so Run
+   * selected with everything ticked behaves exactly like Run all. The
+   * selection is for this session only and does not persist. */
+  const [selectedJobIds, setSelectedJobIds] = useState<Set<string>>(() => new Set(loadGisCloudJobs().map((j) => j.id)));
+  const selectedJobs = jobs.filter((j) => selectedJobIds.has(j.id));
   /** A "Retry all failed" sequence is running (jobs retried one by one). */
   const [retryingAll, setRetryingAll] = useState(false);
   /** Collapsed by default — the section is long; remembered per browser. */
@@ -147,6 +158,16 @@ export function GisCloudSection({
   const [run, setRun] = useState<GisCloudRun | null>(null);
   const [logLines, setLogLines] = useState<string[]>([]);
   const [attached, setAttached] = useState<GisCloudStoredFile[]>([]);
+  /** v15: files that downloaded fine but could not be sent to the Merge
+   * Feeders tool even after retries — the zip itself is safe in the
+   * runner downloads folder. Each row gets a "Retry send" button instead
+   * of being silently dropped (2026-12-06 3:16 PM run: the first fetch
+   * failed once with "Failed to fetch" and only 4 of 5 files reached
+   * the tool, while the summary still claimed all of them were in). */
+  type UnsentGisCloudFile = { filename: string; project: string; layer: string; format: string; error: string };
+  const [unsentFiles, setUnsentFiles] = useState<UnsentGisCloudFile[]>([]);
+  /** Filenames whose "Retry send" is in flight right now. */
+  const [retryingSend, setRetryingSend] = useState<Set<string>>(new Set());
   /** Download All progress: folder is picked once, then every zip is saved there. */
   const [downloadAllState, setDownloadAllState] = useState<{
     status: "idle" | "picking" | "saving" | "done" | "error";
@@ -168,8 +189,18 @@ export function GisCloudSection({
     });
   };
   const patchJobs = (next: GisCloudJob[]) => {
+    // Only jobs that are genuinely new to the list (an id the previous
+    // list did not have) are ticked by default — a job the user unticked
+    // stays unticked when another job is added or edited.
+    const prevIds = new Set(jobs.map((j) => j.id));
     setJobs(next);
     saveGisCloudJobs(next);
+    setSelectedJobIds((prev) => {
+      const ids = new Set(next.map((j) => j.id));
+      const out = new Set([...prev].filter((id) => ids.has(id)));
+      for (const j of next) if (!prevIds.has(j.id)) out.add(j.id);
+      return out;
+    });
   };
 
   const appendLog = (msg: string) =>
@@ -369,7 +400,7 @@ export function GisCloudSection({
 
   /** Mock run done entirely in the browser — no runner, no credentials needed. */
   const runMockInBrowser = useCallback(
-    async (jobsToRun: GisCloudJob[], opts?: { retry?: boolean }) => {
+    async (jobsToRun: GisCloudJob[], opts?: { retry?: boolean; action?: "retry" | "download" }) => {
       const runId = uid();
       const results: GisCloudJobResult[] = jobsToRun.map((j) => ({
         jobId: j.id,
@@ -437,14 +468,59 @@ export function GisCloudSection({
       }
       setRun((prev) => (prev ? { ...prev, state: "done", finishedAt: new Date().toISOString() } : prev));
       if (opts?.retry) {
-        appendLog("Mock retry finished — retried files are in the Merge Feeders tool and in Upload history. Open the Merge Feeders tool below, run the merge, then attach the merged files to Data Upload.");
-        toast.success("Mock retry finished — sample files sent to the Merge Feeders tool.");
+        if (opts?.action === "download") {
+          appendLog("Download finished — the file is in the Merge Feeders tool and in Upload history. Open the Merge Feeders tool below, run the merge, then attach the merged files to Data Upload.");
+          toast.success("Download finished — sample file sent to the Merge Feeders tool.");
+        } else {
+          appendLog("Mock retry finished — retried files are in the Merge Feeders tool and in Upload history. Open the Merge Feeders tool below, run the merge, then attach the merged files to Data Upload.");
+          toast.success("Mock retry finished — sample files sent to the Merge Feeders tool.");
+        }
       } else {
         appendLog("Mock run finished — files are in the Merge Feeders tool and in Upload history. Open the Merge Feeders tool below, run the merge, then attach the merged files to Data Upload.");
         toast.success("Mock run finished — sample files sent to the Merge Feeders tool.");
       }
     },
     [attachFile],
+  );
+
+  /**
+   * Fetch one downloaded file from the runner and hand it to the Merge
+   * Feeders tool — up to 3 attempts, a few seconds apart. The runner
+   * sometimes drops the first fetch right after a big download ("Failed
+   * to fetch"), and one failure used to silently lose the file. Returns
+   * null on success, or the last error when all attempts fail. A file
+   * that gets through also drops out of the unsent list, if it was there.
+   */
+  const sendDownloadedFile = useCallback(
+    async (job: GisCloudJobResult, src: GisCloudJob): Promise<string | null> => {
+      if (!job.filename) return "no filename";
+      let lastError = "";
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const fileRes = await fetchWithTimeout(
+            `${config.runnerUrl.replace(/\/$/, "")}/api/giscloud/downloads/${encodeURIComponent(job.filename)}`,
+            {},
+            30_000,
+          );
+          if (!fileRes.ok) throw new Error(`runner returned ${fileRes.status}`);
+          // The runner file is a .zip — unzip it to get the CSV text
+          // for the Dashboard boxes, and keep the zip bytes for Download.
+          const zipBlob = await fileRes.blob();
+          const text = await extractCsvFromZip(zipBlob);
+          await attachFile(src, job.filename, text, zipBlob);
+          setUnsentFiles((prev) => prev.filter((u) => u.filename !== job.filename));
+          return null;
+        } catch (e) {
+          lastError = e instanceof Error ? e.message : String(e);
+          if (attempt < 3) {
+            appendLog(`[${job.project} / ${job.layer}] could not fetch ${job.filename} (${lastError}) — retrying (${attempt}/3)…`);
+            await new Promise((r) => setTimeout(r, 3000));
+          }
+        }
+      }
+      return lastError;
+    },
+    [attachFile, config.runnerUrl],
   );
 
   /**
@@ -456,7 +532,7 @@ export function GisCloudSection({
    * fails again stays failed and retryable.
    */
   const pollRun = useCallback(
-    (runId: string, opts?: { retry?: boolean }): Promise<GisCloudRun | null> => {
+    (runId: string, opts?: { retry?: boolean; action?: "retry" | "download" }): Promise<GisCloudRun | null> => {
       return new Promise((resolve) => {
         if (pollRef.current != null) window.clearInterval(pollRef.current);
         // How many of the retry run's log lines have been appended already
@@ -482,6 +558,10 @@ export function GisCloudSection({
                 // The run is over but the retried jobs never finished —
                 // leave them failed (with a reason) so they can be
                 // retried again, instead of stuck mid-flight.
+                const stoppedMsg =
+                  opts?.action === "download"
+                    ? "Runner stopped responding — try the download again."
+                    : "Runner stopped responding — try the retry again.";
                 setRun((prev) =>
                   prev
                     ? {
@@ -489,14 +569,19 @@ export function GisCloudSection({
                         state: "done",
                         jobs: prev.jobs.map((r) =>
                           r.status === "queued" || r.status === "logging-in" || r.status === "opening-project" || r.status === "finding-layer" || r.status === "exporting" || r.status === "downloading"
-                            ? { ...r, status: "failed", error: "Runner stopped responding — try the retry again." }
+                            ? { ...r, status: "failed", error: stoppedMsg }
                             : r,
                         ),
                       }
                     : prev,
                 );
-                appendLog("Retry stopped — the runner stopped responding. Start the runner and retry the failed jobs again.");
-                toast.error("Retry stopped — the runner stopped responding.");
+                if (opts?.action === "download") {
+                  appendLog("Download stopped — the runner stopped responding. Start the runner and try the download again.");
+                  toast.error("Download stopped — the runner stopped responding.");
+                } else {
+                  appendLog("Retry stopped — the runner stopped responding. Start the runner and retry the failed jobs again.");
+                  toast.error("Retry stopped — the runner stopped responding.");
+                }
                 resolve(null);
               }
               return;
@@ -512,7 +597,11 @@ export function GisCloudSection({
                       jobs: mergeGisCloudJobResults(prev.jobs, data.jobs),
                       files: [...prev.files, ...data.files.filter((f) => !prev.files.some((p) => p.filename === f.filename))],
                     }
-                  : prev,
+                  : // v15: a single-job Download can be the first action on
+                    // a fresh section — there is no run on screen yet, so
+                    // the polled run becomes the run on screen instead of
+                    // being dropped. (A retry always has a run already.)
+                    { ...data, state: "running" },
               );
               const newLines = data.log.slice(appendedLogLines);
               appendedLogLines = data.log.length;
@@ -532,30 +621,43 @@ export function GisCloudSection({
                 resolve(data);
                 return;
               }
-              // Attach every downloaded file (fetch it from the runner, then log it).
+              // Attach every downloaded file (fetch it from the runner,
+              // then hand it to the Merge Feeders tool). A fetch that
+              // fails is retried, and a file that still cannot be sent
+              // stays listed below with a "Retry send" button — it is
+              // never silently dropped, and the summary below counts
+              // only the files that actually got into the tool.
               let attachedCount = 0;
-              for (const job of data.jobs) {
-                if (job.status !== "downloaded" || !job.filename) continue;
-                try {
-                  const fileRes = await fetchWithTimeout(
-                    `${config.runnerUrl.replace(/\/$/, "")}/api/giscloud/downloads/${encodeURIComponent(job.filename)}`,
-                    {},
-                    30_000,
-                  );
-                  if (!fileRes.ok) throw new Error(`runner returned ${fileRes.status}`);
-                  // The runner file is a .zip — unzip it to get the CSV text
-                  // for the Dashboard boxes, and keep the zip bytes for Download.
-                  const zipBlob = await fileRes.blob();
-                  const text = await extractCsvFromZip(zipBlob);
-                  const src = jobs.find((j) => j.id === job.jobId) ?? { project: job.project, layer: job.layer, format: job.format as GisCloudFormat, outputFolder: "", id: job.jobId };
-                  await attachFile(src, job.filename, text, zipBlob);
+              const downloadedJobs = data.jobs.filter((j) => j.status === "downloaded" && j.filename);
+              const failedSends: { filename: string; project: string; layer: string; format: string; error: string }[] = [];
+              for (const job of downloadedJobs) {
+                const src = jobs.find((j) => j.id === job.jobId) ?? { project: job.project, layer: job.layer, format: job.format as GisCloudFormat, outputFolder: "", id: job.jobId };
+                const error = await sendDownloadedFile(job, src);
+                if (error) {
+                  failedSends.push({ filename: job.filename!, project: job.project, layer: job.layer, format: job.format, error });
+                  appendLog(`[${job.project} / ${job.layer}] could not attach ${job.filename}: ${error} (after 3 attempts — the zip is safe in the runner downloads folder).`);
+                } else {
                   attachedCount++;
-                } catch (e) {
-                  appendLog(`[${job.project} / ${job.layer}] could not attach ${job.filename}: ${e instanceof Error ? e.message : String(e)}`);
                 }
+              }
+              if (failedSends.length) {
+                setUnsentFiles((prev) => [
+                  ...prev.filter((u) => !failedSends.some((f) => f.filename === u.filename)),
+                  ...failedSends,
+                ]);
               }
               if (attachedCount) {
                 toast.success(`Sent ${attachedCount} GISCloud file(s) to the Merge Feeders tool.`);
+              }
+              if (failedSends.length) {
+                const names = failedSends.map((f) => f.filename).join(", ");
+                toast.error(
+                  `${attachedCount} of ${downloadedJobs.length} file(s) sent to the Merge Feeders tool — ${names} could not be sent. Press Retry send beside it below.`,
+                );
+                appendLog(
+                  `${attachedCount} of ${downloadedJobs.length} downloaded file(s) are in the Merge Feeders tool — ${names} could not be sent, press Retry send beside it in the list below.`,
+                );
+              } else if (attachedCount) {
                 appendLog(`All ${attachedCount} downloaded file(s) are in the Merge Feeders tool — open it below, run the merge, then attach the merged files to the Data Upload boxes.`);
               }
               if (opts?.retry) {
@@ -570,7 +672,10 @@ export function GisCloudSection({
                   return next;
                 });
                 const stillFailed = data.jobs.filter((j) => j.status === "failed");
-                if (stillFailed.length) toast.error(`Retry finished — ${stillFailed.length} job(s) still failing. See the run log.`);
+                if (opts?.action === "download") {
+                  if (stillFailed.length) toast.error("Download finished — that job failed. See the run log.");
+                  else if (data.jobs.length) toast.success(`Download finished — ${data.jobs[0]!.layer} downloaded.`);
+                } else if (stillFailed.length) toast.error(`Retry finished — ${stillFailed.length} job(s) still failing. See the run log.`);
                 else if (data.jobs.length) toast.success("Retry finished — the failed job(s) downloaded.");
               } else if (data.jobs.some((j) => j.status === "failed")) {
                 toast.error("GISCloud run finished with failures — see the run log.");
@@ -583,7 +688,7 @@ export function GisCloudSection({
         }, 1000);
       });
     },
-    [attachFile, config.runnerUrl, jobs],
+    [attachFile, config.runnerUrl, jobs, sendDownloadedFile],
   );
 
   /**
@@ -594,7 +699,7 @@ export function GisCloudSection({
    * starting a new one. No new runner endpoint: POST /api/giscloud/run
    * already accepts any subset of jobs.
    */
-  const executeJobs = async (jobsToRun: GisCloudJob[], opts: { retry: boolean; testLoginOnly?: boolean }): Promise<void> => {
+  const executeJobs = async (jobsToRun: GisCloudJob[], opts: { retry: boolean; testLoginOnly?: boolean; action?: "retry" | "download" }): Promise<void> => {
     const testLoginOnly = opts.testLoginOnly ?? false;
     // Check the runner FIRST and use the returned result (v1 read the
     // `runnerOnline` state here, which was still the old render's value).
@@ -605,7 +710,7 @@ export function GisCloudSection({
       if (!online) {
         setRunning(true);
         try {
-          await runMockInBrowser(jobsToRun, { retry: opts.retry });
+          await runMockInBrowser(jobsToRun, { retry: opts.retry, action: opts.action });
         } finally {
           setRunning(false);
         }
@@ -626,7 +731,9 @@ export function GisCloudSection({
       testLoginOnly
         ? "Testing login only — no projects will be opened."
         : opts.retry
-          ? `Retrying ${jobsToRun.length} job(s) (${config.mockMode ? "mock" : "live"} mode, one at a time).`
+          ? opts.action === "download"
+            ? `Downloading 1 job (${config.mockMode ? "mock" : "live"} mode) — one job only.`
+            : `Retrying ${jobsToRun.length} job(s) (${config.mockMode ? "mock" : "live"} mode, one at a time).`
           : `Starting GISCloud run (${config.mockMode ? "mock" : "live"} mode, ${jobsToRun.length} job(s), one at a time).`,
     );
     try {
@@ -659,7 +766,7 @@ export function GisCloudSection({
         const inProgressId = data.inProgressRunId ?? data.runId;
         if (inProgressId) {
           appendLog(`Following the run already in progress (${inProgressId})…`);
-          await pollRun(inProgressId, { retry: opts.retry });
+          await pollRun(inProgressId, { retry: opts.retry, action: opts.action });
         } else {
           setRunning(false);
           setTestingLogin(false);
@@ -671,7 +778,7 @@ export function GisCloudSection({
         throw new Error(data.error ?? `Runner returned ${res.status}.`);
       }
       const { runId } = (await res.json()) as { runId: string };
-      await pollRun(runId, { retry: opts.retry });
+      await pollRun(runId, { retry: opts.retry, action: opts.action });
     } catch (e) {
       setRunning(false);
       setTestingLogin(false);
@@ -688,12 +795,17 @@ export function GisCloudSection({
     }
   };
 
-  const startRun = async (testLoginOnly: boolean) => {
+  /**
+   * Run a fresh run (log and run on screen are cleared first) for the
+   * given jobs — all of them for "Run automation", only the ticked ones
+   * for "Run selected" (v15).
+   */
+  const startRun = async (testLoginOnly: boolean, jobsToRun: GisCloudJob[] = jobs) => {
     // v11: never start a second run from this tab while one is running —
     // the runner also refuses it (409), but the buttons are disabled here
     // first so the user is never left wondering why nothing happened.
     if (running) return;
-    const jobErrors = testLoginOnly ? [] : validateJobs(jobs);
+    const jobErrors = testLoginOnly ? [] : validateJobs(jobsToRun);
     if (jobErrors.length) {
       jobErrors.forEach((e) => toast.error(e));
       return;
@@ -707,7 +819,79 @@ export function GisCloudSection({
 
     setLogLines([]);
     setRun(null);
-    await executeJobs(jobs, { retry: false, testLoginOnly });
+    await executeJobs(jobsToRun, { retry: false, testLoginOnly });
+  };
+
+  /**
+   * Run only the ticked jobs, through the same fresh-run path as Run
+   * automation — the run on screen holds just the ticked jobs, and the
+   * unticked ones are left exactly as they were.
+   */
+  const runSelected = async () => {
+    if (running || !selectedJobs.length) return;
+    await startRun(false, selectedJobs);
+  };
+
+  /**
+   * Re-send one file that downloaded fine but never reached the Merge
+   * Feeders tool — same fetch-with-retries path as the run's own attach
+   * step. The zip is still in the runner downloads folder, so this
+   * never re-runs the GISCloud export.
+   */
+  const retrySendToMergeTool = async (entry: { filename: string; project: string; layer: string; format: string }) => {
+    if (running || retryingSend.has(entry.filename)) return;
+    setRetryingSend((prev) => new Set(prev).add(entry.filename));
+    appendLog(`Retrying send of ${entry.filename} to the Merge Feeders tool…`);
+    try {
+      const src =
+        jobs.find((j) => j.project === entry.project && j.layer === entry.layer) ??
+        ({ project: entry.project, layer: entry.layer, format: entry.format as GisCloudFormat, outputFolder: "", id: "" } as GisCloudJob);
+      const error = await sendDownloadedFile(
+        { jobId: src.id, project: entry.project, layer: entry.layer, format: entry.format, status: "downloaded", filename: entry.filename },
+        src,
+      );
+      if (error) {
+        setUnsentFiles((prev) => prev.map((u) => (u.filename === entry.filename ? { ...u, error } : u)));
+        appendLog(`[${entry.project} / ${entry.layer}] still could not send ${entry.filename}: ${error} — the zip is safe in the runner downloads folder.`);
+        toast.error(`Still could not send ${entry.filename} — it is safe in the runner downloads folder.`);
+      } else {
+        appendLog(`${entry.filename} is in the Merge Feeders tool now.`);
+        toast.success(`${entry.filename} sent to the Merge Feeders tool.`);
+      }
+    } finally {
+      setRetryingSend((prev) => {
+        const next = new Set(prev);
+        next.delete(entry.filename);
+        return next;
+      });
+    }
+  };
+
+  /**
+   * Download one job only, right now, through the same run path — the
+   * runner opens the project and exports just that layer. The result
+   * updates in place (a new run row when there is no run on screen yet,
+   * merged into the run already there otherwise); the other jobs' results
+   * are untouched. A job that fails stays failed and can be retried.
+   */
+  const downloadJob = async (job: GisCloudJob) => {
+    if (running || singleJobRunning) return;
+    const jobErrors = validateJobs([job]);
+    if (jobErrors.length) {
+      jobErrors.forEach((e) => toast.error(e));
+      return;
+    }
+    if (!config.mockMode && (!config.email.trim() || !password)) {
+      toast.error("Enter your GISCloud email and password (or turn on Mock mode to test without them).");
+      return;
+    }
+    setDownloadingJobId(job.id);
+    appendLog(`Downloading ${job.project} / ${job.layer} — one job only.`);
+    try {
+      await executeJobs([job], { retry: true, action: "download" });
+    } finally {
+      setDownloadingJobId(null);
+    }
   };
 
   /**
@@ -717,7 +901,7 @@ export function GisCloudSection({
    * be retried again. Returns once the retry finishes.
    */
   const retryJob = async (job: GisCloudJob) => {
-    if (running) return;
+    if (running || singleJobRunning) return;
     const jobErrors = validateJobs([job]);
     if (jobErrors.length) {
       jobErrors.forEach((e) => toast.error(e));
@@ -1034,10 +1218,15 @@ export function GisCloudSection({
       </div>
 
       <h3 className="mb-2 mt-5 font-display text-sm font-bold uppercase tracking-wide">Jobs</h3>
+      <p className="mb-2 text-xs text-muted-foreground">
+        Tick the jobs to run with <b>Run selected</b>, or press <b>Download</b> beside one job to run just that
+        job — all jobs are ticked by default, so Run selected with everything ticked runs them all.
+      </p>
       <div className="overflow-x-auto">
         <table className="w-full text-sm">
           <thead className="text-left text-xs uppercase text-muted-foreground">
             <tr>
+              <th className="p-2" aria-label="Tick to include in Run selected" />
               <th className="p-2">Project (exact name)</th>
               <th className="p-2">Layer (exact name)</th>
               <th className="p-2">File type</th>
@@ -1049,6 +1238,24 @@ export function GisCloudSection({
           <tbody>
             {jobs.map((job) => (
               <tr key={job.id} className="border-t align-top">
+                <td className="p-1 pt-3">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4"
+                    checked={selectedJobIds.has(job.id)}
+                    disabled={running}
+                    onChange={() =>
+                      setSelectedJobIds((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(job.id)) next.delete(job.id);
+                        else next.add(job.id);
+                        return next;
+                      })
+                    }
+                    aria-label={`Run ${job.project} / ${job.layer}`}
+                    title="Tick to include this job in Run selected"
+                  />
+                </td>
                 <td className="p-1">
                   <Input
                     value={job.project}
@@ -1107,16 +1314,28 @@ export function GisCloudSection({
                   />
                 </td>
                 <td className="p-1 text-right">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="text-destructive"
-                    disabled={running || jobs.length <= 1}
-                    onClick={() => patchJobs(jobs.filter((j) => j.id !== job.id))}
-                    aria-label={`Remove job ${job.project || job.id}`}
-                  >
-                    <Trash2 />
-                  </Button>
+                  <span className="inline-flex items-center gap-1">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={running || singleJobRunning}
+                      onClick={() => void downloadJob(job)}
+                      aria-label={`Download ${job.project} / ${job.layer}`}
+                      title="Run the automation for this one job only"
+                    >
+                      {downloadingJobId === job.id ? <Loader2 className="animate-spin" /> : <Download />} Download
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-destructive"
+                      disabled={running || jobs.length <= 1}
+                      onClick={() => patchJobs(jobs.filter((j) => j.id !== job.id))}
+                      aria-label={`Remove job ${job.project || job.id}`}
+                    >
+                      <Trash2 />
+                    </Button>
+                  </span>
                 </td>
               </tr>
             ))}
@@ -1133,6 +1352,25 @@ export function GisCloudSection({
         <Button disabled={running} onClick={() => void startRun(false)}>
           {running ? <Loader2 className="animate-spin" /> : <Play />} Run automation ({jobs.length} job{jobs.length === 1 ? "" : "s"})
         </Button>
+        <Button variant="outline" disabled={running || selectedJobs.length === 0} onClick={() => void runSelected()}>
+          {running ? <Loader2 className="animate-spin" /> : <Play />} Run selected ({selectedJobs.length})
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={running || selectedJobs.length === jobs.length}
+          onClick={() => setSelectedJobIds(new Set(jobs.map((j) => j.id)))}
+        >
+          Select all
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={running || selectedJobs.length === 0}
+          onClick={() => setSelectedJobIds(new Set())}
+        >
+          Clear
+        </Button>
         <Button variant="outline" disabled={running || config.mockMode} onClick={() => void startRun(true)}>
           {testingLogin ? <Loader2 className="animate-spin" /> : "Test login only"}
         </Button>
@@ -1143,7 +1381,7 @@ export function GisCloudSection({
       </div>
       {running && (
         <p className="mt-2 text-xs font-bold text-accent">
-          Run in progress… Run, Retry and Test login are disabled until it finishes. The two project tabs export side
+          Run in progress… Run, Run selected, Download, Retry and Test login are disabled until it finishes. The two project tabs export side
           by side, and downloads save in the background while the next layer in the same project is exported — a big
           file no longer blocks the rest.
         </p>
@@ -1227,7 +1465,7 @@ export function GisCloudSection({
         </div>
       )}
 
-      {attached.length > 0 && (
+      {(attached.length > 0 || unsentFiles.length > 0) && (
         <div className="mt-4">
           <h3 className="mb-2 font-display text-sm font-bold uppercase tracking-wide">
             GISCloud downloads attached to Data Uploads
@@ -1328,6 +1566,25 @@ export function GisCloudSection({
                   }}
                 >
                   <Trash2 />
+                </Button>
+              </li>
+            ))}
+            {unsentFiles.map((u) => (
+              <li key={`unsent-${u.filename}`} className="flex flex-wrap items-center gap-2 border-t py-1">
+                <span className="font-bold">{u.filename}</span>
+                <span className="text-muted-foreground">
+                  {u.project} / {u.layer} · {u.format} · downloaded, but not sent to the Merge Feeders tool
+                </span>
+                <span className="text-destructive">Not sent — {u.error}</span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={running || retryingSend.has(u.filename)}
+                  onClick={() => void retrySendToMergeTool(u)}
+                  aria-label={`Retry send ${u.filename} to Merge Feeders`}
+                  title="The zip is safe in the runner downloads folder — this only re-sends it, it never re-runs the export"
+                >
+                  {retryingSend.has(u.filename) ? <Loader2 className="animate-spin" /> : <RefreshCw />} Retry send
                 </Button>
               </li>
             ))}

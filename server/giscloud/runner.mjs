@@ -30,6 +30,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readCsvTextFromZip } from "./zipRows.mjs";
+import { createZip } from "./zipWrite.mjs";
 import {
   isDownloadStepVisible,
   isExportDialogOpen,
@@ -41,8 +42,9 @@ import {
 
 /** Runner version, stamped in every run log and in GET /health — so the
  * next log proves which code actually ran. v12: two project tabs in
- * parallel, click-ahead pickup. Bump this on every runner change. */
-const RUNNER_VERSION = "v12";
+ * parallel, click-ahead pickup. v15: zip read/write without jszip.
+ * Bump this on every runner change. */
+const RUNNER_VERSION = "v15";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.GIS_PORT ?? 8787);
@@ -128,11 +130,11 @@ async function countRowsForFile(filePath, job, filename, run) {
   }
   return null;
 }
+/** v15: mock zips are written with Node built-ins only (zipWrite.mjs) —
+ * the old JSZip import failed on machines whose node_modules never got
+ * jszip (added to package.json in v4), which broke the row-count read. */
 async function makeMockZip(csvText, innerName) {
-  const { default: JSZip } = await import("jszip");
-  const zip = new JSZip();
-  zip.file(innerName, csvText);
-  return zip.generateAsync({ type: "nodebuffer" });
+  return createZip([{ name: innerName, data: csvText }]);
 }
 const safeFolder = (folder) =>
   String(folder ?? "")
