@@ -309,6 +309,353 @@ describe("GisCloudSection retry (v8)", () => {
   }, 30_000);
 });
 
+describe("GisCloudSection per-job download and Run selected (v15)", () => {
+  type RunJob = { jobId: string; project: string; layer: string; format: string; status: string; error?: string; filename?: string };
+
+  /** Same fake runner as the retry tests: /health answers, POST /run
+   * starts a run, each run polls "running" once before its planned result. */
+  function installRunnerStub(plans: Array<(jobs: { id: string; project: string; layer: string; format: string }[]) => RunJob[]>) {
+    const posts: { jobs: { id: string }[] }[] = [];
+    const runJobs = new Map<string, RunJob[]>();
+    const pollCounts = new Map<string, number>();
+    let n = 0;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u.endsWith("/health")) return { ok: true, status: 200, json: async () => ({ playwright: true }) };
+      if (u.endsWith("/api/giscloud/run") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { jobs: { id: string; project: string; layer: string; format: string }[] };
+        posts.push(body);
+        const runId = `run-${++n}`;
+        const plan = plans[Math.min(posts.length - 1, plans.length - 1)]!;
+        runJobs.set(runId, plan(body.jobs));
+        return { ok: true, status: 202, json: async () => ({ runId }) };
+      }
+      const m = u.match(/\/api\/giscloud\/runs\/([\w-]+)$/);
+      if (m) {
+        const runId = m[1]!;
+        const count = (pollCounts.get(runId) ?? 0) + 1;
+        pollCounts.set(runId, count);
+        const jobs = runJobs.get(runId) ?? [];
+        const base = { id: runId, mode: "live", testLoginOnly: false, startedAt: new Date().toISOString(), files: [], log: [] };
+        if (count === 1) {
+          return { ok: true, status: 200, json: async () => ({ ...base, state: "running", jobs: jobs.map((j) => ({ ...j, status: "queued" })) }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...base,
+            state: "done",
+            finishedAt: new Date().toISOString(),
+            jobs,
+            files: jobs.filter((j) => j.status === "downloaded").map((j) => ({ filename: j.filename, size: 100, rows: 1 })),
+          }),
+        };
+      }
+      if (u.includes("/api/giscloud/downloads/")) {
+        return { ok: true, status: 200, blob: async () => makeMockZip("A,B\n1,2\n", "x.csv") };
+      }
+      throw new Error(`unexpected fetch ${u}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return { posts };
+  }
+
+  /** Live mode (mock off) with credentials, so runs go through the runner stub. */
+  function renderLive() {
+    renderSection();
+    fireEvent.click(screen.getByLabelText(/Mock \/ Dry-run mode/));
+    fireEvent.change(screen.getByPlaceholderText("you@example.com"), { target: { value: "test@example.com" } });
+    fireEvent.change(screen.getByPlaceholderText("Your GISCloud password"), { target: { value: "secret" } });
+  }
+
+  const downloaded = (j: { id: string; project: string; layer: string; format: string }): RunJob => ({
+    jobId: j.id,
+    project: j.project,
+    layer: j.layer,
+    format: j.format,
+    status: "downloaded",
+    filename: `${j.layer.toLowerCase().replace(/[^a-z0-9]+/g, "_")}-csv-20261129-1531.zip`,
+  });
+
+  const logText = () => document.querySelector("pre")?.textContent ?? "";
+
+  it("every job row has a Download button and all jobs are ticked by default", () => {
+    renderSection();
+    expect(screen.getAllByRole("button", { name: /^Download AEDC / })).toHaveLength(5);
+    expect(screen.getByRole("button", { name: "Run selected (5)" })).toBeTruthy();
+    // All five checkboxes start ticked.
+    expect(screen.getAllByRole("checkbox", { name: /^Run AEDC / }).map((c) => (c as HTMLInputElement).checked)).toEqual([
+      true, true, true, true, true,
+    ]);
+  });
+
+  it("Download beside one job runs only that job and leaves the other four untouched", async () => {
+    const { posts } = installRunnerStub([(jobs) => jobs.map(downloaded)]);
+    try {
+      renderLive();
+      fireEvent.click(screen.getByRole("button", { name: "Download AEDC Customer Enumeration Map / Issue Log" }));
+
+      // Exactly one job posted to the runner — the Issue Log job.
+      await waitFor(() => expect(posts).toHaveLength(1), { timeout: 10_000 });
+      expect(posts[0]!.jobs).toHaveLength(1);
+      const issueLogId = posts[0]!.jobs[0]!.id;
+      expect(issueLogId).toBeTruthy();
+
+      // The run on screen holds just that one job, downloaded; the other
+      // four jobs never got a run row.
+      await waitFor(() => expect(screen.getAllByText("Downloaded")).toHaveLength(1), { timeout: 10_000 });
+      expect(screen.getByText("AEDC Customer Enumeration Map / Issue Log")).toBeTruthy();
+      expect(logText()).toMatch(/Downloading AEDC Customer Enumeration Map \/ Issue Log — one job only/);
+      // Wait for the attach to land first — the "Download finished" toast
+      // fires after the attach loop, so asserting it earlier is a race.
+      // Waiting here also keeps async work from leaking into the next test.
+      await waitFor(() => expect(dataTools.logUpload).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      await waitFor(
+        () => {
+          const toastCalls = (toast.success as unknown as { mock: { calls: unknown[][] } }).mock.calls.map((c) => String(c[0]));
+          expect(toastCalls).toContain("Download finished — Issue Log downloaded.");
+        },
+        { timeout: 10_000 },
+      );
+      // The other jobs are still in the table, untouched, still ticked.
+      expect(screen.getAllByPlaceholderText("Issue Log")).toHaveLength(5);
+      expect(screen.getByRole("button", { name: "Run selected (5)" })).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }, 30_000);
+
+  it("Download buttons are disabled while a run is in progress and enabled again after", async () => {
+    const { posts } = installRunnerStub([(jobs) => jobs.map(downloaded)]);
+    try {
+      renderLive();
+      const other = () =>
+        screen.getByRole("button", { name: "Download AEDC Feeder Asset Registration / Distribution Substation" }) as HTMLButtonElement;
+      fireEvent.click(screen.getByRole("button", { name: "Download AEDC Customer Enumeration Map / Issue Log" }));
+      // While the single-job run is in flight, no other Download can start.
+      await waitFor(() => expect(other().disabled).toBe(true), { timeout: 10_000 });
+      expect(posts).toHaveLength(1);
+      // …and once it finishes, the buttons come back.
+      await waitFor(() => expect(screen.getAllByText("Downloaded")).toHaveLength(1), { timeout: 10_000 });
+      await waitFor(() => expect(other().disabled).toBe(false), { timeout: 10_000 });
+      // Wait for the attach to land, so no async work leaks into the next test.
+      await waitFor(() => expect(dataTools.logUpload).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }, 30_000);
+
+  it("Run selected runs only the ticked jobs; unticked jobs are untouched", async () => {
+    const { posts } = installRunnerStub([(jobs) => jobs.map(downloaded)]);
+    try {
+      renderLive();
+      // Untick the first three jobs, leaving LT Pole and Issue Log ticked.
+      fireEvent.click(screen.getByRole("checkbox", { name: "Run AEDC Feeder Asset Registration / Distribution Substation" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "Run AEDC Feeder Asset Registration / HT Pole" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "Run AEDC Customer Enumeration Map / customer_enumeration" }));
+      expect(screen.getByRole("button", { name: "Run selected (2)" })).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: "Run selected (2)" }));
+      await waitFor(() => expect(posts).toHaveLength(1), { timeout: 10_000 });
+      expect(posts[0]!.jobs).toHaveLength(2);
+      // The run on screen holds just the two ticked jobs.
+      await waitFor(() => expect(screen.getAllByText("Downloaded")).toHaveLength(2), { timeout: 10_000 });
+      // Wait for both attaches to land, so no async work leaks into the next test.
+      await waitFor(() => expect(dataTools.logUpload).toHaveBeenCalledTimes(2), { timeout: 10_000 });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }, 30_000);
+
+  it("Run selected is disabled with nothing ticked; Select all and Clear update the count", () => {
+    renderSection();
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect((screen.getByRole("button", { name: "Run selected (0)" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Clear" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    expect(screen.getByRole("button", { name: "Run selected (5)" })).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Run selected (5)" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("a new job added to the list is ticked by default", () => {
+    renderSection();
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.getByRole("button", { name: "Run selected (0)" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Add job/ }));
+    // The new (blank) job is ticked, the five cleared ones stay unticked.
+    expect(screen.getByRole("button", { name: "Run selected (1)" })).toBeTruthy();
+  });
+
+  it("a single-job Download in mock mode sends its file to the Merge Feeders tool, never straight to an upload box", async () => {
+    const iframe = document.createElement("iframe");
+    iframe.id = "dashboard-iframe";
+    document.body.appendChild(iframe);
+    const postMessage = vi.spyOn(iframe.contentWindow!, "postMessage").mockImplementation(() => {});
+    try {
+      renderSection({ onUploadsChanged: () => {}, dashboardIframeId: "dashboard-iframe" });
+      fireEvent.click(screen.getByRole("button", { name: "Download AEDC Customer Enumeration Map / Issue Log" }));
+
+      await waitFor(
+        () => expect(postMessage.mock.calls.filter((c) => (c[0] as { type?: string }).type === "giscloud-merge-file")).toHaveLength(1),
+        { timeout: 15_000 },
+      );
+      const types = postMessage.mock.calls.map((c) => (c[0] as { type?: string }).type);
+      expect(types).not.toContain("giscloud-file");
+      expect(dataTools.logUpload).toHaveBeenCalledTimes(1);
+      expect(screen.getAllByText("Downloaded")).toHaveLength(1);
+      expect(logText()).toMatch(/Download finished — the file is in the Merge Feeders tool/);
+    } finally {
+      postMessage.mockRestore();
+      iframe.remove();
+    }
+  }, 20_000);
+});
+
+describe("GisCloudSection attach retry (v15 — 2026-12-06 3:16 PM run, 4 of 5 reached the tool)", () => {
+  type RunJob = { jobId: string; project: string; layer: string; format: string; status: string; error?: string; filename?: string };
+
+  /**
+   * Fake runner where the downloads fetch can be made to fail: failDownloads
+   * maps a filename fragment to how many attempts to fail before it works
+   * (Infinity = never). Everything else behaves like the retry tests' stub.
+   */
+  function installFlakyRunner(failDownloads: Map<string, number>) {
+    const posts: { jobs: { id: string }[] }[] = [];
+    const runJobs = new Map<string, RunJob[]>();
+    const pollCounts = new Map<string, number>();
+    const downloadAttempts = new Map<string, number>();
+    let n = 0;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u.endsWith("/health")) return { ok: true, status: 200, json: async () => ({ playwright: true }) };
+      if (u.endsWith("/api/giscloud/run") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { jobs: { id: string; project: string; layer: string; format: string }[] };
+        posts.push(body);
+        const runId = `run-${++n}`;
+        runJobs.set(
+          runId,
+          body.jobs.map((j) => ({
+            jobId: j.id,
+            project: j.project,
+            layer: j.layer,
+            format: j.format,
+            status: "downloaded",
+            filename: `${j.layer.toLowerCase().replace(/[^a-z0-9]+/g, "_")}-csv-20261129-1531.zip`,
+          })),
+        );
+        return { ok: true, status: 202, json: async () => ({ runId }) };
+      }
+      const m = u.match(/\/api\/giscloud\/runs\/([\w-]+)$/);
+      if (m) {
+        const runId = m[1]!;
+        const count = (pollCounts.get(runId) ?? 0) + 1;
+        pollCounts.set(runId, count);
+        const jobs = runJobs.get(runId) ?? [];
+        const base = { id: runId, mode: "live", testLoginOnly: false, startedAt: new Date().toISOString(), files: [], log: [] };
+        if (count === 1) {
+          return { ok: true, status: 200, json: async () => ({ ...base, state: "running", jobs: jobs.map((j) => ({ ...j, status: "queued" })) }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...base,
+            state: "done",
+            finishedAt: new Date().toISOString(),
+            jobs,
+            files: jobs.map((j) => ({ filename: j.filename, size: 100, rows: 1 })),
+          }),
+        };
+      }
+      if (u.includes("/api/giscloud/downloads/")) {
+        const filename = decodeURIComponent(u.split("/api/giscloud/downloads/")[1]!);
+        const attempts = (downloadAttempts.get(filename) ?? 0) + 1;
+        downloadAttempts.set(filename, attempts);
+        for (const [fragment, failCount] of failDownloads) {
+          if (filename.includes(fragment) && attempts <= failCount) throw new Error("Failed to fetch");
+        }
+        return { ok: true, status: 200, blob: async () => makeMockZip("A,B\n1,2\n", "x.csv") };
+      }
+      throw new Error(`unexpected fetch ${u}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return { posts, downloadAttempts };
+  }
+
+  function renderLiveWithIframe() {
+    const iframe = document.createElement("iframe");
+    iframe.id = "dashboard-iframe";
+    document.body.appendChild(iframe);
+    const postMessage = vi.spyOn(iframe.contentWindow!, "postMessage").mockImplementation(() => {});
+    render(<GisCloudSection onUploadsChanged={() => {}} dashboardIframeId="dashboard-iframe" />);
+    fireEvent.click(screen.getByRole("button", { name: "Expand GISCloud automation" }));
+    fireEvent.click(screen.getByLabelText(/Mock \/ Dry-run mode/));
+    fireEvent.change(screen.getByPlaceholderText("you@example.com"), { target: { value: "test@example.com" } });
+    fireEvent.change(screen.getByPlaceholderText("Your GISCloud password"), { target: { value: "secret" } });
+    return { iframe, postMessage };
+  }
+
+  const logText = () => document.querySelector("pre")?.textContent ?? "";
+  const mergePosts = (postMessage: ReturnType<typeof vi.spyOn>) =>
+    postMessage.mock.calls.filter((c) => (c[0] as { type?: string }).type === "giscloud-merge-file");
+
+  it("a first fetch that fails once succeeds on retry and the file reaches the tool", async () => {
+    const failDownloads = new Map([["distribution_substation", 1]]);
+    installFlakyRunner(failDownloads);
+    const { iframe, postMessage } = renderLiveWithIframe();
+    try {
+      fireEvent.click(screen.getByRole("button", { name: /Run automation \(5 jobs\)/ }));
+      await waitFor(() => expect(mergePosts(postMessage)).toHaveLength(5), { timeout: 20_000 });
+      await waitFor(() => expect(dataTools.logUpload).toHaveBeenCalledTimes(5), { timeout: 20_000 });
+      expect(logText()).toMatch(/could not fetch distribution_substation-csv-20261129-1531\.zip \(Failed to fetch\) — retrying \(1\/3\)/);
+      expect(logText()).toMatch(/All 5 downloaded file\(s\) are in the Merge Feeders tool/);
+      expect(screen.queryByRole("button", { name: /Retry send .* to Merge Feeders/ })).toBeNull();
+    } finally {
+      postMessage.mockRestore();
+      iframe.remove();
+      vi.unstubAllGlobals();
+    }
+  }, 30_000);
+
+  it("a persistently failing fetch leaves the file listed with Retry send and names it in the summary — and Retry send delivers it", async () => {
+    const failDownloads = new Map([["distribution_substation", Number.POSITIVE_INFINITY]]);
+    installFlakyRunner(failDownloads);
+    const { iframe, postMessage } = renderLiveWithIframe();
+    try {
+      fireEvent.click(screen.getByRole("button", { name: /Run automation \(5 jobs\)/ }));
+      // The other four files reach the tool; the first one does not.
+      await waitFor(() => expect(mergePosts(postMessage)).toHaveLength(4), { timeout: 20_000 });
+      await waitFor(() => expect(dataTools.logUpload).toHaveBeenCalledTimes(4), { timeout: 20_000 });
+      // The summary says what actually happened and names the missing file.
+      await waitFor(
+        () =>
+          expect(logText()).toMatch(
+            /4 of 5 downloaded file\(s\) are in the Merge Feeders tool — distribution_substation-csv-20261129-1531\.zip could not be sent, press Retry send beside it/,
+          ),
+        { timeout: 20_000 },
+      );
+      expect(logText()).not.toMatch(/All 5 downloaded file\(s\) are in the Merge Feeders tool/);
+      const retryBtn = screen.getByRole("button", {
+        name: "Retry send distribution_substation-csv-20261129-1531.zip to Merge Feeders",
+      });
+      expect(screen.getByText(/Not sent — Failed to fetch/)).toBeTruthy();
+
+      // The runner is reachable again — Retry send delivers the file without re-running the export.
+      failDownloads.set("distribution_substation", 0);
+      fireEvent.click(retryBtn);
+      await waitFor(() => expect(mergePosts(postMessage)).toHaveLength(5), { timeout: 20_000 });
+      await waitFor(() => expect(dataTools.logUpload).toHaveBeenCalledTimes(5), { timeout: 20_000 });
+      expect(screen.queryByRole("button", { name: /Retry send .* to Merge Feeders/ })).toBeNull();
+      expect(logText()).toMatch(/distribution_substation-csv-20261129-1531\.zip is in the Merge Feeders tool now/);
+    } finally {
+      postMessage.mockRestore();
+      iframe.remove();
+      vi.unstubAllGlobals();
+    }
+  }, 40_000);
+});
+
 describe("GisCloudSection merge-first routing (v12)", () => {
   it("mock run sends downloaded files to the Merge Feeders tool, never straight to an upload box", async () => {
     const iframe = document.createElement("iframe");

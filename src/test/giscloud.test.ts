@@ -535,7 +535,10 @@ describe("row-count read + runner version stamp (v12 — 2026-12-03 18:51 log)",
     expect(runner).toContain("readCsvTextFromZip");
   });
   it("stamps the runner version in the run log, in /health, and at startup", () => {
-    expect(runner).toContain('const RUNNER_VERSION = "v12"');
+    // v15: the runner changed (zip read/write without jszip), so the
+    // stamp moves to v15 — the UI shows it next to "Runner online", so
+    // a stale runner process is visible at a glance.
+    expect(runner).toContain('const RUNNER_VERSION = "v15"');
     expect(runner).toContain("GISCloud runner ${RUNNER_VERSION} — Run started");
     expect(runner).toContain("version: RUNNER_VERSION");
     expect(runner).toContain("GISCloud runner ${RUNNER_VERSION} listening");
