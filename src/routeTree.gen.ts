@@ -16,6 +16,7 @@ import { Route as FieldRouteImport } from './routes/field'
 import { Route as FieldSignInRouteImport } from './routes/field-sign-in'
 import { Route as MapRouteImport } from './routes/map'
 import { Route as ProjectionsRouteImport } from './routes/projections'
+import { Route as UndergroundAnalyzerRouteImport } from './routes/underground-analyzer'
 import { Route as WeeklyReportRouteImport } from './routes/weekly-report'
 
 const IndexRoute = IndexRouteImport.update({
@@ -53,6 +54,11 @@ const ProjectionsRoute = ProjectionsRouteImport.update({
   path: '/projections',
   getParentRoute: () => rootRouteImport,
 } as any)
+const UndergroundAnalyzerRoute = UndergroundAnalyzerRouteImport.update({
+  id: '/underground-analyzer',
+  path: '/underground-analyzer',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const WeeklyReportRoute = WeeklyReportRouteImport.update({
   id: '/weekly-report',
   path: '/weekly-report',
@@ -67,6 +73,7 @@ export interface FileRoutesByFullPath {
   '/field-sign-in': typeof FieldSignInRoute
   '/map': typeof MapRoute
   '/projections': typeof ProjectionsRoute
+  '/underground-analyzer': typeof UndergroundAnalyzerRoute
   '/weekly-report': typeof WeeklyReportRoute
 }
 export interface FileRoutesByTo {
@@ -77,6 +84,7 @@ export interface FileRoutesByTo {
   '/field-sign-in': typeof FieldSignInRoute
   '/map': typeof MapRoute
   '/projections': typeof ProjectionsRoute
+  '/underground-analyzer': typeof UndergroundAnalyzerRoute
   '/weekly-report': typeof WeeklyReportRoute
 }
 export interface FileRoutesById {
@@ -88,6 +96,7 @@ export interface FileRoutesById {
   '/field-sign-in': typeof FieldSignInRoute
   '/map': typeof MapRoute
   '/projections': typeof ProjectionsRoute
+  '/underground-analyzer': typeof UndergroundAnalyzerRoute
   '/weekly-report': typeof WeeklyReportRoute
 }
 export interface FileRouteTypes {
@@ -100,6 +109,7 @@ export interface FileRouteTypes {
     | '/field-sign-in'
     | '/map'
     | '/projections'
+    | '/underground-analyzer'
     | '/weekly-report'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -110,6 +120,7 @@ export interface FileRouteTypes {
     | '/field-sign-in'
     | '/map'
     | '/projections'
+    | '/underground-analyzer'
     | '/weekly-report'
   id:
     | '__root__'
@@ -120,6 +131,7 @@ export interface FileRouteTypes {
     | '/field-sign-in'
     | '/map'
     | '/projections'
+    | '/underground-analyzer'
     | '/weekly-report'
   fileRoutesById: FileRoutesById
 }
@@ -131,6 +143,7 @@ export interface RootRouteChildren {
   FieldSignInRoute: typeof FieldSignInRoute
   MapRoute: typeof MapRoute
   ProjectionsRoute: typeof ProjectionsRoute
+  UndergroundAnalyzerRoute: typeof UndergroundAnalyzerRoute
   WeeklyReportRoute: typeof WeeklyReportRoute
 }
 
@@ -185,6 +198,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ProjectionsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/underground-analyzer': {
+      id: '/underground-analyzer'
+      path: '/underground-analyzer'
+      fullPath: '/underground-analyzer'
+      preLoaderRoute: typeof UndergroundAnalyzerRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/weekly-report': {
       id: '/weekly-report'
       path: '/weekly-report'
@@ -203,6 +223,7 @@ const rootRouteChildren: RootRouteChildren = {
   FieldSignInRoute: FieldSignInRoute,
   MapRoute: MapRoute,
   ProjectionsRoute: ProjectionsRoute,
+  UndergroundAnalyzerRoute: UndergroundAnalyzerRoute,
   WeeklyReportRoute: WeeklyReportRoute,
 }
 export const routeTree = rootRouteImport

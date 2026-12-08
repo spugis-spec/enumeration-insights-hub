@@ -170,3 +170,30 @@
     border-color: currentColor;
   }
 }
+
+/*
+ * DT Analyzer map — blinking duplicate markers (v16).
+ * CSS-driven only: a Leaflet divIcon with a pulsing ring that expands and
+ * fades in a loop plus a blinking fill, and a pulsing line between each pair.
+ * No timers, no re-renders, so the map stays smooth. Popups live in Leaflet's
+ * popup pane, above the marker pane, so the blink never covers a DT name.
+ */
+.dt-dup-marker { background: transparent; border: 0; }
+.dt-dup-marker .dt-dup-dot {
+  position: absolute; left: 50%; top: 50%; width: 12px; height: 12px;
+  margin: -6px 0 0 -6px; border-radius: 50%; border: 2px solid #111827;
+  animation: dt-dup-blink 1s ease-in-out infinite;
+}
+.dt-dup-marker .dt-dup-pulse {
+  position: absolute; left: 50%; top: 50%; width: 12px; height: 12px;
+  margin: -6px 0 0 -6px; border-radius: 50%; border: 3px solid;
+  animation: dt-dup-pulse 1.4s ease-out infinite;
+}
+@keyframes dt-dup-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.2; } }
+@keyframes dt-dup-pulse {
+  0% { transform: scale(1); opacity: 0.95; }
+  70% { transform: scale(2.8); opacity: 0; }
+  100% { transform: scale(2.8); opacity: 0; }
+}
+.dt-dup-line { animation: dt-dup-line-pulse 1.2s ease-in-out infinite; }
+@keyframes dt-dup-line-pulse { 0%, 100% { stroke-opacity: 0.95; } 50% { stroke-opacity: 0.2; } }
