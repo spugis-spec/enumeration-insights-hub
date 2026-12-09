@@ -290,7 +290,7 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
     expect(r.notConn).toBe(3);
     expect(r.total).toBe(13);
     expect((sb.reportResults as any).aedc.totals).toEqual(
-      { dss: 2, ht: 1, cust: 10, notConn: 3, lt: 0, issues: 0, total: 13 });
+      { dss: 2, ht: 1, cust: 10, notConn: 3, notConnTotal: 3, notConnApproved: 0, lt: 0, issues: 0, total: 13 });
     // Approve → Cust 13, pending 0, totals follow.
     (sb.notConnApprovals as Record<string, number>)["ada::2026-12-02"] = 3;
     (sb as any).ncRecomputeAllRows();
@@ -301,6 +301,10 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
     expect(r.total).toBe(16);
     expect((sb.reportResults as any).aedc.totals.cust).toBe(13);
     expect((sb.reportResults as any).aedc.totals.notConn).toBe(0);
+    // The totals keep the total and the approved part, so the footer can
+    // still show the count after approval (v18).
+    expect((sb.reportResults as any).aedc.totals.notConnTotal).toBe(3);
+    expect((sb.reportResults as any).aedc.totals.notConnApproved).toBe(3);
     expect((sb.reportResults as any).aedc.totals.total).toBe(16);
   });
 
@@ -345,6 +349,79 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
     const pub = (sb as any).ncCustCell(bola, "aedc", 0, "#bfdbfe");
     expect(pub).toContain("Direct 5");
     expect(pub).not.toContain("contenteditable");
+  });
+
+  it("ncNotConnDisplay / ncTotalsNotConnDisplay (v18): the total always shows, approved/pending underneath; Cust unchanged", () => {
+    const sb = makePageSandbox();
+    loadPageFns(sb, ["ncDirectIndirectLines", "ncNotConnParts", "ncNotConnLines", "ncNotConnDisplay", "ncTotalsNotConnDisplay", "ncCustDisplay", "ncNotConnCell"]);
+    const fns = sb as any;
+    // Partly approved: total 8 as the main number, both parts underneath.
+    const ada = splitRow({ cust: 12, custBase: 9, notConn: 5, notConnApproved: 3, notConnTotal: 8, total: 15 });
+    expect(fns.ncNotConnParts(ada)).toEqual({ total: 8, approved: 3, pending: 5 });
+    const adaDisp = fns.ncNotConnDisplay(ada);
+    expect(adaDisp).toContain(">8<");
+    expect(adaDisp).toContain("✓ 3 approved");
+    expect(adaDisp).toContain("5 pending");
+    expect(adaDisp.indexOf(">8<")).toBeLessThan(adaDisp.indexOf("✓ 3 approved"));
+    // Fully approved: total still shows, only the approved line underneath.
+    const bola = splitRow({ cust: 11, custBase: 8, notConn: 0, notConnApproved: 3, notConnTotal: 3, total: 14 });
+    const bolaDisp = fns.ncNotConnDisplay(bola);
+    expect(bolaDisp).toContain(">3<");
+    expect(bolaDisp).toContain("✓ 3 approved");
+    expect(bolaDisp).not.toContain("pending");
+    // Nothing approved: total with only the pending line underneath.
+    const chidi = splitRow({ cust: 0, custBase: 0, notConn: 7, notConnApproved: 0, notConnTotal: 7, total: 3 });
+    const chidiDisp = fns.ncNotConnDisplay(chidi);
+    expect(chidiDisp).toContain(">7<");
+    expect(chidiDisp).toContain("7 pending");
+    expect(chidiDisp).not.toContain("approved");
+    // No Not Connected at all: '-' as before.
+    expect(fns.ncNotConnDisplay({ cust: 10 })).toBe("-");
+    // Old rows without notConnTotal fall back to pending + approved (same total).
+    expect(fns.ncNotConnParts({ notConn: 5, notConnApproved: 3 })).toEqual({ total: 8, approved: 3, pending: 5 });
+    // The cell keeps the Approve / Revoke button logic: Approve while
+    // pending, Revoke once everything is approved, none when empty.
+    expect(fns.ncNotConnCell(ada, "aedc", 0, "#bfdbfe")).toContain("ncApprovePerson('aedc',0)");
+    expect(fns.ncNotConnCell(ada, "aedc", 0, "#bfdbfe")).toContain(">8<");
+    expect(fns.ncNotConnCell(bola, "aedc", 0, "#bfdbfe")).toContain("ncRevokePerson('aedc',0)");
+    expect(fns.ncNotConnCell({ cust: 10 }, "aedc", 0, "#bfdbfe")).not.toContain("ncApprovePerson");
+    expect(fns.ncNotConnCell({ cust: 10 }, "aedc", 0, "#bfdbfe")).not.toContain("ncRevokePerson");
+    // Footer / Grand Total Summary: total + approved + pending, never empty.
+    expect(fns.ncTotalsNotConnDisplay({ notConn: 12, notConnTotal: 15, notConnApproved: 3 })).toContain("15");
+    expect(fns.ncTotalsNotConnDisplay({ notConn: 12, notConnTotal: 15, notConnApproved: 3 })).toContain("✓ 3 approved");
+    expect(fns.ncTotalsNotConnDisplay({ notConn: 12, notConnTotal: 15, notConnApproved: 3 })).toContain("12 pending");
+    expect(fns.ncTotalsNotConnDisplay({ notConn: 0, notConnTotal: 3, notConnApproved: 3 })).toContain("3");
+    expect(fns.ncTotalsNotConnDisplay({ notConn: 0, notConnTotal: 3, notConnApproved: 3 })).toContain("✓ 3 approved");
+    expect(fns.ncTotalsNotConnDisplay({ notConn: 0, notConnTotal: 3, notConnApproved: 3 })).not.toContain("pending");
+    expect(fns.ncTotalsNotConnDisplay({ notConn: 0, notConnTotal: 0, notConnApproved: 0 })).toBe("0");
+    // Old totals without notConnTotal fall back the same way.
+    expect(fns.ncTotalsNotConnDisplay({ notConn: 5, notConnApproved: 3 })).toContain("8");
+    // Cust cell is untouched by this change: "11 (+3)" exactly as before.
+    expect(fns.ncCustDisplay(bola)).toContain("11");
+    expect(fns.ncCustDisplay(bola)).toContain("(+3)");
+    // v18.1: narrow + quiet — one line each, in the same muted small-text
+    // colour as the Direct / Indirect lines; never green / amber / brown.
+    expect(adaDisp).not.toContain("#15803d");
+    expect(adaDisp).not.toContain("#b45309");
+    expect(adaDisp).not.toContain("#92400e");
+    expect(adaDisp).toContain("color:#64748b");
+    expect(adaDisp).toContain("✓ 3 approved</span><br>");
+    const adaFoot = fns.ncTotalsNotConnDisplay({ notConn: 12, notConnTotal: 15, notConnApproved: 3 });
+    expect(adaFoot).toContain("✓ 3 approved<br>12 pending");
+    expect(adaFoot).not.toContain("(✓ 3 approved");
+    expect(adaFoot).not.toContain("#15803d");
+    expect(adaFoot).not.toContain("#b45309");
+  });
+
+  it("v18.1: the Not Connected header looks like the Cust header — no amber background or brown text in any table header", () => {
+    expect(html).not.toContain('style="background:#fffbeb;color:#92400e;font-size:10px;line-height:1.2;"');
+    expect(html).not.toContain("background: #fffbeb; color: #92400e;font-size:10px;line-height:1.2;");
+    // The heading itself is unchanged (two small lines, tooltip kept).
+    expect(html).toContain("Not<br>Connected");
+    expect(html).toContain("Not Connected captures — from 1 Dec 2026 these only count in Cust / Total once a supervisor approves them");
+    // The cells carry only a faint lighter tint, never amber.
+    expect(html).not.toContain('style="background:#fffbeb;color:#92400e;"');
+    expect(html).toContain("background:rgba(255,255,255,0.35)");
   });
 
   it("ncBackfillRow keeps pre-change saved rows counting exactly as before", () => {
@@ -428,7 +505,7 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
       buildFeederCell: () => "—",
     });
     loadPageFns(sb, ["perfColor", "perfExpectedDays", "perfPct", "perfRowTarget", "perfOutcomeLabel", "perfAutoRemark", "buildRemarkCell", "buildRemarkCellEditable", "buildStatusCellWithOverride",
-      "makeEditableCell", "ncDirectIndirectLines", "ncCustDisplay", "ncTotalsCustDisplay", "ncCustCell", "ncNotConnCell", "renderLegacyDashboardTable"]);
+      "makeEditableCell", "ncDirectIndirectLines", "ncCustDisplay", "ncTotalsCustDisplay", "ncNotConnParts", "ncNotConnLines", "ncNotConnDisplay", "ncTotalsNotConnDisplay", "ncCustCell", "ncNotConnCell", "renderLegacyDashboardTable"]);
     (sb as any).renderLegacyDashboardTable("aedc");
     const body = document.getElementById("dashboardAedcBody")!.innerHTML;
     const foot = document.getElementById("dashboardAedcFoot")!.innerHTML;
@@ -451,7 +528,7 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
       buildFeederCell: () => "—",
     });
     loadPageFns(sb2, ["perfColor", "perfExpectedDays", "perfPct", "perfRowTarget", "perfOutcomeLabel", "perfAutoRemark", "buildRemarkCell", "buildRemarkCellEditable", "buildStatusCellWithOverride",
-      "makeEditableCell", "ncDirectIndirectLines", "ncCustDisplay", "ncTotalsCustDisplay", "ncCustCell", "ncNotConnCell", "renderLegacyDashboardTable"]);
+      "makeEditableCell", "ncDirectIndirectLines", "ncCustDisplay", "ncTotalsCustDisplay", "ncNotConnParts", "ncNotConnLines", "ncNotConnDisplay", "ncTotalsNotConnDisplay", "ncCustCell", "ncNotConnCell", "renderLegacyDashboardTable"]);
     (sb2 as any).renderLegacyDashboardTable("aedc");
     const oldBody = document.getElementById("dashboardAedcBody")!.innerHTML;
     expect(oldBody).not.toContain("Direct");
@@ -465,14 +542,14 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
     const sb = makePageSandbox({
       reportResults: {
         dateKey: "2026-12-02", endDateKey: "2026-12-02", isDateRange: false,
-        aedc: { results: [rowA], totals: { dss: 2, ht: 1, cust: 12, notConn: 5, lt: 0, issues: 0, total: 15 }, provisionalResults: [] },
+        aedc: { results: [rowA], totals: { dss: 2, ht: 1, cust: 12, notConn: 5, notConnTotal: 8, notConnApproved: 3, lt: 0, issues: 0, total: 15 }, provisionalResults: [] },
         bss: { results: [], totals: {}, provisionalResults: [] },
         nysc: { results: [], totals: {}, provisionalResults: [] },
       },
       buildFeederCell: () => "—",
     });
     loadPageFns(sb, ["perfColor", "perfExpectedDays", "perfPct", "perfRowTarget", "perfOutcomeLabel", "perfAutoRemark", "buildRemarkCell", "buildRemarkCellEditable", "buildStatusCellWithOverride",
-      "makeEditableCell", "ncDirectIndirectLines", "ncCustDisplay", "ncTotalsCustDisplay", "ncCustCell", "ncNotConnCell", "renderLegacyDashboardTable"]);
+      "makeEditableCell", "ncDirectIndirectLines", "ncCustDisplay", "ncTotalsCustDisplay", "ncNotConnParts", "ncNotConnLines", "ncNotConnDisplay", "ncTotalsNotConnDisplay", "ncCustCell", "ncNotConnCell", "renderLegacyDashboardTable"]);
     (sb as any).renderLegacyDashboardTable("aedc");
     const body = document.getElementById("dashboardAedcBody")!.innerHTML;
     const foot = document.getElementById("dashboardAedcFoot")!.innerHTML;
@@ -481,8 +558,14 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
     expect(body).toContain("Not Connected pending review and approval by supervisor");
     expect(body).toContain("15 ✓"); // Status uses the effective total (15 of 30)
     expect(body).toContain("(50%)");
+    // v18: the Not Conn. cell shows the TOTAL (8), with approved/pending underneath.
+    expect(body).toContain(">8<");
+    expect(body).toContain("✓ 3 approved");
+    expect(body).toContain("5 pending");
     expect(foot).toContain(">12<"); // Cust total
-    expect(foot).toContain(">5<"); // Not Connected total
+    expect(foot).toContain(">8 <span"); // Not Connected total (not just the 5 pending)
+    expect(foot).toContain("✓ 3 approved");
+    expect(foot).toContain("5 pending");
     expect(foot).toContain(">15<"); // Grand total
     // Public view: same numbers, no Approve button, status as one badge.
     sb.isAdminMode = false;
@@ -508,7 +591,7 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
       NC_PENDING_REMARK: nc.NOT_CONN_PENDING_REMARK,
     });
     sb.ccE = (v: unknown) => escapeHtmlFn(String(v == null ? "" : v));
-    loadPageFns(sb, ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccNcPending", "ccDirectIndirectLines", "ccCustFooterCell", "shortFeederName", "ccTable"]);
+    loadPageFns(sb, ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccNcPending", "ccDirectIndirectLines", "ccCustFooterCell", "ccNotConnTotalOf", "ccNotConnCell", "ccNotConnFooterCell", "shortFeederName", "ccTable"]);
     (sb as any).ccTable();
     const out = document.getElementById("ccTbl")!.innerHTML;
     // The sub-heading is stacked: "Not" over "Connected".
@@ -516,7 +599,11 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
     expect(out).not.toContain("Not Conn.");
     expect(out).toContain("(+3)");
     expect(out).toContain("Not Connected pending review and approval by supervisor");
-    expect(out).toContain("Not Connected 5"); // grand total line
+    // v18: the Not Conn. cell shows the TOTAL (8), with approved/pending underneath — and the Grand Total line does the same.
+    expect(out).toContain(">8<");
+    expect(out).toContain("✓ 3 approved");
+    expect(out).toContain("5 pending");
+    expect(out).toContain("Not Connected 8 (✓ 3 approved · 5 pending)"); // grand total line
     expect(out).toContain("Customers 12");
     (sb as any).ccKpis();
     const cards = [...document.querySelectorAll("#ccKpis .kpi")].map((el) => el.textContent);

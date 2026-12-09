@@ -1,0 +1,1289 @@
+import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import vm from "node:vm";
+
+const htmlPath = join(__dirname, "../../public/legacy/index.html");
+const html = readFileSync(htmlPath, "utf8");
+const modulePath = join(__dirname, "../../public/legacy/clock-in.js");
+const moduleSrc = readFileSync(modulePath, "utf8");
+const ncPath = join(__dirname, "../../public/legacy/not-connected.js");
+const ncSrc = readFileSync(ncPath, "utf8");
+
+/** Load public/legacy/clock-in.js the way the page does (window.EihClockIn). */
+function loadModule(): any {
+  const sandbox: any = { console, module: { exports: {} } };
+  vm.createContext(sandbox);
+  vm.runInContext(moduleSrc, sandbox);
+  return sandbox.module.exports;
+}
+const ci = loadModule();
+
+/** Extract a top-level `function NAME(...) { ... }` from the legacy page source. */
+function extractFn(src: string, name: string): string {
+  let start = src.indexOf(`function ${name}(`);
+  if (start < 0) throw new Error(`function ${name} not found in index.html`);
+  if (src.slice(Math.max(0, start - 6), start) === "async ") start -= 6;
+  const open = src.indexOf("{", start);
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}") {
+      depth--;
+      if (depth === 0) return src.slice(start, i + 1);
+    }
+  }
+  throw new Error(`unbalanced braces in ${name}`);
+}
+
+const escapeHtmlFn = (s: unknown) =>
+  String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] as string));
+
+const START = "2026-12-10";
+const DAY = "2026-12-10";
+const DAY2 = "2026-12-11";
+
+const staffIds = { ada: "AEDC-001", bola: "AEDC-002" };
+const phones = { ada: "08031234567", bola: "+2348037654321", chidi: "09021234567" };
+
+describe("Clock-In — pure module (public/legacy/clock-in.js)", () => {
+  it("identifyPerson finds staff by Staff ID (case / space / dash-insensitive) and by phone (0803 / +234 / 234)", () => {
+    expect(ci.identifyPerson("AEDC-001", staffIds, phones)).toEqual({ username: "ada", via: "id" });
+    expect(ci.identifyPerson("aedc 001", staffIds, phones)).toEqual({ username: "ada", via: "id" });
+    expect(ci.identifyPerson("AEDC001", staffIds, phones)).toEqual({ username: "ada", via: "id" });
+    expect(ci.identifyPerson("08031234567", staffIds, phones)).toEqual({ username: "ada", via: "phone" });
+    expect(ci.identifyPerson("+234 803 123 4567", staffIds, phones)).toEqual({ username: "ada", via: "phone" });
+    expect(ci.identifyPerson("2348037654321", staffIds, phones)).toEqual({ username: "bola", via: "phone" });
+    expect(ci.identifyPerson("08037654321", staffIds, phones)).toEqual({ username: "bola", via: "phone" });
+    expect(ci.identifyPerson("09021234567", staffIds, phones)).toEqual({ username: "chidi", via: "phone" });
+  });
+
+  it("identifyPerson matches nobody for an unknown ID/phone and never creates a record from it", () => {
+    expect(ci.identifyPerson("AEDC-999", staffIds, phones)).toBeNull();
+    expect(ci.identifyPerson("08000000000", staffIds, phones)).toBeNull();
+    expect(ci.identifyPerson("", staffIds, phones)).toBeNull();
+    expect(ci.identifyPerson("   ", staffIds, phones)).toBeNull();
+    expect(ci.identifyPerson("ada", staffIds, phones)).toBeNull(); // a username is NOT an ID or a phone
+  });
+
+  it("clockIn records an Office clock-in as pending, and a second clock-in the same day returns the existing record", () => {
+    const map: Record<string, any> = {};
+    const first = ci.clockIn(map, "Ada", { dateKey: DAY, via: "id", input: "AEDC-001", location: "Office", now: "2026-12-10T07:30:00" });
+    expect(first.already).toBe(false);
+    expect(first.record.u).toBe("ada");
+    expect(first.record.d).toBe(DAY);
+    expect(first.record.loc).toBe("Office");
+    expect(first.record.m).toBe("id");
+    expect(first.record.st).toBe("pending");
+    expect(first.record.t).toBe("07:30");
+    expect(Object.keys(map)).toHaveLength(1);
+    const second = ci.clockIn(map, "ada", { dateKey: DAY, via: "phone", input: "08031234567", location: "Office", now: "2026-12-10T07:35:00" });
+    expect(second.already).toBe(true);
+    expect(second.record).toBe(first.record);
+    expect(Object.keys(map)).toHaveLength(1);
+  });
+
+  it("clockIn by phone records the phone method; a field video-confirmed record starts verified", () => {
+    const map: Record<string, any> = {};
+    const byPhone = ci.clockIn(map, "bola", { dateKey: DAY, via: "phone", input: "08037654321", location: "Office", now: "2026-12-10T08:00:00" });
+    expect(byPhone.record.m).toBe("phone");
+    expect(byPhone.record.st).toBe("pending");
+    const field = ci.clockIn(map, "chidi", { dateKey: DAY, location: "Field", method: "video", verified: true, verifiedBy: "supervisor@aedc", now: "2026-12-10T08:15:00" });
+    expect(field.record.loc).toBe("Field");
+    expect(field.record.m).toBe("video");
+    expect(field.record.st).toBe("verified");
+    expect(field.record.vb).toBe("supervisor@aedc");
+  });
+
+  it("verifyRecord verifies a pending record with the verifier's name; nothing to verify returns null", () => {
+    const map: Record<string, any> = {};
+    ci.clockIn(map, "ada", { dateKey: DAY, via: "id", input: "AEDC-001", now: "2026-12-10T07:30:00" });
+    expect(ci.verifyRecord(map, "ada", DAY, "supervisor@aedc", "2026-12-10T09:00:00")).toMatchObject({ st: "verified", vb: "supervisor@aedc" });
+    expect(ci.verifyRecord(map, "ada", DAY, "supervisor@aedc")).toBeNull(); // already verified
+    expect(ci.verifyRecord(map, "nobody", DAY, "supervisor@aedc")).toBeNull();
+  });
+
+  it("adminConfirm verifies a pending record, and creates + verifies one (method 'admin') when the person never clocked in", () => {
+    const map: Record<string, any> = {};
+    const created = ci.adminConfirm(map, "bola", DAY, "admin@aedc", "2026-12-10T10:00:00");
+    expect(created.st).toBe("verified");
+    expect(created.m).toBe("admin");
+    expect(created.vb).toBe("admin@aedc");
+    ci.clockIn(map, "ada", { dateKey: DAY, via: "id", input: "AEDC-001", now: "2026-12-10T07:30:00" });
+    const verified = ci.adminConfirm(map, "ada", DAY, "admin@aedc", "2026-12-10T10:05:00");
+    expect(verified.st).toBe("verified");
+    expect(verified.m).toBe("id"); // the original physical clock-in method is kept
+  });
+
+  it("setPaperFlag notes paper attendance but never changes the clock-in status (way 2 still rules)", () => {
+    const map: Record<string, any> = {};
+    ci.clockIn(map, "ada", { dateKey: DAY, via: "id", input: "AEDC-001", now: "2026-12-10T07:30:00" });
+    const flagged = ci.setPaperFlag(map, "ada", DAY, true);
+    expect(flagged.paper).toBe(true);
+    expect(flagged.st).toBe("pending");
+    expect(ci.setPaperFlag(map, "nobody", DAY, true)).toBeNull();
+  });
+
+  it("deleteRecord removes a record so the person can clock in again; false when absent", () => {
+    const map: Record<string, any> = {};
+    ci.clockIn(map, "ada", { dateKey: DAY, via: "id", input: "AEDC-001", now: "2026-12-10T07:30:00" });
+    expect(ci.deleteRecord(map, "ada", DAY)).toBe(true);
+    expect(ci.deleteRecord(map, "ada", DAY)).toBe(false);
+    expect(ci.clockIn(map, "ada", { dateKey: DAY, via: "id", input: "AEDC-001", now: "2026-12-10T07:40:00" }).already).toBe(false);
+  });
+
+  it("recordsToArray / recordsFromArray round-trip, accept Firebase's object form, and newer updatedAt wins", () => {
+    const map: Record<string, any> = {};
+    ci.clockIn(map, "ada", { dateKey: DAY, via: "id", input: "AEDC-001", now: "2026-12-10T07:30:00" });
+    ci.clockIn(map, "bola", { dateKey: DAY2, via: "phone", input: "08037654321", now: "2026-12-11T07:45:00" });
+    const arr = ci.recordsToArray(map);
+    expect(arr).toHaveLength(2);
+    expect(arr[0].u).toBe("ada");
+    const back = ci.recordsFromArray(arr);
+    expect(back).toEqual(map);
+    // Firebase object form (numeric keys).
+    const fromObj = ci.recordsFromArray({ "0": arr[0], "1": arr[1] });
+    expect(Object.keys(fromObj)).toHaveLength(2);
+    // A stale copy does not overwrite a newer record.
+    const stale = [{ ...arr[0], st: "verified", ua: 1 }];
+    const merged = ci.recordsFromArray(stale, ci.recordsFromArray(arr));
+    expect(merged["ada::" + DAY].st).toBe("pending");
+  });
+
+  it("reviewsToArray / reviewsFromArray round-trip and drop malformed entries", () => {
+    const map = { "ghost|b|2026-12-10|ada": { id: "ghost|b|2026-12-10|ada", d: "2026-12-10", s: "confirmed", by: "admin@aedc", at: 123 } };
+    const arr = ci.reviewsToArray(map);
+    expect(arr).toEqual([{ id: "ghost|b|2026-12-10|ada", d: "2026-12-10", s: "confirmed", by: "admin@aedc", at: 123 }]);
+    expect(ci.reviewsFromArray(arr)).toEqual(map);
+    expect(ci.reviewsFromArray([{ id: "x", s: "bogus" }, null])).toEqual({});
+  });
+
+  it("rowStateForDate: off without a start date or before it; none / pending / verified otherwise", () => {
+    const map: Record<string, any> = {};
+    expect(ci.rowStateForDate(map, "ada", DAY, null)).toBe("off");
+    expect(ci.rowStateForDate(map, "ada", "2026-12-09", START)).toBe("off");
+    expect(ci.rowStateForDate(map, "ada", DAY, START)).toBe("none");
+    ci.clockIn(map, "ada", { dateKey: DAY, via: "id", input: "AEDC-001", now: "2026-12-10T07:30:00" });
+    expect(ci.rowStateForDate(map, "ada", DAY, START)).toBe("pending");
+    ci.verifyRecord(map, "ada", DAY, "sup@aedc");
+    expect(ci.rowStateForDate(map, "ada", DAY, START)).toBe("verified");
+  });
+
+  it("rowStateForRange: verified only when at least one verified and nothing pending; pending wins over verified; none when nowhere", () => {
+    const map: Record<string, any> = {};
+    expect(ci.rowStateForRange(map, "ada", [DAY, DAY2], START)).toBe("none");
+    ci.clockIn(map, "ada", { dateKey: DAY, via: "id", input: "AEDC-001", now: "2026-12-10T07:30:00" });
+    expect(ci.rowStateForRange(map, "ada", [DAY, DAY2], START)).toBe("pending");
+    ci.verifyRecord(map, "ada", DAY, "sup@aedc");
+    expect(ci.rowStateForRange(map, "ada", [DAY, DAY2], START)).toBe("verified");
+    ci.clockIn(map, "ada", { dateKey: DAY2, via: "id", input: "AEDC-001", now: "2026-12-11T07:30:00" });
+    expect(ci.rowStateForRange(map, "ada", [DAY, DAY2], START)).toBe("pending");
+    expect(ci.rowStateForRange(map, "ada", [DAY, DAY2], null)).toBe("off");
+  });
+
+  it("dateKeysForDashboard: single date and ranges", () => {
+    expect(ci.dateKeysForDashboard({ dateKey: DAY })).toEqual([DAY]);
+    expect(ci.dateKeysForDashboard({ dateKey: DAY + "_to_" + DAY2, isDateRange: true })).toEqual([DAY, DAY2]);
+    expect(ci.dateKeysForDashboard({})).toEqual([]);
+  });
+
+  it("canVerify / canTableVerify: admin + supervisor verify in the view; only the admin verifies from the table", () => {
+    expect(ci.canVerify(true, "unknown")).toBe(true);
+    expect(ci.canVerify(false, "supervisor")).toBe(true);
+    expect(ci.canVerify(false, "none")).toBe(false);
+    expect(ci.canVerify(false, "unknown")).toBe(false);
+    expect(ci.canTableVerify(true, "admin")).toBe(true);
+    expect(ci.canTableVerify(true, "unknown")).toBe(true); // fallback: legacy admin flag
+    expect(ci.canTableVerify(true, "supervisor")).toBe(false);
+    expect(ci.canTableVerify(false, "supervisor")).toBe(false);
+  });
+
+  it("haversineM: same point is 0; 0.001 degrees of latitude is about 111 m", () => {
+    expect(ci.haversineM(9.06, 7.48, 9.06, 7.48)).toBe(0);
+    const d = ci.haversineM(9.06, 7.48, 9.061, 7.48);
+    expect(d).toBeGreaterThan(100);
+    expect(d).toBeLessThan(125);
+  });
+
+  it("parseRowTimeMs reads ISO and DD/MM/YYYY HH:mm (day-first, the page default)", () => {
+    expect(ci.parseRowTimeMs("2026-12-10T09:15:00")).toBe(Date.parse("2026-12-10T09:15:00"));
+    const dm = ci.parseRowTimeMs("10/12/2026 09:15");
+    expect(dm).not.toBeNull();
+    const d = new Date(dm as number);
+    expect(d.getDate()).toBe(10);
+    expect(d.getMonth()).toBe(11);
+    expect(d.getHours()).toBe(9);
+    expect(ci.parseRowTimeMs("garbage")).toBeNull();
+    expect(ci.parseRowTimeMs(null)).toBeNull();
+  });
+
+  it("findCustCols finds the real customer_enumeration header", () => {
+    const cols = ci.findCustCols(["FID", "structure_no", "username", "model", "time", "feeder", "long_x", "lat_y", "customer_name", "landlord_name", "connection_status", "billing_status", "call_back_form_no", "customer_no", "building_code", "DT ID"]);
+    expect(cols).toMatchObject({ user: "username", model: "model", time: "time", feeder: "feeder", lat: "lat_y", lng: "long_x", dt: "DT ID" });
+    expect(ci.findCustCols(["a", "b"])).toBeNull();
+  });
+});
+
+/* ---------- Ghost-work analysis ---------- */
+const ghostPeople = [
+  { username: "ada", fullname: "Ada A", total: 12, status: "present", usualFeeder: "FDR 5" },
+  { username: "bola", fullname: "Bola B", total: 3, status: "present", usualFeeder: "FDR 5" },
+  { username: "chidi", fullname: "Chidi C", total: 2, status: "present", usualFeeder: "FDR 9" },
+  { username: "dara", fullname: "Dara D", total: 0, status: "present", usualFeeder: "FDR 9" },
+];
+const ghostState = (verified: string[] = [], pending: string[] = []) => (username: string) =>
+  verified.includes(username) ? "verified" : pending.includes(username) ? "pending" : "none";
+
+describe("Clock-In — ghost-work analysis (possible ghost work)", () => {
+  it("the caveat copy is present: same model + same DT alone does NOT prove ghost work", () => {
+    expect(ci.GHOST_CAVEAT).toContain("does NOT prove one person worked for another");
+    expect(ci.GHOST_CAVEAT).toContain("guide for investigation");
+    expect(moduleSrc).toContain("does NOT prove one person worked for another");
+  });
+
+  it("(a) flags same model + same DT under two usernames close in space and time — and not when far apart, different model, or hours apart", () => {
+    const rows = [
+      { username: "ada", model: "Tecno Spark 10", time: "10/12/2026 09:00", feeder: "FDR 5", long_x: 7.48, lat_y: 9.06, "DT ID": "DT-101" },
+      { username: "bola", model: "Tecno Spark 10", time: "10/12/2026 09:20", feeder: "FDR 5", long_x: 7.4803, lat_y: 9.0602, "DT ID": "DT-101" },
+    ];
+    const res = ci.analyzeGhostWork({ custRows: rows, people: ghostPeople, clockInState: ghostState(["ada"]), dateKeys: [DAY] });
+    expect(res.counts.a).toBe(1);
+    const f = res.flags.find((x: any) => x.kind === "a");
+    expect(f.users.map((u: any) => u.username).sort()).toEqual(["ada", "bola"]);
+    expect(f.dtId).toBe("DT-101");
+    expect(f.model).toBe("Tecno Spark 10");
+    expect(f.distanceM).toBeLessThanOrEqual(150);
+    expect(f.gapMin).toBeLessThanOrEqual(120);
+
+    const far = ci.analyzeGhostWork({
+      custRows: [
+        { username: "ada", model: "Tecno Spark 10", time: "10/12/2026 09:00", feeder: "FDR 5", long_x: 7.48, lat_y: 9.06, "DT ID": "DT-101" },
+        { username: "bola", model: "Tecno Spark 10", time: "10/12/2026 09:20", feeder: "FDR 5", long_x: 7.49, lat_y: 9.07, "DT ID": "DT-101" },
+      ],
+      people: ghostPeople, clockInState: ghostState(["ada"]), dateKeys: [DAY],
+    });
+    expect(far.counts.a).toBe(0); // ~1.5 km apart is not "close together"
+    const otherModel = ci.analyzeGhostWork({
+      custRows: [
+        { username: "ada", model: "Tecno Spark 10", time: "10/12/2026 09:00", feeder: "FDR 5", long_x: 7.48, lat_y: 9.06, "DT ID": "DT-101" },
+        { username: "bola", model: "Infinix Hot 30", time: "10/12/2026 09:20", feeder: "FDR 5", long_x: 7.4803, lat_y: 9.0602, "DT ID": "DT-101" },
+      ],
+      people: ghostPeople, clockInState: ghostState(["ada"]), dateKeys: [DAY],
+    });
+    expect(otherModel.counts.a).toBe(0);
+    const late = ci.analyzeGhostWork({
+      custRows: [
+        { username: "ada", model: "Tecno Spark 10", time: "10/12/2026 09:00", feeder: "FDR 5", long_x: 7.48, lat_y: 9.06, "DT ID": "DT-101" },
+        { username: "bola", model: "Tecno Spark 10", time: "10/12/2026 13:00", feeder: "FDR 5", long_x: 7.4803, lat_y: 9.0602, "DT ID": "DT-101" },
+      ],
+      people: ghostPeople, clockInState: ghostState(["ada"]), dateKeys: [DAY],
+    });
+    expect(late.counts.a).toBe(0); // 4 hours apart is not "close"
+    const sameUser = ci.analyzeGhostWork({
+      custRows: [
+        { username: "ada", model: "Tecno Spark 10", time: "10/12/2026 09:00", feeder: "FDR 5", long_x: 7.48, lat_y: 9.06, "DT ID": "DT-101" },
+        { username: "ada", model: "Tecno Spark 10", time: "10/12/2026 09:20", feeder: "FDR 5", long_x: 7.4803, lat_y: 9.0602, "DT ID": "DT-101" },
+      ],
+      people: ghostPeople, clockInState: ghostState(["ada"]), dateKeys: [DAY],
+    });
+    expect(sameUser.counts.a).toBe(0);
+  });
+
+  it("(b) flags captures by a username with no clock-in — low counts first — and never flags verified or pending people", () => {
+    const res = ci.analyzeGhostWork({ custRows: null, people: ghostPeople, clockInState: ghostState(["ada"], ["bola"]), dateKeys: [DAY] });
+    const b = res.flags.filter((x: any) => x.kind === "b");
+    expect(b.map((x: any) => x.users[0].username).sort()).toEqual(["chidi"]);
+    expect(b[0].lowCaptures).toBe(true); // 2 captures: just enough to show they were there
+    expect(b[0].detail).toContain("no clock-in");
+    expect(res.flags.some((x: any) => x.kind === "b" && x.users[0].username === "ada")).toBe(false);
+    expect(res.flags.some((x: any) => x.kind === "b" && x.users[0].username === "bola")).toBe(false);
+    expect(res.flags.some((x: any) => x.kind === "b" && x.users[0].username === "dara")).toBe(false); // zero captures
+    expect(res.hasCustRows).toBe(false); // (b) still runs with no uploaded rows
+  });
+
+  it("(c) flags a username working entirely outside their usual feeder; (d) flags a foreign username with few captures where known workers differ", () => {
+    const rows = [
+      { username: "ada", model: "Tecno Spark 10", time: "10/12/2026 09:00", feeder: "FDR 5", long_x: 7.48, lat_y: 9.06, "DT ID": "DT-101" },
+      { username: "bola", model: "Tecno Spark 10", time: "10/12/2026 09:05", feeder: "FDR 5", long_x: 7.48, lat_y: 9.06, "DT ID": "DT-102" },
+      { username: "chidi", model: "Infinix Hot 30", time: "10/12/2026 09:10", feeder: "FDR 5", long_x: 7.48, lat_y: 9.06, "DT ID": "DT-103" },
+      { username: "chidi", model: "Infinix Hot 30", time: "10/12/2026 09:12", feeder: "FDR 5", long_x: 7.48, lat_y: 9.06, "DT ID": "DT-104" },
+    ];
+    const res = ci.analyzeGhostWork({ custRows: rows, people: ghostPeople, clockInState: ghostState(["ada", "bola", "chidi"]), dateKeys: [DAY] });
+    const c = res.flags.filter((x: any) => x.kind === "c");
+    expect(c.map((x: any) => x.users[0].username)).toContain("chidi"); // usual FDR 9, nothing there, 2 captures on FDR 5
+    expect(c.find((x: any) => x.users[0].username === "chidi").usualFeeder).toBe("FDR 9");
+    const d = res.flags.filter((x: any) => x.kind === "d");
+    expect(d.map((x: any) => x.users[0].username)).toContain("chidi"); // FDR 5's known workers are ada + bola
+    expect(d.find((x: any) => x.users[0].username === "chidi").knownWorkers).toEqual(expect.arrayContaining(["Ada A", "Bola B"]));
+    // ada and bola worked their usual feeder — no (c)/(d) for them.
+    expect(c.some((x: any) => x.users[0].username === "ada")).toBe(false);
+    expect(d.some((x: any) => x.users[0].username === "ada")).toBe(false);
+  });
+
+  it("ghost flags carry stable ids", () => {
+    const rows = [
+      { username: "ada", model: "Tecno Spark 10", time: "10/12/2026 09:00", feeder: "FDR 5", long_x: 7.48, lat_y: 9.06, "DT ID": "DT-101" },
+      { username: "bola", model: "Tecno Spark 10", time: "10/12/2026 09:20", feeder: "FDR 5", long_x: 7.4803, lat_y: 9.0602, "DT ID": "DT-101" },
+    ];
+    const a = ci.analyzeGhostWork({ custRows: rows, people: ghostPeople, clockInState: ghostState(["ada"]), dateKeys: [DAY] });
+    const b = ci.analyzeGhostWork({ custRows: rows, people: ghostPeople, clockInState: ghostState(["ada"]), dateKeys: [DAY] });
+    expect(a.flags.map((f: any) => f.id)).toEqual(b.flags.map((f: any) => f.id));
+    expect(a.flags.every((f: any) => typeof f.id === "string" && f.id.length > 0)).toBe(true);
+  });
+});
+
+/* ---------- Export rows + filters ---------- */
+describe("Clock-In — register / export rows honour the filters", () => {
+  const people = [
+    { username: "ada", fullname: "Ada A", total: 12, status: "present", usualFeeder: "FDR 5" },
+    { username: "bola", fullname: "Bola B", total: 3, status: "present", usualFeeder: "FDR 5" },
+    { username: "chidi", fullname: "Chidi C", total: 0, status: "absent", usualFeeder: "FDR 9" },
+  ];
+  const map: Record<string, any> = {};
+  ci.clockIn(map, "ada", { dateKey: DAY, via: "id", input: "AEDC-001", now: "2026-12-10T07:30:00" });
+  ci.verifyRecord(map, "ada", DAY, "sup@aedc");
+  ci.clockIn(map, "bola", { dateKey: DAY, via: "phone", input: "08037654321", now: "2026-12-10T07:45:00" });
+
+  it("builds one row per person per date, with the record joined in, and no-clock-in rows carry empty clock-in fields", () => {
+    const rows = ci.buildExportRows({ people, dateKeys: [DAY, DAY2], clockIns: map, startDate: START, staffIds, phones, filters: {} });
+    expect(rows).toHaveLength(6);
+    const adaDay = rows.find((r: any) => r.username === "ada" && r.date === DAY);
+    expect(adaDay).toMatchObject({ name: "Ada A", staffId: "AEDC-001", phone: "08031234567", time: "07:30", location: "Office", method: "id", status: "verified", verifiedBy: "sup@aedc" });
+    const bolaDay = rows.find((r: any) => r.username === "bola" && r.date === DAY);
+    expect(bolaDay).toMatchObject({ time: "07:45", method: "phone", status: "pending" });
+    const chidiDay = rows.find((r: any) => r.username === "chidi" && r.date === DAY);
+    expect(chidiDay).toMatchObject({ time: "", location: "", method: "", status: "no clock-in" });
+  });
+
+  it("filters by person search, location and status", () => {
+    const base = { people, dateKeys: [DAY], clockIns: map, startDate: START, staffIds, phones };
+    expect(ci.buildExportRows({ ...base, filters: { q: "bola" } })).toHaveLength(1);
+    expect(ci.buildExportRows({ ...base, filters: { q: "BOL" } })).toHaveLength(1);
+    expect(ci.buildExportRows({ ...base, filters: { st: "verified" } }).map((r: any) => r.username)).toEqual(["ada"]);
+    expect(ci.buildExportRows({ ...base, filters: { st: "pending" } }).map((r: any) => r.username)).toEqual(["bola"]);
+    expect(ci.buildExportRows({ ...base, filters: { st: "no clock-in" } }).map((r: any) => r.username)).toEqual(["chidi"]);
+    expect(ci.buildExportRows({ ...base, filters: { loc: "Office" } })).toHaveLength(2);
+    expect(ci.buildExportRows({ ...base, filters: { loc: "Field" } })).toHaveLength(0);
+    expect(ci.buildExportRows({ ...base, filters: { q: "ada", st: "pending" } })).toHaveLength(0);
+  });
+
+  it("before the start date the status is blank (integration off) — the export never invents a clock-in state", () => {
+    const rows = ci.buildExportRows({ people, dateKeys: ["2026-12-09"], clockIns: map, startDate: START, staffIds, phones, filters: {} });
+    expect(rows.every((r: any) => r.status === "")).toBe(true);
+  });
+});
+
+/* ---------- Legacy page integration: Classic + Command Center ---------- */
+function makePageSandbox(overrides: Record<string, unknown> = {}) {
+  const sandbox: Record<string, unknown> = {
+    console,
+    document,
+    localStorage,
+    clockIns: {},
+    clockInReviews: {},
+    clockInStartDate: START,
+    isAdminMode: true,
+    remarksData: {},
+    notConnApprovals: {},
+    reportResults: { dateKey: DAY, endDateKey: DAY, isDateRange: false },
+    fvSessionOverrides: {},
+    getTopFeeder: () => "",
+    showStatus: () => {},
+    setCustomStatus: () => {},
+    updateDashboard: () => {},
+    perfCountWeekdays: () => 2,
+    ...overrides,
+  };
+  sandbox.perfOv = (username: string) => (sandbox.remarksData as Record<string, any>)[username] || {};
+  sandbox.perfDailyTarget = () => 30;
+  sandbox.escapeHtml = escapeHtmlFn;
+  sandbox.ccE = (v: unknown) => (sandbox.escapeHtml as (s: unknown) => string)(String(v == null ? "" : v));
+  vm.createContext(sandbox);
+  // The page loads not-connected.js then clock-in.js before the main script.
+  vm.runInContext(ncSrc, sandbox);
+  vm.runInContext(moduleSrc, sandbox);
+  return sandbox;
+}
+
+function loadPageFns(sb: Record<string, unknown>, names: string[]) {
+  for (const name of names) vm.runInContext(extractFn(html, name), sb);
+}
+
+const classicRow = (over: Record<string, unknown> = {}) => ({
+  username: "ada", fullname: "Ada A", dss: 2, ht: 1,
+  cust: 9, custBase: 9, notConnByDate: {}, notConn: 0, notConnApproved: 0, notConnTotal: 0,
+  lt: 0, issues: 0, total: 12, status: "present",
+  excuseRemark: "", excuseApproval: "pending", zeroRemark: "", savedFeeder: "", ...over,
+});
+
+function seedClockIns(sb: Record<string, unknown>) {
+  const map: Record<string, any> = {};
+  // bola: pending office clock-in; chidi: verified field clock-in.
+  ci.clockIn(map, "bola", { dateKey: DAY, via: "id", input: "AEDC-002", now: "2026-12-10T07:45:00" });
+  ci.clockIn(map, "chidi", { dateKey: DAY, location: "Field", method: "video", verified: true, verifiedBy: "sup@aedc", now: "2026-12-10T08:15:00" });
+  sb.clockIns = map;
+}
+
+describe("Clock-In — Classic Status / Remark integration (public/legacy/index.html)", () => {
+  const fns = ["perfExpectedDays", "perfColor", "perfPct", "perfRowTarget", "perfOutcomeLabel", "perfAutoRemark", "buildRemarkCell", "buildRemarkCellEditable", "buildStatusCellWithOverride"];
+
+  it("no clock-in → Status shows 'No clockin detected' (not the capture count); pending → 'pending supervisor approval'; verified → the normal 'N ✓ (N%)'", () => {
+    const sb = makePageSandbox();
+    seedClockIns(sb);
+    loadPageFns(sb, fns);
+    const ada = (sb as any).buildStatusCellWithOverride(classicRow(), "aedc", 0, "<orig>", false);
+    expect(ada).toContain("No clockin detected");
+    expect(ada).not.toContain("12 ✓");
+    const bola = (sb as any).buildStatusCellWithOverride(classicRow({ username: "bola", fullname: "Bola B", total: 3 }), "aedc", 1, "<orig>", false);
+    expect(bola).toContain("pending supervisor approval");
+    expect(bola).not.toContain("3 ✓");
+    const chidi = (sb as any).buildStatusCellWithOverride(classicRow({ username: "chidi", fullname: "Chidi C", total: 35 }), "aedc", 2, "<span>35 ✓</span>", false);
+    expect(chidi).toContain("35 ✓");
+    expect(chidi).toContain("(117%)");
+    expect(chidi).not.toContain("No clockin detected");
+    expect(chidi).not.toContain("pending supervisor approval");
+  });
+
+  it("the admin Verify button appears on a no-clock-in / pending row (single date only), and the custom-status input is still there", () => {
+    const sb = makePageSandbox();
+    seedClockIns(sb);
+    loadPageFns(sb, fns);
+    const ada = (sb as any).buildStatusCellWithOverride(classicRow(), "aedc", 0, "<orig>", false);
+    expect(ada).toContain("clockInVerifyFromTable('ada')");
+    expect(ada).toContain("custom status…");
+    const range = (sb as any).buildStatusCellWithOverride(classicRow(), "aedc", 0, "<orig>", true);
+    expect(range).toContain("No clockin detected");
+    expect(range).not.toContain("clockInVerifyFromTable");
+    sb.isAdminMode = false;
+    const pub = (sb as any).buildStatusCellWithOverride(classicRow(), "aedc", 0, "<orig>", false);
+    expect(pub).toContain("No clockin detected");
+    expect(pub).not.toContain("clockInVerifyFromTable");
+    expect(pub).not.toContain("custom status…");
+  });
+
+  it("the start-date gate: integration off until set, and dates before it render exactly as today", () => {
+    const sb = makePageSandbox({ clockInStartDate: null });
+    seedClockIns(sb);
+    loadPageFns(sb, fns);
+    const off = (sb as any).buildStatusCellWithOverride(classicRow(), "aedc", 0, "<span>12 ✓</span>", false);
+    expect(off).toContain("12 ✓");
+    expect(off).toContain("(40%)");
+    expect(off).not.toContain("No clockin detected");
+    sb.clockInStartDate = START;
+    (sb.reportResults as any).dateKey = "2026-12-09";
+    (sb.reportResults as any).endDateKey = "2026-12-09";
+    const before = (sb as any).buildStatusCellWithOverride(classicRow(), "aedc", 0, "<span>12 ✓</span>", false);
+    expect(before).toContain("12 ✓");
+    expect(before).toContain("(40%)");
+    expect(before).not.toContain("No clockin detected");
+  });
+
+  it("non-present rows are never overridden (an Absent row already explains itself)", () => {
+    const sb = makePageSandbox();
+    seedClockIns(sb);
+    loadPageFns(sb, fns);
+    const absent = (sb as any).buildStatusCellWithOverride(classicRow({ status: "absent", total: 0 }), "aedc", 0, "<orig>", false);
+    expect(absent).not.toContain("No clockin detected");
+  });
+
+  it("Remark carries the same clock-in state, and drops it once verified", () => {
+    const sb = makePageSandbox();
+    seedClockIns(sb);
+    loadPageFns(sb, fns);
+    const ada = (sb as any).buildRemarkCellEditable(classicRow(), "aedc", 0, "#bfdbfe");
+    expect(ada).toContain("No clockin detected");
+    const bola = (sb as any).buildRemarkCellEditable(classicRow({ username: "bola", fullname: "Bola B", total: 3 }), "aedc", 1, "#bfdbfe");
+    expect(bola).toContain("pending supervisor approval");
+    const chidi = (sb as any).buildRemarkCellEditable(classicRow({ username: "chidi", fullname: "Chidi C", total: 35 }), "aedc", 2, "#bfdbfe");
+    expect(chidi).not.toContain("No clockin detected");
+    expect(chidi).not.toContain("pending supervisor approval");
+    // Public view sees it too.
+    sb.isAdminMode = false;
+    const pub = (sb as any).buildRemarkCellEditable(classicRow(), "aedc", 0, "#bfdbfe");
+    expect(pub).toContain("No clockin detected");
+  });
+
+  it("verifying from the table flips the row to the normal status immediately (adminConfirm + re-render)", () => {
+    const sb = makePageSandbox();
+    seedClockIns(sb);
+    loadPageFns(sb, fns);
+    // Admin verifies Ada from the table row.
+    (sb as any).clockInVerifyFromTable("ada");
+    const after = (sb as any).buildStatusCellWithOverride(classicRow(), "aedc", 0, "<span>12 ✓</span>", false);
+    expect(after).toContain("12 ✓");
+    expect(after).toContain("(40%)");
+    expect(after).not.toContain("No clockin detected");
+    const rec = (sb.clockIns as Record<string, any>)["ada::" + DAY];
+    expect(rec.st).toBe("verified");
+    expect(rec.m).toBe("admin"); // created by the admin, marked as such
+  });
+
+  it("a supervisor (role) can verify in the view but NOT from the table", () => {
+    const sb = makePageSandbox();
+    seedClockIns(sb);
+    (sb as any).eihClockInRole = "supervisor";
+    loadPageFns(sb, fns);
+    const ada = (sb as any).buildStatusCellWithOverride(classicRow(), "aedc", 0, "<orig>", false);
+    expect(ada).toContain("No clockin detected");
+    expect(ada).not.toContain("clockInVerifyFromTable");
+  });
+});
+
+describe("Clock-In — Command Center patch (ccTable is untouched; the patch runs after it)", () => {
+  function makeCcSandbox() {
+    document.body.innerHTML = '<div id="ccTbl"></div><div id="ccAttT"></div><div id="ccCh"></div><div id="ccKpis"></div>';
+    const sb = makePageSandbox({
+      ccG: "ALL", ccST: "", ccQv: "", ccSel: null,
+      CC_GR: ["aedc", "bss", "nysc"], CC_GN: { aedc: "AEDC", bss: "BSS", nysc: "NYSC" },
+      feederCompletionStatus: {},
+      NC_PENDING_REMARK: "Not Connected pending review and approval by supervisor",
+      reportResults: {
+        dateKey: DAY, endDateKey: DAY, isDateRange: false,
+        aedc: { results: [classicRow(), classicRow({ username: "bola", fullname: "Bola B", total: 3 }), classicRow({ username: "chidi", fullname: "Chidi C", total: 35 })] },
+        bss: { results: [] },
+        nysc: { results: [] },
+      },
+    });
+    seedClockIns(sb);
+    const ccScript = html.match(/<script id="ccScript">([\s\S]*?)<\/script>/)?.[1];
+    if (!ccScript) throw new Error("ccScript not found in index.html");
+    const names = ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccTable", "ccNcPending", "ccFeederStatus", "ccFeederBadge", "ccDirectIndirectLines", "ccCustFooterCell", "ccNotConnTotalOf", "ccNotConnCell", "ccNotConnFooterCell"];
+    for (const name of names) vm.runInContext(extractFn(html, name), sb);
+    vm.runInContext(extractFn(ccScript, "shortFeederName"), sb);
+    vm.runInContext(extractFn(html, "buildRemarkCellEditable") && "var __x = 1;", sb); // keep extractFn honest about nothing
+    return sb;
+  }
+
+  it("after ccTable, the patch shows 'No clockin detected' / 'pending supervisor approval' in the CC Status + Remark cells, verified rows stay normal", () => {
+    const sb = makeCcSandbox();
+    (sb as any).ccTable();
+    (sb as any).clockInPatchCcTable();
+    const out = document.getElementById("ccTbl")!.innerHTML;
+    const adaRow = out.split("</tr>").find((r) => r.includes("Ada A"))!;
+    expect(adaRow).toContain("No clockin detected");
+    expect(adaRow).not.toContain("12 ✓");
+    expect(adaRow).toContain("clockInVerifyFromTable('ada')");
+    const bolaRow = out.split("</tr>").find((r) => r.includes("Bola B"))!;
+    expect(bolaRow).toContain("pending supervisor approval");
+    const chidiRow = out.split("</tr>").find((r) => r.includes("Chidi C"))!;
+    expect(chidiRow).toContain("35 ✓ (117%)");
+    expect(chidiRow).not.toContain("No clockin detected");
+    // Patching again without a re-render does not duplicate the remark note.
+    (sb as any).clockInPatchCcTable();
+    const out2 = document.getElementById("ccTbl")!.innerHTML;
+    const adaRow2 = out2.split("</tr>").find((r) => r.includes("Ada A"))!;
+    expect(adaRow2.match(/No clockin detected/g)).toHaveLength(2); // once in Status, once in Remark
+  });
+
+  it("with the integration off (no start date), ccTable output is untouched by the patch", () => {
+    const sb = makeCcSandbox();
+    sb.clockInStartDate = null;
+    (sb as any).ccTable();
+    const before = document.getElementById("ccTbl")!.innerHTML;
+    (sb as any).clockInPatchCcTable();
+    expect(document.getElementById("ccTbl")!.innerHTML).toBe(before);
+    expect(before).toContain("12 ✓ (40%)");
+  });
+});
+
+describe("Clock-In — wiring in index.html", () => {
+  it("loads clock-in.js + the Firestore SDK, adds the Clock-In button and view root", () => {
+    expect(html).toContain('<script src="clock-in.js"></script>');
+    expect(html).toContain("firebase-firestore-compat.js");
+    expect(html).toContain('id="clockInToggleBtn"');
+    expect(html).toContain('id="clockInRoot"');
+    expect(html).toContain("clockInApplyMode(!clockInIsOn())");
+  });
+
+  it("declares the clock-in state next to notConnApprovals and loads it from its own RTDB nodes (single + range)", () => {
+    expect(html).toContain("let clockIns = {};");
+    expect(html).toContain("let clockInReviews = {};");
+    expect(html).toContain("let clockInStartDate = null;");
+    // Records are NOT stored inside dashboards/{date}: only Immanuel's
+    // UID may write that record, and a whole-record save would wipe a
+    // supervisor's clock-in. They live in clockIns/{date} +
+    // clockInReviews/{date} (firebase/database.rules.json).
+    expect(html).not.toContain("dashData.clockIns =");
+    expect(html).not.toContain("dashData.clockInReviews =");
+    expect(html).toContain("database.ref(`clockIns/${dateKey}`)");
+    expect(html).toContain("database.ref(`clockInReviews/${dateKey}`)");
+    expect(html).toContain("database.ref(`clockIns/${dk}`)");
+    expect(html).toContain("database.ref(`clockInReviews/${dk}`)");
+    // The dashboard copy is still merged as a fallback for older saves.
+    expect(html).toContain("clockIns = (typeof EihClockIn !== 'undefined') ? EihClockIn.recordsFromArray(reportResults.clockIns) : {};");
+    expect(html).toContain("aggregated.clockIns = mergedClockInRecords;");
+    expect(html).toContain("aggregated.clockInReviews = mergedClockInReviews;");
+    // The start date lives in its own node too (the old settings/
+    // path has no rule in Immanuel's database rules).
+    expect(moduleSrc).toContain("clockInSettings/startDate");
+    expect(moduleSrc).not.toContain("settings/clockInStartDate");
+  });
+
+  it("hooks Status/Remark with a single call-out each, and never rewrites the Not Connected cells", () => {
+    expect(html).toContain("clockInStatusCellHtml(r, group, index, isDateRange)");
+    expect(html).toContain("clockInRemarkHtml(r, isDateRange)");
+    // The hooks are guarded: with no clock-in module the page renders as before.
+    expect(html).toContain("if (typeof clockInStatusCellHtml === 'function')");
+    expect(html).toContain("(typeof clockInRemarkHtml === 'function')");
+  });
+
+  it("the Clock-In view copy states the field rule plainly (no self-service field clock-in without a video call)", () => {
+    expect(moduleSrc).toContain("no self-service field clock-in");
+    expect(moduleSrc).toContain("video call");
+    expect(moduleSrc).toContain("No clockin detected");
+    expect(moduleSrc).toContain("pending supervisor approval");
+  });
+
+  it("the Command Center table itself is untouched (Worker B's region) — the patch wraps it instead", () => {
+    expect(moduleSrc).toContain("clockInPatchCcTable");
+    expect(moduleSrc).toContain("_ccTableOrig");
+    // ccTable's row template in index.html has no clock-in references.
+    const ccScript = html.match(/<script id="ccScript">([\s\S]*?)<\/script>/)?.[1] || "";
+    expect(ccScript).not.toContain("clockIn");
+    expect(ccScript).not.toContain("No clockin detected");
+  });
+});
+
+/* ---------- Realtime Database rules (firebase/database.rules.json) ---------- */
+const OWNER_UID = "DYF3J9cWSQgSeGQu925tcef8mdU2";
+const ORIGINAL_RTDB_NODES = [
+  "dashboards", "dashboardData", "mappings", "pairings", "feederLookup", "dtLookup",
+  "feederOverrides", "lastFid", "feederCompletionStatus", "monthlyPerformance",
+  "feederRemarks", "provisionalEnumerators", "historyLinks", "staffHistory",
+  "callbackFormConfig", "callbackFormRegistry", "supervisionList",
+  "enumeratorPhones", "enumeratorStaffIds",
+];
+const rulesJson = JSON.parse(readFileSync(join(__dirname, "../../firebase/database.rules.json"), "utf8"));
+
+describe("Clock-In — Realtime Database rules (firebase/database.rules.json)", () => {
+  it("is valid JSON with the root closed and every original node unchanged (read open, write owner-only)", () => {
+    const rules = rulesJson.rules;
+    expect(rules[".read"]).toBe(false);
+    expect(rules[".write"]).toBe(false);
+    for (const node of ORIGINAL_RTDB_NODES) {
+      expect(rules[node], `node ${node} missing from database.rules.json`).toBeDefined();
+      expect(rules[node][".read"]).toBe(true);
+      expect(rules[node][".write"]).toBe(`auth.uid === '${OWNER_UID}'`);
+    }
+  });
+
+  it("adds clockIns + clockInReviews (read open, write owner OR a supervisor listed under `supervisors`)", () => {
+    const rules = rulesJson.rules;
+    for (const node of ["clockIns", "clockInReviews"]) {
+      expect(rules[node][".read"]).toBe(true);
+      expect(rules[node][".write"]).toContain(`auth.uid === '${OWNER_UID}'`);
+      expect(rules[node][".write"]).toContain("root.child('supervisors').child(auth.uid).val() === true");
+    }
+  });
+
+  it("adds clockInSettings (start date, admin/owner writes only) and supervisors (owner-only read/write)", () => {
+    const rules = rulesJson.rules;
+    expect(rules.clockInSettings[".read"]).toBe(true);
+    expect(rules.clockInSettings[".write"]).toBe(`auth.uid === '${OWNER_UID}'`);
+    expect(rules.supervisors[".read"]).toBe(`auth.uid === '${OWNER_UID}'`);
+    expect(rules.supervisors[".write"]).toBe(`auth.uid === '${OWNER_UID}'`);
+  });
+});
+
+/* ---------- Permission-denied path ---------- */
+describe("Clock-In — permission-denied path (a supervisor without access hears it plainly)", () => {
+  it("writeDeniedText gives a supervisor the exact grant message, and anyone else a generic one", () => {
+    expect(ci.writeDeniedText("supervisor")).toBe("Supervisor access not set up yet — ask the admin to grant it in the Clock-In view.");
+    expect(ci.writeDeniedText("admin")).toContain("ask the admin to check supervisor access");
+    expect(ci.writeDeniedText("unknown")).toContain("Could not save to the shared clock-in register");
+  });
+});
+
+/** Clear every clock-in key this machine's localStorage mirror holds, so a
+    fresh sandbox starts clean. (v18.1 removed the unsigned save path, so
+    no new eih.clockIns.* key is ever written — this only sweeps leftovers
+    from an older run, plus the start-date / view keys the tests set.) */
+function clearClockInLocal() {
+  for (let i = localStorage.length - 1; i >= 0; i--) {
+    const k = localStorage.key(i);
+    if (k && (k.indexOf("eih.clockIns.") === 0 || k === "eih.clockInStartDate" || k === "eih_view")) localStorage.removeItem(k);
+  }
+}
+
+/** Minimal in-memory Realtime Database stub: ref(path).once/.set/.remove. */
+function makeDbStub(store: Record<string, any> = {}, failPaths: Record<string, any> = {}) {
+  const calls: any[] = [];
+  const ref = (path: string): any => ({
+    once: async () => ({ val: () => (path in store ? store[path] : null) }),
+    set: async (v: any) => {
+      if (failPaths[path]) throw failPaths[path];
+      store[path] = v;
+      calls.push({ op: "set", path, v });
+    },
+    remove: async () => {
+      if (failPaths[path]) throw failPaths[path];
+      delete store[path];
+      calls.push({ op: "remove", path });
+    },
+    child: (c: string) => ref(path + "/" + c),
+  });
+  return { store, calls, ref };
+}
+
+function seedPersistMap() {
+  const map: Record<string, any> = {};
+  ci.clockIn(map, "ada", { dateKey: DAY, via: "id", input: "AEDC-001", now: "2026-12-10T07:30:00" });
+  ci.verifyRecord(map, "ada", DAY, "sup@aedc");
+  ci.clockIn(map, "bola", { dateKey: DAY, via: "phone", input: "08037654321", now: "2026-12-10T07:45:00" });
+  return map;
+}
+
+describe("Clock-In — persistence to the clockIns / clockInReviews nodes", () => {
+  it("clockInPersistDay writes the day's records to clockIns/{date} (never dashboards/{date}) and merges with what is already there", async () => {
+    clearClockInLocal();
+    const existing = [{ u: "chidi", d: DAY, sid: "AEDC-003", ph: "", t: "08:15", ts: 1, loc: "Field", m: "video", st: "verified", vb: "sup@aedc", va: 2, paper: false, ua: 2 }];
+    const db = makeDbStub({ ["clockIns/" + DAY]: existing });
+    const sb = makePageSandbox({ firebaseInitialized: true, currentUser: { uid: "u-sup-1", email: "sup@aedc" }, database: db });
+    sb.clockIns = seedPersistMap();
+    const res = await (sb as any).clockInPersistDay(DAY);
+    expect(res).toBe("saved");
+    expect(db.calls.map((c: any) => c.path)).toEqual(["clockIns/" + DAY]);
+    const saved = db.store["clockIns/" + DAY];
+    expect(saved.map((r: any) => r.u).sort()).toEqual(["ada", "bola", "chidi"]);
+    expect(saved.find((r: any) => r.u === "ada").st).toBe("verified");
+  });
+
+  it("clockInPersistDay returns 'denied' (not a silent failure) when the rules refuse the write, and the plain message is shown", async () => {
+    clearClockInLocal();
+    const denied = Object.assign(new Error("PERMISSION_DENIED: Permission denied"), { code: "PERMISSION_DENIED" });
+    const db = makeDbStub({}, { ["clockIns/" + DAY]: denied });
+    const messages: string[] = [];
+    const sb = makePageSandbox({
+      firebaseInitialized: true,
+      currentUser: { uid: "u-sup-1", email: "sup@aedc" },
+      database: db,
+      showStatus: (msg: string) => messages.push(msg),
+    });
+    (sb as any).eihClockInRole = "supervisor";
+    sb.clockIns = seedPersistMap();
+    const res = await (sb as any).clockInPersistDay(DAY);
+    expect(res).toBe("denied");
+    expect(messages).toContain("Supervisor access not set up yet — ask the admin to grant it in the Clock-In view.");
+  });
+
+  it("clockInPersistDay does nothing when signed out (no write attempted)", async () => {
+    clearClockInLocal();
+    const db = makeDbStub();
+    const sb = makePageSandbox({ firebaseInitialized: true, currentUser: null, database: db });
+    sb.clockIns = seedPersistMap();
+    const res = await (sb as any).clockInPersistDay(DAY);
+    expect(res).toBe("signed-out");
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it("clockInPersistReviewsForDates writes reviews to clockInReviews/{date}", async () => {
+    clearClockInLocal();
+    const db = makeDbStub();
+    const sb = makePageSandbox({ firebaseInitialized: true, currentUser: { uid: OWNER_UID, email: "admin@aedc" }, database: db });
+    sb.clockInReviews = { "flag-1": { id: "flag-1", d: DAY, s: "reviewed", by: "sup@aedc", at: 123 } };
+    await (sb as any).clockInPersistReviewsForDates([DAY]);
+    expect(db.calls.map((c: any) => c.path)).toEqual(["clockInReviews/" + DAY]);
+    expect(db.store["clockInReviews/" + DAY]).toHaveLength(1);
+    expect(db.store["clockInReviews/" + DAY][0].id).toBe("flag-1");
+  });
+
+  it("clockInSetStartDate writes clockInSettings/startDate for the admin, and refuses a supervisor", async () => {
+    clearClockInLocal();
+    document.body.innerHTML = '<input id="ciStartDate" type="date" value="2026-12-15">';
+    const messages: string[] = [];
+    const db = makeDbStub();
+    const sb = makePageSandbox({
+      firebaseInitialized: true,
+      currentUser: { uid: OWNER_UID, email: "admin@aedc" },
+      database: db,
+      showStatus: (msg: string) => messages.push(msg),
+    });
+    await (sb as any).clockInSetStartDate();
+    expect(db.store["clockInSettings/startDate"]).toBe("2026-12-15");
+    // A supervisor cannot move the start date.
+    sb.isAdminMode = false;
+    (sb as any).eihClockInRole = "supervisor";
+    document.body.innerHTML = '<input id="ciStartDate" type="date" value="2026-12-20">';
+    await (sb as any).clockInSetStartDate();
+    expect(db.store["clockInSettings/startDate"]).toBe("2026-12-15");
+    expect(messages).toContain("Only the admin can set the start date");
+    localStorage.removeItem("eih.clockInStartDate");
+  });
+});
+
+describe("Clock-In — supervisor access grant / revoke (admin only)", () => {
+  it("grant writes supervisors/{uid} = true and revoke removes it", async () => {
+    clearClockInLocal();
+    const db = makeDbStub();
+    const sb = makePageSandbox({ firebaseInitialized: true, currentUser: { uid: OWNER_UID, email: "admin@aedc" }, database: db });
+    expect(await (sb as any).clockInGrantSupervisor("uid-sup-1")).toBe(true);
+    expect(db.store["supervisors/uid-sup-1"]).toBe(true);
+    expect(await (sb as any).clockInRevokeSupervisor("uid-sup-1")).toBe(true);
+    expect("supervisors/uid-sup-1" in db.store).toBe(false);
+    expect(db.calls.map((c: any) => `${c.op}:${c.path}`)).toEqual(["set:supervisors/uid-sup-1", "remove:supervisors/uid-sup-1"]);
+  });
+
+  it("a non-admin cannot grant or revoke (no write attempted)", async () => {
+    clearClockInLocal();
+    const db = makeDbStub();
+    const sb = makePageSandbox({ firebaseInitialized: true, currentUser: { uid: "u-sup-1", email: "sup@aedc" }, database: db, isAdminMode: false });
+    expect(await (sb as any).clockInGrantSupervisor("uid-sup-2")).toBe(false);
+    expect(await (sb as any).clockInRevokeSupervisor("uid-sup-2")).toBe(false);
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it("a denied grant says plainly that only Immanuel (the account owner) can change supervisor access", async () => {
+    clearClockInLocal();
+    const denied = Object.assign(new Error("PERMISSION_DENIED: Permission denied"), { code: "PERMISSION_DENIED" });
+    const db = makeDbStub({}, { "supervisors/uid-sup-2": denied });
+    const messages: string[] = [];
+    const sb = makePageSandbox({
+      firebaseInitialized: true,
+      currentUser: { uid: OWNER_UID, email: "admin@aedc" },
+      database: db,
+      showStatus: (msg: string) => messages.push(msg),
+    });
+    expect(await (sb as any).clockInGrantSupervisor("uid-sup-2")).toBe(false);
+    expect(messages.some((m) => m.includes("only Immanuel (the account owner) can change supervisor access"))).toBe(true);
+  });
+});
+
+/* ---------- Supervisor management section in the Clock-In view ---------- */
+describe("Clock-In — supervisor management section in the view", () => {
+  function firebaseForSupervisors(list: { uid: string; email: string }[]) {
+    return {
+      firestore: () => ({
+        collection: (name: string) => ({
+          where: () => ({
+            get: async () => ({ forEach: (cb: any) => list.forEach((s) => cb({ id: s.uid, data: () => ({ email: s.email }) })) }),
+          }),
+          doc: (id: string) => ({
+            get: async () => ({ exists: true, data: () => ({ role: id === OWNER_UID ? "admin" : "supervisor" }) }),
+          }),
+        }),
+      }),
+      auth: () => ({ onAuthStateChanged: () => {} }),
+    };
+  }
+
+  function viewBody() {
+    clearClockInLocal();
+    document.body.innerHTML = '<div id="dashboardCapture"><div class="gis-hero"></div><div id="clockInRoot"></div></div>';
+  }
+
+  it("admin sees the Supervisor access section with role supervisors listed for one-click grant/revoke", async () => {
+    viewBody();
+    const db = makeDbStub({ supervisors: { "uid-sup-1": true } });
+    const sb = makePageSandbox({
+      isAdminMode: true,
+      firebaseInitialized: true,
+      currentUser: { uid: OWNER_UID, email: "admin@aedc" },
+      database: db,
+      firebase: firebaseForSupervisors([
+        { uid: "uid-sup-1", email: "sup1@aedc" },
+        { uid: "uid-sup-2", email: "sup2@aedc" },
+      ]),
+    });
+    await (sb as any).clockInLoadSupervisors();
+    (sb as any).clockInApplyMode(true);
+    const out = document.getElementById("clockInRoot")!.innerHTML;
+    expect(out).toContain("Supervisor access");
+    expect(out).toContain("sup1@aedc");
+    expect(out).toContain("sup2@aedc");
+    expect(out).toContain("Grant access"); // sup-2 not granted yet
+    expect(out).toContain("Revoke"); // sup-1 already granted
+    expect(out).toContain('id="ciSupUid"');
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+
+  it("a supervisor never sees the Supervisor access section or the start-date setter, but keeps the field + verify powers", () => {
+    viewBody();
+    const sb = makePageSandbox({ isAdminMode: false, firebaseInitialized: true, currentUser: { uid: "u-sup-1", email: "sup@aedc" }, database: makeDbStub() });
+    (sb as any).eihClockInRole = "supervisor";
+    (sb as any).clockInApplyMode(true);
+    const out = document.getElementById("clockInRoot")!.innerHTML;
+    expect(out).not.toContain("Supervisor access");
+    expect(out).toContain("Field — video call confirmed");
+    expect(out).toContain("Only an admin can change it");
+    expect(out).not.toContain("Set start date");
+    expect(out).toContain("Clock in — supervisor records attendance");
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+});
+
+/* ---------- v18.1: supervisor flow — name first, confirm, verified straight away, Undo; unsigned records nothing ---------- */
+describe("Clock-In — supervisor flow v18.1 (name first, confirm, verified, Undo)", () => {
+  const PEOPLE = {
+    dateKey: DAY, endDateKey: DAY, isDateRange: false,
+    aedc: {
+      results: [
+        { username: "ada", fullname: "Ada A", total: 12, status: "present", savedFeeder: "" },
+        { username: "bola", fullname: "Bola B", total: 3, status: "present", savedFeeder: "" },
+        { username: "chidi", fullname: "Chidi C", total: 0, status: "present", savedFeeder: "" },
+      ],
+    },
+    bss: { results: [] },
+    nysc: { results: [] },
+  };
+
+  function supervisorBox(confirmResult: boolean | "none" = true) {
+    clearClockInLocal();
+    document.body.innerHTML = '<div id="dashboardCapture"><div class="gis-hero"></div><div id="clockInRoot"></div></div>';
+    const db = makeDbStub();
+    const sb = makePageSandbox({
+      isAdminMode: false,
+      firebaseInitialized: true,
+      currentUser: { uid: "u-sup-1", email: "sup@aedc" },
+      database: db,
+      reportResults: PEOPLE,
+    });
+    (sb as any).window = sb;
+    (sb as any).eihStaffIds = staffIds;
+    (sb as any).eihPhones = phones;
+    (sb as any).eihClockInRole = "supervisor";
+    (sb as any).setTimeout = setTimeout;
+    (sb as any).clearTimeout = clearTimeout;
+    if (confirmResult !== "none") (sb as any).confirm = () => confirmResult;
+    (sb as any).clockInApplyMode(true);
+    return { sb, db };
+  }
+
+  function typeId(sb: Record<string, unknown>, value: string) {
+    (document.getElementById("ciInput") as HTMLInputElement).value = value;
+    (sb as any).clockInUpdatePreview();
+  }
+
+  it("core clockIn with verified:true creates a verified record (Office/id and Field/video)", () => {
+    const map: Record<string, any> = {};
+    const office = ci.clockIn(map, "bola", { dateKey: DAY, via: "id", input: "AEDC-002", location: "Office", verified: true, verifiedBy: "sup@aedc", now: "2026-12-10T07:30:00" });
+    expect(office.record.st).toBe("verified");
+    expect(office.record.vb).toBe("sup@aedc");
+    expect(office.record.loc).toBe("Office");
+    expect(office.record.m).toBe("id");
+    const field = ci.clockIn(map, "chidi", { dateKey: DAY, via: "phone", input: "09021234567", location: "Field", method: "video", verified: true, verifiedBy: "sup@aedc", now: "2026-12-10T08:15:00" });
+    expect(field.record.st).toBe("verified");
+    expect(field.record.loc).toBe("Field");
+    expect(field.record.m).toBe("video");
+    expect(field.record.vb).toBe("sup@aedc");
+  });
+
+  it("typing a Staff ID pops the person's name up BEFORE anything is recorded; confirming records it verified straight away", async () => {
+    const { sb, db } = supervisorBox();
+    const today = ci.todayKey();
+    typeId(sb, "AEDC-002");
+    expect(document.getElementById("ciPreview")!.innerHTML).toContain("Bola B");
+    expect(document.getElementById("ciPreview")!.innerHTML).toContain("Press <b>Clock in</b> to confirm");
+    expect((sb as any).clockIns).toEqual({});
+    (sb as any).clockInDoClockIn();
+    const rec = (sb as any).clockIns["bola::" + today];
+    expect(rec).toBeDefined();
+    expect(rec.st).toBe("verified");
+    expect(rec.vb).toBe("sup@aedc");
+    expect(rec.loc).toBe("Office");
+    expect(rec.m).toBe("id");
+    expect(rec.t).toBeDefined();
+    const result = document.getElementById("ciResult")!.innerHTML;
+    expect(result).toContain("Bola B clocked in");
+    expect(result).toContain("verified by you");
+    expect(result).toContain("Undo this clock-in");
+    // It reached the shared register too (clockIns/{date}), verified.
+    await (sb as any).clockInPersistDay(today);
+    expect((db.store["clockIns/" + today] || []).find((r: any) => r.u === "bola")?.st).toBe("verified");
+  });
+
+  it("the live lookup is debounced (~300ms): typing alone does not record, and the name appears after the pause", async () => {
+    const { sb } = supervisorBox();
+    (document.getElementById("ciInput") as HTMLInputElement).value = "AEDC-002";
+    (sb as any).clockInPreviewDebounced();
+    expect(document.getElementById("ciPreview")!.innerHTML).not.toContain("Bola B");
+    await new Promise((r) => setTimeout(r, 350));
+    expect(document.getElementById("ciPreview")!.innerHTML).toContain("Bola B");
+    expect((sb as any).clockIns).toEqual({});
+  });
+
+  it("unknown ID/phone shows 'No staff found' in the preview and records nothing", () => {
+    const { sb } = supervisorBox();
+    typeId(sb, "AEDC-999");
+    expect(document.getElementById("ciPreview")!.innerHTML).toContain("No staff found");
+    (sb as any).clockInDoClockIn();
+    expect((sb as any).clockIns).toEqual({});
+    expect(document.getElementById("ciResult")!.innerHTML).toContain("No staff found");
+  });
+
+  it("picking Field records a verified Field clock-in (method video) after the confirm names the person, the location and the verifier", () => {
+    const { sb } = supervisorBox();
+    const today = ci.todayKey();
+    (document.querySelector('input[name="ciLocChoice"][value="Field"]') as HTMLInputElement).checked = true;
+    typeId(sb, "08037654321");
+    expect(document.getElementById("ciPreview")!.innerHTML).toContain("Bola B");
+    expect(document.getElementById("ciPreview")!.innerHTML).toContain("Field");
+    (sb as any).clockInDoClockIn();
+    const rec = (sb as any).clockIns["bola::" + today];
+    expect(rec.st).toBe("verified");
+    expect(rec.loc).toBe("Field");
+    expect(rec.m).toBe("video");
+    expect(rec.vb).toBe("sup@aedc");
+  });
+
+  it("saying No to the confirm prompt records nothing", () => {
+    const { sb } = supervisorBox(false);
+    typeId(sb, "AEDC-002");
+    (sb as any).clockInDoClockIn();
+    expect((sb as any).clockIns).toEqual({});
+  });
+
+  it("a person already clocked in today shows that record in the preview instead of a fresh clock-in, and the button is disabled", () => {
+    const { sb } = supervisorBox();
+    const today = ci.todayKey();
+    ci.clockIn((sb as any).clockIns, "bola", { dateKey: today, via: "id", input: "AEDC-002", verified: true, verifiedBy: "sup@aedc", now: today + "T07:30:00" });
+    typeId(sb, "AEDC-002");
+    const preview = document.getElementById("ciPreview")!.innerHTML;
+    expect(preview).toContain("already clocked in today");
+    expect(preview).toContain("verified");
+    expect((document.getElementById("ciClockInBtn") as HTMLButtonElement).disabled).toBe(true);
+    (sb as any).clockInDoClockIn();
+    expect(document.getElementById("ciResult")!.innerHTML).toContain("already clocked in today");
+    expect(Object.keys((sb as any).clockIns)).toHaveLength(1);
+  });
+
+  it("Undo deletes the record just made (no second confirm) and the person can clock in again immediately", () => {
+    const { sb } = supervisorBox();
+    const today = ci.todayKey();
+    typeId(sb, "AEDC-002");
+    (sb as any).clockInDoClockIn();
+    expect((sb as any).clockIns["bola::" + today]).toBeDefined();
+    (sb as any).clockInUndoClockIn("bola", today);
+    expect((sb as any).clockIns["bola::" + today]).toBeUndefined();
+    expect(document.getElementById("ciResult")!.innerHTML).toContain("Undone");
+    expect(document.getElementById("ciResult")!.innerHTML).toContain("can be clocked in again");
+    // Clock in again right away — verified, as before.
+    typeId(sb, "AEDC-002");
+    (sb as any).clockInDoClockIn();
+    expect((sb as any).clockIns["bola::" + today]?.st).toBe("verified");
+  });
+
+  it("UNSIGNED: the Clock in button is disabled, the box says so plainly, and an attempt records NOTHING — no pending record, no on-device queue", () => {
+    clearClockInLocal();
+    document.body.innerHTML = '<div id="dashboardCapture"><div class="gis-hero"></div><div id="clockInRoot"></div></div>';
+    const db = makeDbStub();
+    const sb = makePageSandbox({
+      isAdminMode: false,
+      firebaseInitialized: true,
+      currentUser: null,
+      database: db,
+      reportResults: PEOPLE,
+    });
+    (sb as any).window = sb;
+    (sb as any).eihStaffIds = staffIds;
+    (sb as any).eihPhones = phones;
+    (sb as any).clockInApplyMode(true);
+    expect((document.getElementById("ciClockInBtn") as HTMLButtonElement).disabled).toBe(true);
+    expect(document.getElementById("clockInRoot")!.innerHTML).toContain("Not signed in — sign in as a supervisor or admin to clock someone in");
+    (document.getElementById("ciInput") as HTMLInputElement).value = "AEDC-002";
+    (sb as any).clockInDoClockIn();
+    expect((sb as any).clockIns).toEqual({});
+    expect(db.calls).toHaveLength(0);
+    expect(document.getElementById("ciResult")!.innerHTML).toContain("Sign in as a supervisor or admin to clock someone in");
+    // Nothing queued on the device either: no local clock-in keys exist.
+    const leftover: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.indexOf("eih.clockIns.") === 0) leftover.push(k);
+    }
+    expect(leftover).toEqual([]);
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+
+  it("the view has Office / Field radios in the main box and NO separate Field section any more", () => {
+    const { sb } = supervisorBox();
+    const out = document.getElementById("clockInRoot")!.innerHTML;
+    expect(out).toContain('name="ciLocChoice"');
+    expect(out).toContain("Field — video call confirmed");
+    expect(out).not.toContain('id="ciFieldPerson"');
+    expect(out).not.toContain("Record field clock-in");
+    expect((sb as any).clockInDoField).toBeUndefined();
+  });
+});
+
+/* ---------- Supervisor sign-in + restricted view (legacy page) ---------- */
+function makeSignInSandbox(overrides: Record<string, unknown> = {}) {
+  document.body.innerHTML = `
+    <div id="accessModal"><input id="adminEmail"><input id="adminPassword"><button id="adminLoginBtn">Sign in</button><div id="adminLoginError" class="hidden"></div></div>
+    <div id="mainContent" style="display:none"><span id="accessBadge"></span>
+      <div id="content-data"></div><div id="content-mapping"></div><div id="content-dashboard"></div><div id="content-monthly"></div>
+    </div>
+    <span id="accessBadgeHero"></span>`;
+  const sb: Record<string, unknown> = {
+    console,
+    document,
+    localStorage,
+    EIH_OWNER_UID: OWNER_UID,
+    isAdminMode: false,
+    isSupervisorMode: false,
+    currentUser: null,
+    showStatus: () => {},
+    switchTab: (t: string) => {
+      sb.__tab = t;
+    },
+    loadMappingsFromCloud: async () => {},
+    loadPairingsFromCloud: async () => {},
+    loadSavedDashboards: async () => {},
+    loadFeederLookupFromCloud: async () => {},
+    loadLastFidFromCloud: async () => {},
+    loadFeederOverridesFromCloud: async () => {},
+    loadFeederCompletionStatusFromCloud: async () => {},
+    loadProvisionalFromCloud: async () => {},
+    loadHistoryLinksFromCloud: async () => {},
+    loadLatestDashboard: async () => {},
+    mpLoadSavedMonths: () => {},
+    renderSavedDatesList: () => {},
+    syncTargetInputMode: () => {},
+    clockInDetectRole: () => {},
+    clockInFlushLocal: () => {},
+    ...overrides,
+  };
+  vm.createContext(sb);
+  for (const name of ["resolveLoginEmailLegacy", "roleToAccessMode", "routeSignedInUser", "applyAdminMode", "applySupervisorMode", "applyPublicModeSignedIn", "enterAdminMode", "enterPublicMode"]) {
+    vm.runInContext(extractFn(html, name), sb);
+  }
+  return sb;
+}
+
+function makeAuthFirebase(roleByUid: Record<string, string>, usernames: Record<string, string>, emailToUid: Record<string, string>) {
+  const signInCalls: string[] = [];
+  return {
+    signInCalls,
+    stub: {
+      firestore: () => ({
+        collection: (name: string) => ({
+          doc: (id: string) => ({
+            get: async () => {
+              if (name === "usernames") {
+                const email = usernames[id];
+                return email ? { exists: true, data: () => ({ email }) } : { exists: false, data: () => ({}) };
+              }
+              const role = roleByUid[id];
+              return role ? { exists: true, data: () => ({ role }) } : { exists: false, data: () => ({}) };
+            },
+          }),
+        }),
+      }),
+      auth: () => ({
+        signInWithEmailAndPassword: async (email: string, _pw: string) => {
+          signInCalls.push(email);
+          return { user: { uid: emailToUid[email], email } };
+        },
+        signOut: async () => {},
+      }),
+    },
+  };
+}
+
+describe("Supervisor sign-in + restricted view (legacy page)", () => {
+  it("roleToAccessMode: admin or the owner UID → admin; supervisor → supervisor; anyone else → public", () => {
+    const sb = makeSignInSandbox();
+    const fn = (sb as any).roleToAccessMode;
+    expect(fn("admin", "u-other")).toBe("admin");
+    expect(fn(null, OWNER_UID)).toBe("admin"); // owner fallback when the role read fails
+    expect(fn("supervisor", "u-sup-1")).toBe("supervisor");
+    expect(fn("none", "u-plain")).toBe("public");
+    expect(fn(null, "u-plain")).toBe("public");
+  });
+
+  it("supervisor sign-in lands in the supervisor view: public dashboard + Clock-In, no admin mode, no admin controls", () => {
+    const sb = makeSignInSandbox();
+    (sb as any).applySupervisorMode({ uid: "u-sup-1", email: "sup@aedc" });
+    expect(sb.isSupervisorMode).toBe(true);
+    expect(sb.isAdminMode).toBe(false);
+    expect(document.body.classList.contains("supervisor-mode")).toBe(true);
+    expect(document.body.classList.contains("admin-mode")).toBe(false);
+    expect(document.getElementById("accessBadge")!.textContent).toBe("👤 Supervisor View");
+    expect(document.getElementById("mainContent")!.style.display).toBe("block");
+    expect(document.getElementById("accessModal")!.classList.contains("hidden")).toBe(true);
+    expect((sb as any).__tab).toBe("dashboard");
+    // No admin-mode class means every .admin-only control (Save to
+    // Cloud, NC approvals, Data Upload / Mapping tabs, editing) stays hidden.
+    expect(document.body.classList.contains("admin-mode")).toBe(false);
+  });
+
+  it("admin sign-in still lands in full admin mode", () => {
+    const sb = makeSignInSandbox();
+    (sb as any).applyAdminMode({ uid: OWNER_UID, email: "admin@aedc" });
+    expect(sb.isAdminMode).toBe(true);
+    expect(sb.isSupervisorMode).toBe(false);
+    expect(document.body.classList.contains("admin-mode")).toBe(true);
+    expect(document.getElementById("accessBadge")!.textContent).toBe("🔑 Admin Mode");
+    expect((sb as any).__tab).toBe("data");
+  });
+
+  it("a supervisor signs in with their Field Manager username + password and lands in the supervisor view", async () => {
+    const auth = makeAuthFirebase({ "u-sup-1": "supervisor" }, { "ada.sup": "ada@x.com" }, { "ada@x.com": "u-sup-1" });
+    const sb = makeSignInSandbox({ firebase: auth.stub });
+    (document.getElementById("adminEmail") as HTMLInputElement).value = "ada.sup";
+    (document.getElementById("adminPassword") as HTMLInputElement).value = "pw123";
+    await (sb as any).enterAdminMode();
+    expect(auth.signInCalls).toEqual(["ada@x.com"]); // username resolved to the mapped email
+    expect(sb.isSupervisorMode).toBe(true);
+    expect(sb.isAdminMode).toBe(false);
+    expect(document.getElementById("accessBadge")!.textContent).toBe("👤 Supervisor View");
+  });
+
+  it("an admin signs in with email and lands in admin mode", async () => {
+    const auth = makeAuthFirebase({ [OWNER_UID]: "admin" }, {}, { "admin@aedc": OWNER_UID });
+    const sb = makeSignInSandbox({ firebase: auth.stub });
+    (document.getElementById("adminEmail") as HTMLInputElement).value = "admin@aedc";
+    (document.getElementById("adminPassword") as HTMLInputElement).value = "pw123";
+    await (sb as any).enterAdminMode();
+    expect(auth.signInCalls).toEqual(["admin@aedc"]);
+    expect(sb.isAdminMode).toBe(true);
+    expect(sb.isSupervisorMode).toBe(false);
+  });
+
+  it("an unknown username fails with the generic message and never reaches sign-in", async () => {
+    const auth = makeAuthFirebase({ "u-sup-1": "supervisor" }, { "ada.sup": "ada@x.com" }, { "ada@x.com": "u-sup-1" });
+    const sb = makeSignInSandbox({ firebase: auth.stub });
+    (document.getElementById("adminEmail") as HTMLInputElement).value = "nobody.here";
+    (document.getElementById("adminPassword") as HTMLInputElement).value = "pw123";
+    await (sb as any).enterAdminMode();
+    expect(auth.signInCalls).toEqual([]);
+    expect(document.getElementById("adminLoginError")!.textContent).toBe("Wrong username/email or password.");
+    expect(sb.isAdminMode).toBe(false);
+    expect(sb.isSupervisorMode).toBe(false);
+  });
+
+  it("the sign-in box is a general staff sign-in now (username or email), not admin-only", () => {
+    expect(html).toContain("Staff sign-in");
+    expect(html).toContain('placeholder="Email or username"');
+    expect(html).toContain(">Sign in</button>");
+    expect(html).toContain('id="adminEmail" placeholder="Email or username"');
+    expect(html).not.toContain("Login as Admin");
+  });
+
+  it("a supervisor cannot trigger a Not Connected approval: the Approve/Revoke button only renders for admins", () => {
+    const sb: Record<string, unknown> = { console, isAdminMode: true };
+    vm.createContext(sb);
+    for (const name of ["ncNotConnParts", "ncNotConnLines", "ncNotConnDisplay", "ncNotConnCell"]) vm.runInContext(extractFn(html, name), sb);
+    const row = { username: "ada", fullname: "Ada A", notConn: 5, notConnApproved: 0, notConnTotal: 5 };
+    const adminCell = (sb as any).ncNotConnCell(row, "aedc", 0, "#bfdbfe");
+    expect(adminCell).toContain("✓ Approve");
+    (sb as any).isAdminMode = false; // supervisor / public
+    const supCell = (sb as any).ncNotConnCell(row, "aedc", 0, "#bfdbfe");
+    expect(supCell).not.toContain("Approve");
+    expect(supCell).not.toContain("Revoke");
+    expect(supCell).toContain("5"); // the total still shows
+    const approvedRow = { username: "ada", fullname: "Ada A", notConn: 0, notConnApproved: 3, notConnTotal: 3 };
+    (sb as any).isAdminMode = true;
+    expect((sb as any).ncNotConnCell(approvedRow, "aedc", 0, "#bfdbfe")).toContain("↩ Revoke");
+    (sb as any).isAdminMode = false;
+    expect((sb as any).ncNotConnCell(approvedRow, "aedc", 0, "#bfdbfe")).not.toContain("Revoke");
+  });
+
+  it("a supervisor cannot trigger a dashboard save: the function itself refuses non-admins (and the button is admin-only)", () => {
+    expect(html).toContain("if(!isAdminMode){showStatus('Only the admin can save the dashboard','error');return;}");
+    expect(html).toContain('onclick="saveDashboardToCloud()" class="admin-only');
+    expect(html).toContain(".supervisor-mode #logoutBtn");
+  });
+});
