@@ -53,7 +53,7 @@ function makeSandbox(overrides: Record<string, unknown> = {}) {
   if (!ncConst) throw new Error("NC_PENDING_REMARK not found in index.html");
   vm.runInContext(ncConst[0], sandbox);
   // Helpers + the functions under test, taken verbatim from the page.
-  for (const name of ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccTable", "ccNcPending", "ccFeederStatus", "ccFeederBadge", "ccDirectIndirectLines", "ccCustFooterCell"]) {
+  for (const name of ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccTable", "ccNcPending", "ccFeederStatus", "ccFeederBadge", "ccDirectIndirectLines", "ccCustFooterCell", "ccNotConnTotalOf", "ccNotConnCell", "ccNotConnFooterCell"]) {
     vm.runInContext(extractFn(html, name), sandbox);
   }
   // shortFeederName is called by ccTable (and renderFeederNetwork) — take
@@ -209,9 +209,11 @@ describe("Command Center Not Connected in dark theme + feeder status (v9)", () =
     // The other headings span both header rows.
     expect(out).toContain('<th rowspan="2">S/N</th>');
     expect(out).toContain('<th rowspan="2">Remark</th>');
-    // Footer still lines up: Cust 23, Not Conn. 12, Total 46.
+    // Footer still lines up: Cust 23, Not Conn. total 15 (✓ 3 approved · 12 pending), Total 46.
     expect(out).toContain('<td class="n">23</td>');
-    expect(out).toContain('<td class="n">12</td>');
+    expect(out).toContain('>15 <span');
+    expect(out).toContain("✓ 3 approved");
+    expect(out).toContain("12 pending");
     expect(out).toContain('<td class="n">46</td>');
   });
 
@@ -223,10 +225,24 @@ describe("Command Center Not Connected in dark theme + feeder status (v9)", () =
     const out = document.getElementById("ccTbl")!.innerHTML;
     expect(out).toContain("(+3)");
     expect(out).toContain("Not Connected pending review and approval by supervisor");
+    // v18: each Not Conn. cell shows its TOTAL, with approved/pending underneath.
+    const adaRow = out.split("</tr>").find((r) => r.includes("Adaeze Okonkwo"))!;
+    expect(adaRow).toContain(">5<span");
+    expect(adaRow).toContain("5 pending");
+    expect(adaRow).not.toContain("approved");
+    const bolaRow = out.split("</tr>").find((r) => r.includes("Bola Adeyemi"))!;
+    expect(bolaRow).toContain(">3<span");
+    expect(bolaRow).toContain("✓ 3 approved");
+    expect(bolaRow).not.toContain("pending");
+    const chidiRow = out.split("</tr>").find((r) => r.includes("Chidi Eze"))!;
+    expect(chidiRow).toContain(">7<span");
+    expect(chidiRow).toContain("7 pending");
     // Theme-aware colours only: no hardcoded dark-brown/amber that vanishes on the dark theme.
     for (const bad of ["#92400e", "#b45309", "#d97706", "#15803d"]) expect(out).not.toContain(bad);
     expect(out).toContain("color:var(--wa)");
     expect(out).toContain("color:var(--ok)");
+    // v18.1: the Not Connected header has no amber colour of its own — it looks like the Cust header next to it.
+    expect(out).not.toContain("color:var(--wa);font-size:10px");
     // Attendance chips are theme-aware too.
     (sb as any).ccAttendance();
     const chips = document.getElementById("ccCh")!.innerHTML;
@@ -283,6 +299,95 @@ describe("Command Center Not Connected in dark theme + feeder status (v9)", () =
     expect((sb as any).ccFeederStatus("Feeder Y")).toBe("");
     expect(html).toContain("fcs,");
     expect(html).toContain("window.CC_EXPORT.fcs");
+  });
+});
+
+describe("Command Center Not Connected total always shows (v18)", () => {
+  // Same 1 Dec 2026 fixture, with notConnTotal carried like the live rows:
+  // Adaeze 5 pending, Bola 3 approved, Chidi 7 pending — total 15.
+  const totRows = [
+    { username: "ada1", fullname: "Adaeze Okonkwo", dss: 3, ht: 4, cust: 12, notConn: 5, notConnApproved: 0, notConnTotal: 5, lt: 6, issues: 1, total: 26, status: "present", excuseRemark: "", excuseApproval: "", zeroRemark: "" },
+    { username: "bola1", fullname: "Bola Adeyemi", dss: 2, ht: 1, cust: 11, notConn: 0, notConnApproved: 3, notConnTotal: 3, lt: 3, issues: 0, total: 17, status: "present", excuseRemark: "", excuseApproval: "", zeroRemark: "" },
+    { username: "chidi1", fullname: "Chidi Eze", dss: 1, ht: 0, cust: 0, notConn: 7, notConnApproved: 0, notConnTotal: 7, lt: 2, issues: 0, total: 3, status: "present", excuseRemark: "", excuseApproval: "", zeroRemark: "" },
+  ];
+
+  it("ccNotConnCell / ccNotConnFooterCell: total first, approved/pending underneath, '-' only when empty", () => {
+    const sb = makeSandbox();
+    const fns = sb as any;
+    // Partly approved: total 8, both parts underneath.
+    expect(fns.ccNotConnTotalOf({ notConn: 5, notConnApproved: 3, notConnTotal: 8 })).toBe(8);
+    const ada = fns.ccNotConnCell({ notConn: 5, notConnApproved: 3, notConnTotal: 8 });
+    expect(ada.startsWith("8<span")).toBe(true);
+    expect(ada).toContain("✓ 3 approved");
+    expect(ada).toContain("5 pending");
+    // Fully approved: total still shows, only the approved line.
+    const bola = fns.ccNotConnCell({ notConn: 0, notConnApproved: 3, notConnTotal: 3 });
+    expect(bola.startsWith("3<span")).toBe(true);
+    expect(bola).toContain("✓ 3 approved");
+    expect(bola).not.toContain("pending");
+    // Nothing approved: total with only the pending line.
+    const chidi = fns.ccNotConnCell({ notConn: 7, notConnApproved: 0, notConnTotal: 7 });
+    expect(chidi.startsWith("7<span")).toBe(true);
+    expect(chidi).toContain("7 pending");
+    expect(chidi).not.toContain("approved");
+    // No Not Connected at all, and old rows without notConnTotal.
+    expect(fns.ccNotConnCell({ cust: 10 })).toBe("-");
+    expect(fns.ccNotConnTotalOf({ notConn: 5, notConnApproved: 3 })).toBe(8);
+    // Footer sums the same way; '0' with no split when there is nothing.
+    expect(fns.ccNotConnFooterCell(totRows)).toContain("15");
+    expect(fns.ccNotConnFooterCell(totRows)).toContain("✓ 3 approved");
+    expect(fns.ccNotConnFooterCell(totRows)).toContain("12 pending");
+    expect(fns.ccNotConnFooterCell([{ notConn: 0, notConnApproved: 3, notConnTotal: 3 }])).toContain("3");
+    expect(fns.ccNotConnFooterCell([{ notConn: 0, notConnApproved: 3, notConnTotal: 3 }])).not.toContain("pending");
+    expect(fns.ccNotConnFooterCell([])).toBe("0");
+    // Theme-aware colours only — no hardcoded colours in the new cells.
+    for (const bad of ["#92400e", "#b45309", "#d97706", "#15803d"]) {
+      expect(ada).not.toContain(bad);
+      expect(fns.ccNotConnFooterCell(totRows)).not.toContain(bad);
+    }
+    // v18.1: muted small text only (var(--mu)), and the footer split is stacked, not one combined line.
+    expect(ada).toContain("color:var(--mu)");
+    expect(ada).not.toContain("var(--ok)");
+    expect(ada).not.toContain("var(--wa)");
+    const foot = fns.ccNotConnFooterCell(totRows);
+    expect(foot).toContain("✓ 3 approved<br>12 pending");
+    expect(foot).not.toContain("(✓ 3 approved");
+  });
+
+  it("ccTable footer and Grand Total line show the total + approved + pending; Cust unchanged; remark only while pending", () => {
+    document.body.innerHTML = '<div id="ccTbl"></div><div id="ccAttT"></div><div id="ccCh"></div><div id="ccKpis"></div>';
+    const sb = makeSandbox();
+    withRows(sb, totRows);
+    (sb as any).ccTable();
+    const out = document.getElementById("ccTbl")!.innerHTML;
+    // Row cells: totals 5 / 3 / 7 with the split underneath.
+    const adaRow = out.split("</tr>").find((r) => r.includes("Adaeze Okonkwo"))!;
+    expect(adaRow).toContain(">5<span");
+    expect(adaRow).toContain("5 pending");
+    const bolaRow = out.split("</tr>").find((r) => r.includes("Bola Adeyemi"))!;
+    expect(bolaRow).toContain(">3<span");
+    expect(bolaRow).toContain("✓ 3 approved");
+    expect(bolaRow).not.toContain("pending");
+    const chidiRow = out.split("</tr>").find((r) => r.includes("Chidi Eze"))!;
+    expect(chidiRow).toContain(">7<span");
+    expect(chidiRow).toContain("7 pending");
+    // Cust cell is exactly as before: 12, 11 (+3), 0.
+    expect(bolaRow).toContain("11");
+    expect(bolaRow).toContain("(+3)");
+    // Footer: Not Conn. total 15 with the split; Grand Total line the same.
+    expect(out).toContain(">15 <span");
+    expect(out).toContain("Not Connected 15 (✓ 3 approved · 12 pending)");
+    expect(out).toContain("Customers 23");
+    // The pending remark shows for Adaeze and Chidi only — Bola's remark has none.
+    expect(adaRow).toContain("Not Connected pending review and approval by supervisor");
+    expect(chidiRow).toContain("Not Connected pending review and approval by supervisor");
+    expect(bolaRow).not.toContain("Not Connected pending");
+    // The KPI still reports the pending count (5 + 7 = 12) — it is the
+    // "needs attention" number, not a table cell, so it is unchanged.
+    (sb as any).ccKpis();
+    const cards = [...document.querySelectorAll("#ccKpis .kpi")].map((el) => el.textContent);
+    expect(cards[cards.length - 1]).toContain("Not Connected");
+    expect(cards[cards.length - 1]).toContain("12");
   });
 });
 

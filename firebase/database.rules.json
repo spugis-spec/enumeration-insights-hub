@@ -1,0 +1,98 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "callbackFormConfig": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "callbackFormRegistry": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "clockInReviews": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2' || root.child('supervisors').child(auth.uid).val() === true"
+    },
+    "clockInSettings": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "clockIns": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2' || root.child('supervisors').child(auth.uid).val() === true"
+    },
+    "dashboardData": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "dashboards": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "dtLookup": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "enumeratorPhones": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "enumeratorStaffIds": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "feederCompletionStatus": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "feederLookup": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "feederOverrides": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "feederRemarks": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "historyLinks": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "lastFid": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "mappings": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "monthlyPerformance": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "pairings": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "provisionalEnumerators": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "staffHistory": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "supervisionList": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "supervisors": {
+      ".read": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'",
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    }
+  }
+}
