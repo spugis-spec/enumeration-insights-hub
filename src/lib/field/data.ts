@@ -38,15 +38,30 @@ export function statusLabel(s: string) {
   return DT_STATUSES.find((x) => x.value === s)?.label ?? s;
 }
 
+/** The project owner's UID. The owner is an admin even when the role
+    record cannot be read — the same fallback the legacy dashboard page
+    uses (roleToAccessMode in public/legacy/index.html) and the RTDB
+    rules use. Without it, an owner whose users/{uid} doc has no role
+    field (or whose role read fails) silently loses every React-side
+    admin power, including the GISCloud section (v18.3). */
+export const OWNER_UID = "DYF3J9cWSQgSeGQu925tcef8mdU2";
+
 export function useRole() {
   return useQuery({
     queryKey: ["me"],
     queryFn: async () => {
       const u = await currentUser();
       if (!u) return null;
-      const snap = await getDoc(doc(db(), "users", u.uid));
-      const p = snap.data() as { role?: string; full_name?: string } | undefined;
-      const role = p?.role === "admin" ? "admin" : p?.role === "supervisor" ? "supervisor" : "none";
+      let p: { role?: string; full_name?: string } | undefined;
+      try {
+        const snap = await getDoc(doc(db(), "users", u.uid));
+        p = snap.data() as { role?: string; full_name?: string } | undefined;
+      } catch {
+        // A denied/offline read must never hide admin powers from the
+        // owner — fall through with the UID-based role below.
+        p = undefined;
+      }
+      const role = p?.role === "admin" || u.uid === OWNER_UID ? "admin" : p?.role === "supervisor" ? "supervisor" : "none";
       return { id: u.uid, email: u.email ?? "", name: p?.full_name || u.email || "", role };
     },
   });

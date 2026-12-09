@@ -31,6 +31,12 @@
          view, Status/Remark hooks and the Command Center patch. Loaded
          before the main inline script, like not-connected.js. -->
     <script src="clock-in.js"></script>
+    <!-- GISCloud automation (v18.4): the automation block now lives
+         INSIDE this page's Upload Data Files card (gcToggleBtn / gcHost
+         below), as a collapsible block like the Merge Feeders tool —
+         no longer a React section above the iframe. Loaded before the
+         main inline script, like clock-in.js. -->
+    <script src="giscloud.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
     <style>
         :root {
@@ -897,7 +903,10 @@
                         <div class="flex items-center justify-between flex-wrap gap-2 mb-4">
                         <h2 class="text-lg font-semibold text-gray-800 flex items-center gap-2"><span>📁</span> Upload Data Files</h2>
                         <button type="button" id="mfToggleBtn" onclick="toggleMergeTool()" class="text-sm font-medium px-3 py-1.5 rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-100 transition-colors" title="Merge the raw zipped exports, then attach them to the boxes below">🧩 Merge Feeders tool</button>
+                        <!-- GISCloud automation (v18.4): collapsible block inside this card, like the Merge Feeders tool. Hidden (display:none) until giscloudApplyMode(true) in Admin Mode — supervisors and public viewers see no trace of it. -->
+                        <button type="button" id="gcToggleBtn" onclick="giscloudToggle()" class="text-sm font-medium px-3 py-1.5 rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-100 transition-colors" style="display:none" title="Pull layers straight from GISCloud into the Merge Feeders tool">☁️ GISCloud automation ▸</button>
                         </div>
+                        <div id="gcSummary" class="text-xs text-gray-500 mt-2" style="display:none"></div>
                         <div class="grid md:grid-cols-2 gap-4">
                             <div class="upload-zone rounded-lg p-4 text-center cursor-pointer" id="zone-dss" onclick="document.getElementById('file-dss').click()"><button type="button" class="clear-upload-btn" title="Clear file" onclick="event.stopPropagation(); clearUploadZone('dss');">✕</button><input type="file" id="file-dss" accept=".xlsx,.xls,.csv" class="hidden" onchange="handleFileUpload(this, 'dss')"><div class="text-3xl mb-2">🏭</div><div class="font-medium text-gray-700">DT / Substation</div><div class="text-sm text-gray-500" id="status-dss">Click or drag to upload</div></div>
                             <div class="upload-zone rounded-lg p-4 text-center cursor-pointer" id="zone-ht" onclick="document.getElementById('file-ht').click()"><button type="button" class="clear-upload-btn" title="Clear file" onclick="event.stopPropagation(); clearUploadZone('ht');">✕</button><input type="file" id="file-ht" accept=".xlsx,.xls,.csv" class="hidden" onchange="handleFileUpload(this, 'ht')"><div class="text-3xl mb-2">🔌</div><div class="font-medium text-gray-700">HT Pole</div><div class="text-sm text-gray-500" id="status-ht">Click or drag to upload</div></div>
@@ -908,6 +917,7 @@
                             <div class="upload-zone rounded-lg p-4 text-center cursor-pointer md:col-span-2" id="zone-dt-lookup" onclick="document.getElementById('file-dt-lookup').click()"><button type="button" class="clear-upload-btn" title="Clear DT lookup" onclick="event.stopPropagation(); clearDtLookupZone();">✕</button><button type="button" title="Download saved DT lookup" onclick="event.stopPropagation(); downloadDtLookup();" style="position:absolute;top:6px;right:34px;width:22px;height:22px;border-radius:50%;background:rgba(124,58,237,0.1);color:#7c3aed;border:1px solid rgba(124,58,237,0.3);font-size:12px;font-weight:700;line-height:1;display:flex;align-items:center;justify-content:center;cursor:pointer;z-index:5;">⬇</button><input type="file" id="file-dt-lookup" accept=".xlsx,.xls,.csv" class="hidden" onchange="handleDtLookupUpload(this)"><div class="text-3xl mb-2">🔌</div><div class="font-medium text-gray-700">DT Lookup (DT ID → DT Name)</div><div class="text-sm text-gray-500" id="status-dt-lookup">Upload DT lookup (DT ID, DT name, optional feeder, latitude, longitude) — updates are merged into what is saved</div></div>
                         </div>
                         <div id="mfHost" style="display:none"></div>
+                        <div id="gcHost" style="display:none"></div>
                     </div>
                     <div class="flex gap-4 flex-wrap">
                         <button id="generateReportBtn" onclick="generateReport()" class="flex-1 bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 px-6 rounded-lg shadow-md transition-colors flex items-center justify-center gap-2"><span>📊</span> Generate Report</button>
@@ -2272,6 +2282,11 @@
         showStatus('Logged in as Admin','success');
         syncTargetInputMode();
         try { if (typeof updateMenuVisibility === 'function') updateMenuVisibility(); } catch (e) {}
+        /* v18.4: the GISCloud block lives in this page's Upload Data Files
+           card — show it now (admin only; the legacy page already
+           recognises Immanuel by his owner UID, so the v18.2 role-field
+           problem does not apply here). */
+        try { if (typeof giscloudApplyMode === 'function') giscloudApplyMode(true); } catch (e) {}
     }
     /* Supervisor view (v18): the PUBLIC dashboard (same read-only
        tables, no admin controls — every admin control is hidden by
@@ -2304,6 +2319,8 @@
            controls panel closed). */
         try { if (typeof updateMenuVisibility === 'function') updateMenuVisibility(); } catch (e) {}
         try { if (typeof clockInApplyMode === 'function') clockInApplyMode(true); } catch (e) {}
+        /* v18.4: supervisors never see the GISCloud block. */
+        try { if (typeof giscloudApplyMode === 'function') giscloudApplyMode(false); } catch (e) {}
     }
     function applyPublicModeSignedIn(user) {
         currentUser = user; isAdminMode = false; isSupervisorMode = false;
@@ -2342,6 +2359,8 @@
         Promise.all([loadPairingsFromCloud(), loadSavedDashboards(), loadFeederLookupFromCloud(), loadFeederCompletionStatusFromCloud()]).then(() => { loadLatestDashboard(); mpLoadSavedMonths(); });
         syncTargetInputMode();
         try { if (typeof updateMenuVisibility === 'function') updateMenuVisibility(); } catch (e) {}
+        /* v18.4: public viewers never see the GISCloud block. */
+        try { if (typeof giscloudApplyMode === 'function') giscloudApplyMode(false); } catch (e) {}
     }
 
     function switchAccessMode() {
@@ -2356,6 +2375,8 @@
         /* Leaving the Clock-In view behind on sign-out, so the next
            sign-in starts from its own default (v18.2). */
         try { if (typeof clockInApplyMode === 'function') clockInApplyMode(false, { silent: true }); } catch (e) {}
+        /* v18.4: hide the GISCloud block on sign-out too. */
+        try { if (typeof giscloudApplyMode === 'function') giscloudApplyMode(false); } catch (e) {}
         try { if (typeof updateMenuVisibility === 'function') updateMenuVisibility(); } catch (e) {}
     }
 
@@ -2474,6 +2495,46 @@
     // Only CSV/Excel files can go into the boxes (they are parsed with
     // SheetJS); SHP/KML/GPX/DXF exports stay in the runner's downloads
     // folder and in the GISCloud section's Download list.
+    // v18.4 — the GISCloud block (public/legacy/giscloud.js) calls this
+    // DIRECTLY now that it lives in this same page: accumulate the zip
+    // in the Merge Feeders tool's Step 1 ("Upload zip file(s)") and
+    // click Load, exactly as the old bridge did. Files are accumulated
+    // across calls (a run sends one zip per call) and the tool's Step 1
+    // is reloaded with the whole set each time, because its loadZips()
+    // replaces its file list on every load — sending them one by one
+    // would wipe the earlier ones. No merge logic is changed here: the
+    // zip is put into the tool's own file input and its own Load button
+    // is clicked, exactly as if the user had picked the files by hand.
+    // `done(err, files)` reports back — err is a plain message, files
+    // is how many zips are loaded in the tool's Step 1.
+    function giscloudLoadIntoMergeTool(mergeFile, filename, done) {
+        window.__giscloudMergePending = window.__giscloudMergePending || [];
+        var pendingMerge = window.__giscloudMergePending;
+        var dupAt = -1;
+        for (var pi = 0; pi < pendingMerge.length; pi++) if (pendingMerge[pi].name === mergeFile.name) dupAt = pi;
+        if (dupAt >= 0) pendingMerge[dupAt] = mergeFile; else pendingMerge.push(mergeFile);
+        var mfHost = document.getElementById("mfHost");
+        if (mfHost && mfHost.style.display === "none" && typeof toggleMergeTool === "function") toggleMergeTool();
+        // The tool loads its script on first open — wait until its
+        // Step 1 file input exists (up to ~20s) before loading.
+        var mergeTries = 0;
+        var loadIntoMergeTool = function () {
+            var zipInput = document.getElementById("mf-zipInput");
+            var loadBtn = document.getElementById("mf-loadBtn");
+            if (!zipInput || !loadBtn) {
+                if (mergeTries++ < 100) { setTimeout(loadIntoMergeTool, 200); return; }
+                done("The Merge Feeders tool did not finish loading — open it and pick the file from the downloads folder.");
+                return;
+            }
+            var mdt = new DataTransfer();
+            pendingMerge.forEach(function (f) { mdt.items.add(f); });
+            zipInput.files = mdt.files;
+            loadBtn.click();
+            done(null, pendingMerge.length);
+        };
+        loadIntoMergeTool();
+    }
+
     window.addEventListener("message", function (e) {
         if (e.origin !== window.location.origin) return;
         var d = e.data || {};
@@ -2506,31 +2567,10 @@
             try {
                 if (!(d.blob instanceof Blob)) throw new Error("No zip file came with this message — the file is still in the GISCloud downloads list below; open the Merge Feeders tool and pick it from the downloads folder.");
                 var mergeFile = d.blob instanceof File ? d.blob : new File([d.blob], d.filename || "giscloud-export.zip", { type: "application/zip" });
-                window.__giscloudMergePending = window.__giscloudMergePending || [];
-                var pendingMerge = window.__giscloudMergePending;
-                var dupAt = -1;
-                for (var pi = 0; pi < pendingMerge.length; pi++) if (pendingMerge[pi].name === mergeFile.name) dupAt = pi;
-                if (dupAt >= 0) pendingMerge[dupAt] = mergeFile; else pendingMerge.push(mergeFile);
-                var mfHost = document.getElementById("mfHost");
-                if (mfHost && mfHost.style.display === "none" && typeof toggleMergeTool === "function") toggleMergeTool();
-                // The tool loads its script on first open — wait until its
-                // Step 1 file input exists (up to ~20s) before loading.
-                var mergeTries = 0;
-                var loadIntoMergeTool = function () {
-                    var zipInput = document.getElementById("mf-zipInput");
-                    var loadBtn = document.getElementById("mf-loadBtn");
-                    if (!zipInput || !loadBtn) {
-                        if (mergeTries++ < 100) { setTimeout(loadIntoMergeTool, 200); return; }
-                        mergeReply({ type: "giscloud-merge-file-error", filename: d.filename, error: "The Merge Feeders tool did not finish loading — open it and pick the file from the downloads folder." });
-                        return;
-                    }
-                    var mdt = new DataTransfer();
-                    pendingMerge.forEach(function (f) { mdt.items.add(f); });
-                    zipInput.files = mdt.files;
-                    loadBtn.click();
-                    mergeReply({ type: "giscloud-merge-file-loaded", filename: d.filename, files: pendingMerge.length });
-                };
-                loadIntoMergeTool();
+                giscloudLoadIntoMergeTool(mergeFile, d.filename, function (err, files) {
+                    if (err) mergeReply({ type: "giscloud-merge-file-error", filename: d.filename, error: err });
+                    else mergeReply({ type: "giscloud-merge-file-loaded", filename: d.filename, files: files });
+                });
             } catch (err) {
                 mergeReply({ type: "giscloud-merge-file-error", filename: d.filename || "", error: err && err.message ? err.message : String(err) });
             }

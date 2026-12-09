@@ -264,17 +264,21 @@ describe("sendGisCloudFileToMergeTool (v12 — merge first, then attach)", () =>
     expect(await sendGisCloudFileToMergeTool(null, file, { project: "P", layer: "L" })).toBe(false);
     expect(postMessage).not.toHaveBeenCalled();
   });
-  it("the old direct-to-box route is gone from the library and the section", () => {
+  it("the old direct-to-box route is gone from the library and the legacy block", () => {
     const lib = readFileSync("src/lib/giscloud.ts", "utf8");
     // No such function is defined or called any more (a doc comment may
     // still name it as the thing that was removed).
     expect(lib).not.toContain("export function sendGisCloudFileToDashboard");
     expect(lib).not.toContain("sendGisCloudFileToDashboard(iframe");
-    const section = readFileSync("src/components/field/GisCloudSection.tsx", "utf8");
-    expect(section).not.toContain("sendToDashboard(");
-    expect(section).not.toContain("sendGisCloudFileToDashboard(iframe");
-    expect(section).toContain("sendGisCloudFileToMergeTool");
-    expect(section).toContain("sendToMergeTool");
+    // v18.4: the automation lives in public/legacy/giscloud.js now, in
+    // the same page as the Merge Feeders tool — it calls the loader
+    // directly and never sends a file anywhere.
+    const block = readFileSync("public/legacy/giscloud.js", "utf8");
+    expect(block).not.toContain("sendToDashboard(");
+    expect(block).not.toContain("sendGisCloudFileToDashboard(");
+    expect(block).not.toContain("postMessage");
+    expect(block).toContain("giscloudLoadIntoMergeTool");
+    expect(block).toContain("gcSendToMergeTool");
   });
   it("the legacy page loads merge files into the Merge Feeders tool (accumulated, then Load)", () => {
     const page = readFileSync("public/legacy/index.html", "utf8");
@@ -543,10 +547,10 @@ describe("row-count read + runner version stamp (v12 — 2026-12-03 18:51 log)",
     expect(runner).toContain("version: RUNNER_VERSION");
     expect(runner).toContain("GISCloud runner ${RUNNER_VERSION} listening");
   });
-  it("the section shows the runner version next to the online status", () => {
-    const section = readFileSync("src/components/field/GisCloudSection.tsx", "utf8");
-    expect(section).toContain("runnerVersion");
-    expect(section).toContain("Runner online${runnerVersion");
-    expect(section).toContain("version unknown — restart the runner");
+  it("the legacy block shows the runner version next to the online status", () => {
+    const block = readFileSync("public/legacy/giscloud.js", "utf8");
+    expect(block).toContain("gcRunnerVersion");
+    expect(block).toContain("Runner online");
+    expect(block).toContain("version unknown — restart the runner");
   });
 });
