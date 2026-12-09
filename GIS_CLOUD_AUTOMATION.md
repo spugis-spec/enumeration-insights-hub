@@ -10,25 +10,32 @@ the download straight into the Dashboard's **Upload Data Files** boxes — so
 you can open the **Merge Feeders tool** in that same card and continue with
 report generation, without switching sections.
 
-## Where it lives (v2)
+## Where it lives (v18.4)
 
-**Dashboard → Data Upload** — the section **"GISCloud automation — Dashboard
-Data Upload"** sits on the Dashboard page itself (`/`, `src/routes/index.tsx`),
-directly above the legacy Dashboard iframe. Below it, in the same view, are
-the **Upload Data Files** boxes and the **🧩 Merge Feeders tool** button.
+**Dashboard → Data Upload** — the block **"☁️ GISCloud automation"** sits
+INSIDE the legacy Dashboard's **Upload Data Files** card
+(`public/legacy/giscloud.js`, `gcToggleBtn` / `gcHost`), as a collapsible
+block next to the **🧩 Merge Feeders tool** button, collapsed by default
+with a one-line summary (runner status, last run). It is admin-only: the
+whole Data Upload tab is hidden from non-admins, and `giscloudApplyMode()`
+hides the button, summary and block whenever the page is not in Admin Mode.
 
-It used to live in Field Manager → Data Upload (v1). It moved in v2 because
-that is where the Merge Tool is. Field Manager now only shows a short notice
-("GISCloud automation has moved") linking back to the Dashboard.
+It used to be a React section above the legacy Dashboard iframe (v2–v18.2,
+`src/routes/index.tsx` + `src/components/field/GisCloudSection.tsx`). It
+moved in v18.4 because that is where Immanuel looks for it in Admin Mode —
+and the legacy page already recognises him by his owner UID, so the
+role-field gate that hid the section from him in v18.2 does not apply here.
+Before that it lived in Field Manager → Data Upload (v1). Field Manager
+now only shows a short notice ("GISCloud automation has moved") linking
+back to the Dashboard.
 
 ## What was added
 
 | File | What it does |
 |---|---|
-| `src/routes/index.tsx` | Dashboard page: renders `GisCloudSection` above the legacy Dashboard iframe (`id="dashboard-iframe"`), with the flow explained underneath. |
-| `src/components/field/GisCloudSection.tsx` | The section itself (reused from v1): login fields, job list, Run / Test login buttons, live progress, run log, attached-files list. Now also posts CSV downloads into the Dashboard iframe and has a real runner check (see below). |
-| `src/lib/giscloud.ts` | Shared types, default jobs, `<source>-<format>-<YYYYMMDD-HHmm>.zip` filenames (one timestamp per run), mock zips, localStorage persistence, browser file store (IndexedDB), Dashboard slot mapping (`dashboardSlotForJob`), Download All helpers and the iframe postMessage helpers (`sendGisCloudFileToDashboard`, `openDashboardMergeTool`). |
-| `public/legacy/index.html` | "GISCloud automation bridge": a `postMessage` listener (same origin only) that feeds a posted file into an Upload Data Files box through the exact `DataTransfer` + `handleFileUpload()` path the Merge Feeders tool uses, and opens the Merge Feeders tool on request. |
+| `public/legacy/giscloud.js` | The automation block itself (v18.4): login fields, job list, Run / Test login buttons, live progress, run log, attached-files list. It lives in the same page as the Merge Feeders tool, so downloaded files go straight into the tool's Step 1 via `giscloudLoadIntoMergeTool()` in `public/legacy/index.html` — no cross-document messaging. |
+| `src/lib/giscloud.ts` | Shared types, default jobs, `<source>-<format>-<YYYYMMDD-HHmm>.zip` filenames (one timestamp per run), mock zips, localStorage persistence, browser file store (IndexedDB), Dashboard slot mapping (`dashboardSlotForJob`), Download All helpers. The iframe bridge helpers are kept for the tests but nothing posts into the iframe any more. |
+| `public/legacy/index.html` | Upload Data Files card: the **☁️ GISCloud automation** button + summary line + host (`gcToggleBtn` / `gcSummary` / `gcHost`), the Merge Feeders tool host, and `giscloudLoadIntoMergeTool()` — the direct hand-off that puts a downloaded zip into the tool's Step 1. The old `postMessage` bridge listener is kept for compatibility but nothing sends those messages any more. |
 | `server/giscloud/runner.mjs` | Standalone Node + Playwright server (default `http://localhost:8787`, binds `127.0.0.1` only). Endpoints: `GET /health`, `POST /api/giscloud/run`, `GET /api/giscloud/runs/:id`, `GET /api/giscloud/downloads`, `GET /api/giscloud/downloads/:filename`. |
 | `src/components/field/UploadsTab.tsx` | The section was removed from here; a "moved to Dashboard" notice links to `/`. Upload history still knows the `giscloud` kind ("GISCloud export"). |
 | `package.json` | `playwright` dependency, `concurrently` devDependency, scripts `giscloud`, `giscloud:install`, `dev:giscloud` (starts runner + app together). |
@@ -77,8 +84,9 @@ To stop it, double-click `remove-autostart.bat`, or delete that shortcut
 from the Startup folder (`Win+R`, type `shell:startup`).
 
 Then:
-1. Open the **Dashboard** (the home page) — the **GISCloud automation**
-   section is at the top, above the Upload Data Files card.
+1. Open the **Dashboard** (the home page) — in Admin Mode, open the
+   **Data Upload** tab and click **☁️ GISCloud automation** in the
+   **Upload Data Files** card to expand the block.
 2. It should say **Runner online** (green). If it says **Runner offline**,
    Terminal 1 is the problem — see Troubleshooting below.
 3. Enter your GISCloud email + password, check the jobs, press
