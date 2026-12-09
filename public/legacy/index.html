@@ -1209,7 +1209,7 @@
                           <button type="button" onclick="refreshDashboard()" class="hero-pill">&#128260; Refresh</button>
                           <button type="button" id="controlsPanelToggleBtn" onclick="toggleControlsPanel()" class="hero-pill">&#9776; Menu · Filters, Options &amp; Tools</button>
                           <button type="button" id="ccToggleBtn" onclick="ccApplyMode(!document.getElementById('dashboardCapture').classList.contains('cc-on'))" class="hero-pill no-print" title="Switch between the Command Center look and the classic dashboard">🕰️ Classic view</button>
-                          <button type="button" id="clockInToggleBtn" onclick="clockInApplyMode(!clockInIsOn())" class="hero-pill no-print" title="Open the in-house clock-in register and ghost-work review">🕐 Clock-In</button>
+                          <button type="button" id="clockInToggleBtn" onclick="clockInApplyMode(!clockInIsOn())" class="hero-pill no-print" title="Open the in-house clock-in register">🕐 Clock-In</button>
                           <select id="ccThemeSel" class="hero-pill no-print" onchange="ccSetTheme(this.value)" title="Change the Command Center colour theme (the export keeps what you pick)" style="background:rgba(255,255,255,.16);color:#fff;border:1px solid rgba(255,255,255,.35);cursor:pointer"><option value="christmas" style="color:#111">🎄 Christmas</option><option value="christmas-light" style="color:#111">❄️ Christmas Light</option><option value="dark" style="color:#111">🌙 Dark</option><option value="light" style="color:#111">☀️ Light</option><option value="ocean" style="color:#111">🌊 Ocean</option><option value="sunset" style="color:#111">🌅 Sunset</option></select>
                           <button type="button" id="heroWhatsAppBtn" onclick="shareHTMLToWhatsApp()" class="hero-pill hero-pill-wa" title="Export this dashboard as HTML and send it straight to WhatsApp">
                             <svg viewBox="0 0 32 32" width="17" height="17" aria-hidden="true" focusable="false"><path fill="#25D366" d="M16 0C7.2 0 0 7.2 0 16c0 2.8.7 5.5 2.1 7.9L0 32l8.3-2.2c2.3 1.3 5 1.9 7.7 1.9 8.8 0 16-7.2 16-16S24.8 0 16 0z"/><path fill="#fff" d="M24.3 20.2c-.4 1-2 1.9-2.8 2-.7.1-1.6.1-2.6-.2-3.9-1.2-6.4-5-6.6-5.3-.2-.3-1.6-2.1-1.6-4s1-2.8 1.4-3.2c.3-.3.8-.4 1-.4h.7c.2 0 .5 0 .8.6.3.7 1 2.5 1.1 2.7.1.2.1.4 0 .7-.1.2-.2.4-.4.6l-.4.5c-.2.2-.3.4-.2.7.2.4.8 1.5 1.8 2.4 1.2 1.2 2.3 1.6 2.6 1.7.3.1.5.1.7-.1.2-.2.8-.9 1-1.2.2-.3.4-.3.7-.2.3.1 2 1 2.4 1.2.3.2.5.2.6.4.1.2.1.9-.2 1.9z"/></svg>
@@ -2271,6 +2271,7 @@
         Promise.all([loadMappingsFromCloud(), loadPairingsFromCloud(), loadSavedDashboards(), loadFeederLookupFromCloud(), loadLastFidFromCloud(), loadFeederOverridesFromCloud(), loadFeederCompletionStatusFromCloud(), loadProvisionalFromCloud(), loadHistoryLinksFromCloud()]).then(() => { renderSavedDatesList(); mpLoadSavedMonths(); });
         showStatus('Logged in as Admin','success');
         syncTargetInputMode();
+        try { if (typeof updateMenuVisibility === 'function') updateMenuVisibility(); } catch (e) {}
     }
     /* Supervisor view (v18): the PUBLIC dashboard (same read-only
        tables, no admin controls — every admin control is hidden by
@@ -2296,6 +2297,13 @@
         syncTargetInputMode();
         try { if (typeof clockInDetectRole === 'function') clockInDetectRole(); } catch (e) {}
         try { if (typeof clockInFlushLocal === 'function') clockInFlushLocal(); } catch (e) {}
+        /* v18.2: a supervisor lands on the Clock-In view BY DEFAULT
+           every time — this is also the session-restore path, since
+           restoreAdmin routes through routeSignedInUser here. The
+           hero menu is restricted at the same time (no Menu button,
+           controls panel closed). */
+        try { if (typeof updateMenuVisibility === 'function') updateMenuVisibility(); } catch (e) {}
+        try { if (typeof clockInApplyMode === 'function') clockInApplyMode(true); } catch (e) {}
     }
     function applyPublicModeSignedIn(user) {
         currentUser = user; isAdminMode = false; isSupervisorMode = false;
@@ -2333,6 +2341,7 @@
         switchTab('dashboard');
         Promise.all([loadPairingsFromCloud(), loadSavedDashboards(), loadFeederLookupFromCloud(), loadFeederCompletionStatusFromCloud()]).then(() => { loadLatestDashboard(); mpLoadSavedMonths(); });
         syncTargetInputMode();
+        try { if (typeof updateMenuVisibility === 'function') updateMenuVisibility(); } catch (e) {}
     }
 
     function switchAccessMode() {
@@ -2344,6 +2353,10 @@
         isAdminMode=false; isSupervisorMode=false;
         document.body.classList.remove('admin-mode');
         document.body.classList.remove('supervisor-mode');
+        /* Leaving the Clock-In view behind on sign-out, so the next
+           sign-in starts from its own default (v18.2). */
+        try { if (typeof clockInApplyMode === 'function') clockInApplyMode(false, { silent: true }); } catch (e) {}
+        try { if (typeof updateMenuVisibility === 'function') updateMenuVisibility(); } catch (e) {}
     }
 
     async function logoutAdmin() {
@@ -6547,6 +6560,21 @@
     // ============================================
     // QUICK CONTROLS: date switcher + collapsible tools panel (opens above)
     // ============================================
+    /* Restricted hero menu (v18.2): only the admin gets the Menu
+       button (Filters, Options & Tools). Supervisors and the public
+       view see only Refresh, Classic / Command Center, Dashboard
+       (the Clock-In toggle) and Share to WhatsApp — the controls
+       panel itself is closed for them. Implemented by role/mode,
+       the button itself is never deleted. */
+    function updateMenuVisibility() {
+        const btn = document.getElementById('controlsPanelToggleBtn');
+        const panel = document.getElementById('controlsPanel');
+        const restricted = !isAdminMode;
+        if (btn) btn.style.display = restricted ? 'none' : '';
+        if (restricted && panel && !panel.classList.contains('hidden')) {
+            try { toggleControlsPanel(false); } catch (e) {}
+        }
+    }
     function toggleControlsPanel(forceOpen) {
         const panel = document.getElementById('controlsPanel');
         const btn = document.getElementById('controlsPanelToggleBtn');

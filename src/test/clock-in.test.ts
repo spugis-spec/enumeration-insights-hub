@@ -871,7 +871,7 @@ describe("Clock-In — supervisor management section in the view", () => {
     document.body.innerHTML = '<div id="dashboardCapture"><div class="gis-hero"></div><div id="clockInRoot"></div></div>';
   }
 
-  it("admin sees the Supervisor access section with role supervisors listed for one-click grant/revoke", async () => {
+  it("admin sees the Supervisor access section collapsed by default (arrow ▸); expanding it shows the role supervisors for one-click grant/revoke", async () => {
     viewBody();
     const db = makeDbStub({ supervisors: { "uid-sup-1": true } });
     const sb = makePageSandbox({
@@ -886,13 +886,27 @@ describe("Clock-In — supervisor management section in the view", () => {
     });
     await (sb as any).clockInLoadSupervisors();
     (sb as any).clockInApplyMode(true);
-    const out = document.getElementById("clockInRoot")!.innerHTML;
+    // Collapsed by default (v18.2 item B): header + arrow only, no
+    // grant buttons, no supervisor list until the arrow is clicked.
+    let out = document.getElementById("clockInRoot")!.innerHTML;
     expect(out).toContain("Supervisor access");
+    expect(out).toContain("▸");
+    expect(out).not.toContain("sup1@aedc");
+    expect(out).not.toContain("Grant access");
+    expect(out).not.toContain('id="ciSupUid"');
+    (sb as any).clockInToggleSupSection();
+    out = document.getElementById("clockInRoot")!.innerHTML;
+    expect(out).toContain("▾");
     expect(out).toContain("sup1@aedc");
     expect(out).toContain("sup2@aedc");
     expect(out).toContain("Grant access"); // sup-2 not granted yet
     expect(out).toContain("Revoke"); // sup-1 already granted
     expect(out).toContain('id="ciSupUid"');
+    // Clicking again collapses it.
+    (sb as any).clockInToggleSupSection();
+    out = document.getElementById("clockInRoot")!.innerHTML;
+    expect(out).toContain("▸");
+    expect(out).not.toContain("sup1@aedc");
     localStorage.removeItem("eih.clockInStartDate");
     localStorage.removeItem("eih_view");
   });
@@ -1064,7 +1078,7 @@ describe("Clock-In — supervisor flow v18.1 (name first, confirm, verified, Und
     expect((sb as any).clockIns["bola::" + today]?.st).toBe("verified");
   });
 
-  it("UNSIGNED: the Clock in button is disabled, the box says so plainly, and an attempt records NOTHING — no pending record, no on-device queue", () => {
+  it("UNSIGNED (v18.2): there is NO clock-in entry box at all in the public view — no input, no button — and an attempt records NOTHING, no pending record, no on-device queue", () => {
     clearClockInLocal();
     document.body.innerHTML = '<div id="dashboardCapture"><div class="gis-hero"></div><div id="clockInRoot"></div></div>';
     const db = makeDbStub();
@@ -1079,13 +1093,16 @@ describe("Clock-In — supervisor flow v18.1 (name first, confirm, verified, Und
     (sb as any).eihStaffIds = staffIds;
     (sb as any).eihPhones = phones;
     (sb as any).clockInApplyMode(true);
-    expect((document.getElementById("ciClockInBtn") as HTMLButtonElement).disabled).toBe(true);
-    expect(document.getElementById("clockInRoot")!.innerHTML).toContain("Not signed in — sign in as a supervisor or admin to clock someone in");
-    (document.getElementById("ciInput") as HTMLInputElement).value = "AEDC-002";
-    (sb as any).clockInDoClockIn();
+    const out = document.getElementById("clockInRoot")!.innerHTML;
+    expect(document.getElementById("ciInput")).toBeNull();
+    expect(document.getElementById("ciClockInBtn")).toBeNull();
+    expect(out).not.toContain("Clock in — supervisor records attendance");
+    expect(out).toContain("Not signed in — sign in as a supervisor or admin to clock someone in");
+    expect(out).toContain("Register —"); // the register still renders
+    expect(out).not.toContain("ghost"); // and nothing of the ghost review (v18.2 item A)
+    (sb as any).clockInDoClockIn(); // no box to type in — the call itself must record nothing
     expect((sb as any).clockIns).toEqual({});
     expect(db.calls).toHaveLength(0);
-    expect(document.getElementById("ciResult")!.innerHTML).toContain("Sign in as a supervisor or admin to clock someone in");
     // Nothing queued on the device either: no local clock-in keys exist.
     const leftover: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
@@ -1114,6 +1131,14 @@ function makeSignInSandbox(overrides: Record<string, unknown> = {}) {
     <div id="accessModal"><input id="adminEmail"><input id="adminPassword"><button id="adminLoginBtn">Sign in</button><div id="adminLoginError" class="hidden"></div></div>
     <div id="mainContent" style="display:none"><span id="accessBadge"></span>
       <div id="content-data"></div><div id="content-mapping"></div><div id="content-dashboard"></div><div id="content-monthly"></div>
+      <div class="gis-hero-actions">
+        <button type="button" id="refreshBtn">🔄 Refresh</button>
+        <button type="button" id="controlsPanelToggleBtn">☰ Menu · Filters, Options &amp; Tools</button>
+        <button type="button" id="ccToggleBtn">🕰️ Classic view</button>
+        <button type="button" id="clockInToggleBtn">🕐 Clock-In</button>
+        <button type="button" id="heroWhatsAppBtn">Share to WhatsApp</button>
+      </div>
+      <div id="controlsPanel" class="hidden"></div>
     </div>
     <span id="accessBadgeHero"></span>`;
   const sb: Record<string, unknown> = {
@@ -1143,10 +1168,14 @@ function makeSignInSandbox(overrides: Record<string, unknown> = {}) {
     syncTargetInputMode: () => {},
     clockInDetectRole: () => {},
     clockInFlushLocal: () => {},
+    __clockInCalls: [] as boolean[],
+    clockInApplyMode: (on: boolean) => {
+      (sb.__clockInCalls as boolean[]).push(!!on);
+    },
     ...overrides,
   };
   vm.createContext(sb);
-  for (const name of ["resolveLoginEmailLegacy", "roleToAccessMode", "routeSignedInUser", "applyAdminMode", "applySupervisorMode", "applyPublicModeSignedIn", "enterAdminMode", "enterPublicMode"]) {
+  for (const name of ["resolveLoginEmailLegacy", "roleToAccessMode", "routeSignedInUser", "applyAdminMode", "applySupervisorMode", "applyPublicModeSignedIn", "enterAdminMode", "enterPublicMode", "updateMenuVisibility", "toggleControlsPanel", "switchAccessMode"]) {
     vm.runInContext(extractFn(html, name), sb);
   }
   return sb;
@@ -1287,3 +1316,284 @@ describe("Supervisor sign-in + restricted view (legacy page)", () => {
     expect(html).toContain(".supervisor-mode #logoutBtn");
   });
 });
+
+/* ---------- v18.2: supervisor default view + restricted menu, register privacy / sorting / collapsed absent, ghost admin-only, paper button gone ---------- */
+describe("Clock-In — v18.2 register + roles (public/legacy/clock-in.js + index.html)", () => {
+  const PEOPLE2 = {
+    dateKey: DAY, endDateKey: DAY, isDateRange: false,
+    aedc: {
+      results: [
+        { username: "ada", fullname: "Ada A", total: 12, status: "present", savedFeeder: "" },
+        { username: "bola", fullname: "Bola B", total: 3, status: "present", savedFeeder: "" },
+        { username: "chidi", fullname: "Chidi C", total: 0, status: "present", savedFeeder: "" },
+      ],
+    },
+    bss: { results: [] },
+    nysc: { results: [] },
+  };
+
+  /** Register sandbox: ada verified 07:30, bola legacy pending 07:45, chidi absent. */
+  function registerSandbox(role: "admin" | "supervisor" | "unknown") {
+    clearClockInLocal();
+    document.body.innerHTML = '<div id="dashboardCapture"><div class="gis-hero"></div><div id="clockInRoot"></div></div>';
+    const sb = makePageSandbox({
+      isAdminMode: role === "admin",
+      firebaseInitialized: true,
+      currentUser: role === "unknown" ? null : { uid: role === "admin" ? OWNER_UID : "u-sup-1", email: role === "admin" ? "admin@aedc" : "sup@aedc" },
+      database: makeDbStub(),
+      reportResults: PEOPLE2,
+    });
+    (sb as any).window = sb;
+    (sb as any).eihStaffIds = staffIds;
+    (sb as any).eihPhones = phones;
+    if (role !== "unknown") (sb as any).eihClockInRole = role;
+    (sb as any).confirm = () => true;
+    const map = (sb as any).clockIns as Record<string, any>;
+    ci.clockIn(map, "ada", { dateKey: DAY, via: "id", input: "AEDC-001", now: "2026-12-10T07:30:00" });
+    ci.verifyRecord(map, "ada", DAY, "sup@aedc");
+    ci.clockIn(map, "bola", { dateKey: DAY, via: "phone", input: "08037654321", now: "2026-12-10T07:45:00" }); // legacy pending
+    (sb as any).clockInApplyMode(true);
+    return sb;
+  }
+
+  const registerHtml = () => document.getElementById("ciRegisterBody")!.innerHTML;
+  const countsText = () => document.getElementById("ciRegisterCounts")!.textContent || "";
+
+  it("sortRegisterRows: present first in clock-in-time order, absent at the bottom (alphabetical); legacy pending sorts with present", () => {
+    const rows = [
+      { username: "chidi", name: "Chidi C", time: "", status: "no clock-in" },
+      { username: "bola", name: "Bola B", time: "07:45", status: "pending" },
+      { username: "ada", name: "Ada A", time: "07:30", status: "verified" },
+      { username: "zara", name: "Zara Z", time: "", status: "no clock-in" },
+      { username: "blank", name: "Blank B", time: "", status: "" }, // checks off — no clock-in
+    ];
+    expect(ci.sortRegisterRows(rows).map((r: any) => r.username)).toEqual(["ada", "bola", "blank", "chidi", "zara"]);
+    expect(ci.sortRegisterRows([])).toEqual([]);
+    // Same clock-in time falls back to name order.
+    expect(ci.sortRegisterRows([
+      { username: "b", name: "Bee B", time: "08:00", status: "verified" },
+      { username: "a", name: "Aye A", time: "08:00", status: "verified" },
+    ]).map((r: any) => r.username)).toEqual(["a", "b"]);
+  });
+
+  it("register table has NO Staff ID / Phone columns, but the export rows still carry them", () => {
+    const sb = registerSandbox("supervisor");
+    const head = [...document.querySelectorAll("#ciRegisterBody thead th")].map((th) => th.textContent);
+    expect(head).toEqual(["Name", "Date", "Time", "Location", "Method", "Status", "Verified by", "Captures", ""]);
+    const out = registerHtml();
+    expect(out).not.toContain("AEDC-001");
+    expect(out).not.toContain("AEDC-002");
+    expect(out).not.toContain("08031234567");
+    expect(out).not.toContain("08037654321");
+    // The data is still there for the exports — only the table hides it.
+    const rows = ci.buildExportRows({ people: PEOPLE2.aedc.results, dateKeys: [DAY], clockIns: (sb as any).clockIns, startDate: START, staffIds, phones, filters: {} });
+    expect(rows.find((r: any) => r.username === "ada")).toMatchObject({ staffId: "AEDC-001", phone: "08031234567" });
+    expect(rows.find((r: any) => r.username === "bola")).toMatchObject({ staffId: "AEDC-002", phone: "+2348037654321" });
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+
+  it("present people are on top in clock-in order with a green tint (pending: amber); absent names are hidden behind the toggle by default", () => {
+    registerSandbox("supervisor");
+    const out = registerHtml();
+    // Present first: Ada (07:30) before Bola (07:45).
+    expect(out.indexOf("Ada A")).toBeLessThan(out.indexOf("Bola B"));
+    expect(out).toContain("07:30");
+    expect(out).toContain("07:45");
+    expect(out).toContain('background:#f0fdf4;'); // verified tint
+    expect(out).toContain('background:#fffbeb;'); // legacy pending tint
+    // Chidi did not clock in: hidden by default, named only on the toggle.
+    expect(out).not.toContain("Chidi C");
+    expect(out).toContain("Show those who didn't clock in (1) ▸");
+    expect(countsText()).toBe("2 shown · 1 verified · 1 didn't clock in (hidden)");
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+
+  it("the absent toggle reveals the absent names (plain rows, no Delete) and collapses again; a full re-render collapses it too", () => {
+    const sb = registerSandbox("supervisor");
+    (sb as any).clockInToggleAbsent();
+    let out = registerHtml();
+    expect(out).toContain("Chidi C");
+    expect(out).toContain("Hide those who didn't clock in ▾");
+    expect(countsText()).toBe("2 shown · 1 verified · 1 didn't clock in (shown below)");
+    // The absent section is plain rows with no actions at all.
+    const absentBody = document.getElementById("ciAbsentBody")!.innerHTML;
+    expect(absentBody).not.toContain("Delete");
+    expect(absentBody).not.toContain("background:#f0fdf4;");
+    (sb as any).clockInToggleAbsent();
+    expect(registerHtml()).not.toContain("Chidi C");
+    // Expand again, then a full re-render (clock-in / Undo / filter
+    // change path) collapses it back to the default.
+    (sb as any).clockInToggleAbsent();
+    expect(registerHtml()).toContain("Chidi C");
+    (sb as any).clockInRender();
+    expect(registerHtml()).not.toContain("Chidi C");
+    expect(registerHtml()).toContain("Show those who didn't clock in (1) ▸");
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+
+  it("Delete shows only on rows WITH a clock-in record (verified + legacy pending); never on a no-clock-in row — and no paper button or paper note anywhere in the register", () => {
+    const sb = registerSandbox("supervisor");
+    const out = registerHtml();
+    const adaRow = out.split("</tr>").find((r) => r.includes("Ada A"))!;
+    const bolaRow = out.split("</tr>").find((r) => r.includes("Bola B"))!;
+    expect(adaRow).toContain("✕ Delete");
+    expect(bolaRow).toContain("✕ Delete");
+    expect(bolaRow).toContain("✓ Verify"); // legacy pending can still be verified
+    expect(out).not.toContain("clockInTogglePaper");
+    expect(out).not.toContain("📄");
+    expect(out).not.toContain("Paper");
+    expect((sb as any).clockInTogglePaper).toBeUndefined();
+    (sb as any).clockInToggleAbsent();
+    const chidiRow = document.getElementById("ciAbsentBody")!.innerHTML.split("</tr>").find((r) => r.includes("Chidi C"))!;
+    expect(chidiRow).not.toContain("✕ Delete");
+    expect(chidiRow).not.toContain("✓ Verify");
+    // The paper data itself is untouched: the field stays on records
+    // and the exports still carry the column.
+    expect(ci.setPaperFlag((sb as any).clockIns, "ada", DAY, true)).toMatchObject({ paper: true });
+    expect(moduleSrc).toContain("'Paper noted'");
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+
+  it("the status filter has NO pending option and the counts line has no pending count", () => {
+    registerSandbox("supervisor");
+    const st = document.getElementById("ciSt")!.innerHTML;
+    expect(st).not.toContain('value="pending"');
+    expect([...document.querySelectorAll("#ciSt option")].map((o) => (o as HTMLOptionElement).value)).toEqual(["all", "verified", "no clock-in"]);
+    expect(countsText()).not.toContain("pending");
+    // The legacy pending BADGE still renders for old rows (it just
+    // can never be created now), and the dashboard fallback is kept.
+    expect(registerHtml()).toContain(">Pending<");
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+
+  it("live status (item 4): clocking in moves the person to the top of the register at once, and Undo moves them back behind the toggle — no reload", () => {
+    clearClockInLocal();
+    document.body.innerHTML = '<div id="dashboardCapture"><div class="gis-hero"></div><div id="clockInRoot"></div></div>';
+    // The register shows the report date, and a clock-in is stamped
+    // with the real today — so the fixture report must be for today,
+    // or the new record would land on a different date than the view.
+    const today = ci.todayKey();
+    const sb = makePageSandbox({
+      isAdminMode: false,
+      firebaseInitialized: true,
+      currentUser: { uid: "u-sup-1", email: "sup@aedc" },
+      database: makeDbStub(),
+      reportResults: { ...PEOPLE2, dateKey: today, endDateKey: today },
+      clockInStartDate: today, // checks must be ON for today, or every row reads blank
+    });
+    (sb as any).window = sb;
+    (sb as any).eihStaffIds = staffIds;
+    (sb as any).eihPhones = phones;
+    (sb as any).eihClockInRole = "supervisor";
+    (sb as any).confirm = () => true;
+    (sb as any).clockInApplyMode(true);
+    expect(registerHtml()).toContain("Show those who didn't clock in (3) ▸");
+    expect(countsText()).toBe("0 shown · 0 verified · 3 didn't clock in (hidden)");
+    (document.getElementById("ciInput") as HTMLInputElement).value = "AEDC-002";
+    (sb as any).clockInUpdatePreview();
+    (sb as any).clockInDoClockIn();
+    // Bola is present now, at the top, verified — same document, no reload.
+    expect(registerHtml()).toContain("Bola B");
+    expect(registerHtml()).toContain("✓ Verified");
+    expect(registerHtml()).not.toContain("Chidi C");
+    expect(countsText()).toBe("1 shown · 1 verified · 2 didn't clock in (hidden)");
+    (sb as any).clockInUndoClockIn("bola", ci.todayKey());
+    expect(registerHtml()).not.toContain("Bola B");
+    expect(registerHtml()).toContain("Show those who didn't clock in (3) ▸");
+    expect(countsText()).toBe("0 shown · 0 verified · 3 didn't clock in (hidden)");
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+
+  it("supervisor sign-in opens the Clock-In view and hides the Menu button (panel closed); the four allowed buttons stay", () => {
+    const sb = makeSignInSandbox();
+    (sb as any).applySupervisorMode({ uid: "u-sup-1", email: "sup@aedc" });
+    expect((sb as any).__clockInCalls).toEqual([true]); // clockInApplyMode(true)
+    const menuBtn = document.getElementById("controlsPanelToggleBtn") as HTMLButtonElement;
+    expect(menuBtn.style.display).toBe("none");
+    expect(document.getElementById("controlsPanel")!.classList.contains("hidden")).toBe(true);
+    for (const id of ["refreshBtn", "ccToggleBtn", "clockInToggleBtn", "heroWhatsAppBtn"]) {
+      expect((document.getElementById(id) as HTMLElement).style.display).not.toBe("none");
+    }
+  });
+
+  it("admin sign-in does NOT open Clock-In and keeps the full menu; public (unsigned) gets the same restricted menu", () => {
+    const adminSb = makeSignInSandbox();
+    (adminSb as any).applyAdminMode({ uid: OWNER_UID, email: "admin@aedc" });
+    expect((adminSb as any).__clockInCalls).toEqual([]);
+    expect((document.getElementById("controlsPanelToggleBtn") as HTMLButtonElement).style.display).toBe("");
+    const pubSb = makeSignInSandbox();
+    (pubSb as any).enterPublicMode();
+    expect((pubSb as any).__clockInCalls).toEqual([]);
+    expect((document.getElementById("controlsPanelToggleBtn") as HTMLButtonElement).style.display).toBe("none");
+    expect(document.getElementById("controlsPanel")!.classList.contains("hidden")).toBe(true);
+  });
+
+  it("session restore routes a supervisor to Clock-In too (routeSignedInUser → applySupervisorMode)", async () => {
+    const auth = makeAuthFirebase({ "u-sup-1": "supervisor" }, { "ada.sup": "ada@x.com" }, { "ada@x.com": "u-sup-1" });
+    const sb = makeSignInSandbox({ firebase: auth.stub });
+    await (sb as any).routeSignedInUser({ uid: "u-sup-1", email: "sup@aedc" });
+    expect(sb.isSupervisorMode).toBe(true);
+    expect((sb as any).__clockInCalls).toEqual([true]);
+    expect((document.getElementById("controlsPanelToggleBtn") as HTMLButtonElement).style.display).toBe("none");
+  });
+
+  it("signing out leaves the Clock-In view; the menu stays hidden while signed out (public) and comes back for the admin", () => {
+    const auth = makeAuthFirebase({ "u-sup-1": "supervisor" }, {}, {});
+    const sb = makeSignInSandbox({ firebase: auth.stub });
+    (sb as any).applySupervisorMode({ uid: "u-sup-1", email: "sup@aedc" });
+    expect((sb as any).__clockInCalls).toEqual([true]);
+    expect((document.getElementById("controlsPanelToggleBtn") as HTMLButtonElement).style.display).toBe("none");
+    (sb as any).switchAccessMode();
+    expect((sb as any).__clockInCalls).toEqual([true, false]);
+    // Signed out is the public view: still restricted, menu hidden.
+    expect((document.getElementById("controlsPanelToggleBtn") as HTMLButtonElement).style.display).toBe("none");
+    (sb as any).applyAdminMode({ uid: OWNER_UID, email: "admin@aedc" });
+    expect((document.getElementById("controlsPanelToggleBtn") as HTMLButtonElement).style.display).toBe("");
+  });
+
+  it("ghost review is ADMIN-ONLY: the admin sees the section + caveat; supervisor and public see nothing of it — no section, no caveat, no ghost mention", () => {
+    const adminSb = registerSandbox("admin");
+    const adminOut = document.getElementById("clockInRoot")!.innerHTML;
+    expect(adminOut).toContain("Possible ghost work");
+    expect(adminOut).toContain("does NOT prove");
+    expect(adminOut).toContain('id="ciGhostBody"');
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+    const supSb = registerSandbox("supervisor");
+    const supOut = document.getElementById("clockInRoot")!.innerHTML;
+    expect(supOut.toLowerCase()).not.toContain("ghost");
+    expect(supOut).not.toContain("ciGhostBody");
+    expect(supOut).not.toContain("does NOT prove");
+    expect(supOut).not.toContain("same DT");
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+    registerSandbox("unknown");
+    const pubOut = document.getElementById("clockInRoot")!.innerHTML;
+    expect(pubOut.toLowerCase()).not.toContain("ghost");
+    expect(pubOut).not.toContain("ciGhostBody");
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+    // The hero button hint no longer tells anyone the review exists;
+    // the admin-only hint survives only inside the gated code path.
+    expect(html).not.toContain('title="Open the in-house clock-in register and ghost-work review"');
+    expect(moduleSrc).toContain("Open the in-house clock-in register and ghost-work review");
+  });
+
+  it("a supervisor can no longer review ghost-work flags — only the admin can", () => {
+    const messages: string[] = [];
+    const sb = registerSandbox("supervisor");
+    (sb as any).showStatus = (msg: string) => messages.push(msg);
+    (sb as any).clockInReviewFlag("ghost|b|2026-12-10|ada", "reviewed");
+    expect(messages).toContain("Only the admin can review ghost-work flags");
+    expect((sb as any).clockInReviews).toEqual({});
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+});
+

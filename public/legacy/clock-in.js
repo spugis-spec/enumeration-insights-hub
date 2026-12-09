@@ -795,6 +795,30 @@
         });
     }
 
+    /* ---------- Register ordering (register table only, never the
+       exports or the dashboard tables) ----------
+       Present people first, in the order they were clocked in
+       (earliest clock-in time first); absent people at the bottom,
+       alphabetical. A legacy pending row has a record and a time,
+       so it sorts with the present group. A blank status (checks
+       off — no start date yet) has no clock-in, so it sorts absent. */
+    function sortRegisterRows(rows) {
+        var present = function (r) { return r.status === 'verified' || r.status === 'pending'; };
+        return (rows || []).slice().sort(function (a, b) {
+            var pa = present(a), pb = present(b);
+            if (pa !== pb) return pa ? -1 : 1;
+            if (pa && pb) {
+                var ta = String(a.time || ''), tb = String(b.time || '');
+                if (ta !== tb) {
+                    if (!ta) return 1;
+                    if (!tb) return -1;
+                    return ta < tb ? -1 : 1;
+                }
+            }
+            return String(a.name || a.username || '').localeCompare(String(b.name || b.username || ''));
+        });
+    }
+
     /* ---------- Public pure API ---------- */
     var api = {
         NO_CLOCKIN_TEXT: NO_CLOCKIN_TEXT,
@@ -834,6 +858,7 @@
         analyzeGhostWork: analyzeGhostWork,
         buildExportRows: buildExportRows,
         applyClockInFilters: applyClockInFilters,
+        sortRegisterRows: sortRegisterRows,
         reviewBelongsToDay: reviewBelongsToDay
     };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
@@ -853,6 +878,8 @@
     var clockInFilterQ = '';
     var clockInFilterLoc = 'all';
     var clockInFilterSt = 'all';
+    var clockInShowAbsent = false; /* register: absent names hidden until the toggle is clicked; collapsed again on every full render */
+    var clockInSupSectionOpen = false; /* supervisor-access section: collapsed by default, arrow toggles it */
     var clockInLastResult = null;      /* clock-in box result {kind, text, record} */
     var clockInPreview = null;         /* name-first preview {kind, username, via, input, record} */
     var clockInPreviewFor = '';        /* raw input the preview was built from */
@@ -1119,7 +1146,20 @@
         clockInGrantSupervisor(uid);
         if (inp) inp.value = '';
     }
+    /* Collapsible (v18.2): collapsed by default — the admin clicks
+       the arrow to reach the grant / revoke buttons. The open state
+       lives in clockInSupSectionOpen and survives re-renders, so
+       granting access does not snap the section shut again. */
+    function clockInToggleSupSection() {
+        clockInSupSectionOpen = !clockInSupSectionOpen;
+        if (clockInViewOn) clockInRender();
+    }
     function clockInSupervisorSectionHtml() {
+        var arrow = clockInSupSectionOpen ? '▾' : '▸';
+        var head = '<button onclick="clockInToggleSupSection()" style="background:none;border:0;padding:0;cursor:pointer;font-weight:800;font-size:0.95rem;color:#0f172a;text-align:left;">' + arrow + ' 🔑 Supervisor access — who can verify clock-ins</button>';
+        if (!clockInSupSectionOpen) {
+            return '<div style="' + clockInCardStyle() + '">' + head + '</div>';
+        }
         var rows = {};
         clockInSupervisorList.forEach(function (p) { rows[p.uid] = p.email || ''; });
         Object.keys(clockInSupervisors).forEach(function (uid) { if (!(uid in rows)) rows[uid] = ''; });
@@ -1141,8 +1181,8 @@
             }).join('') + '</div>';
         }
         return '<div style="' + clockInCardStyle() + '">' +
-            '<div style="font-weight:800;font-size:0.95rem;margin-bottom:4px;">🔑 Supervisor access — who can verify clock-ins</div>' +
-            '<div style="font-size:12px;color:#475569;margin-bottom:10px;">Supervisors verify attendance, record field video confirmations and mark ghost-work flags. Only you (the admin) can grant this — the database rules only let your account and the people listed here write clock-in records. A supervisor who has not been granted access yet sees a plain message instead of a silent failure.</div>' +
+            '<div style="margin-bottom:4px;">' + head + '</div>' +
+            '<div style="font-size:12px;color:#475569;margin-bottom:10px;">Supervisors verify attendance and record field video confirmations. Only you (the admin) can grant this — the database rules only let your account and the people listed here write clock-in records. A supervisor who has not been granted access yet sees a plain message instead of a silent failure.</div>' +
             body +
             '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center;"><input id="ciSupUid" type="text" placeholder="Sign-in UID (if someone is missing above)" autocomplete="off" style="flex:1;min-width:240px;border:1.5px solid #cbd5e1;border-radius:8px;padding:9px;font-size:13px;">' +
             '<button onclick="clockInGrantSupervisorByInput()" style="background:#2563eb;color:#fff;border:0;border-radius:8px;padding:9px 16px;font-weight:700;cursor:pointer;">Grant access</button>' +
@@ -1248,7 +1288,9 @@
             var btn = ciEl('clockInToggleBtn');
             if (btn) {
                 btn.innerHTML = on ? '&#8592; Dashboard' : '&#128338; Clock-In';
-                btn.title = on ? 'Back to the dashboard' : 'Open the in-house clock-in register and ghost-work review';
+                /* The ghost-work review is admin-only (v18.2): the
+                   button hint must not tell anyone else it exists. */
+                btn.title = on ? 'Back to the dashboard' : (ciIsAdmin() ? 'Open the in-house clock-in register and ghost-work review' : 'Open the in-house clock-in register');
             }
             try { localStorage.setItem('eih_view', on ? 'clockin' : 'classic'); } catch (e) {}
             if (on) {
@@ -1359,6 +1401,7 @@
         var root = ciEl('clockInRoot');
         if (!root || !clockInViewOn) return;
         var canV = api.canVerify(ciIsAdmin(), clockInRole);
+        clockInShowAbsent = false; /* absent names collapse again on every full render (v18.2) */
         var startDate = ciStartDate();
         var today = api.todayKey();
         var dateKeys = clockInViewDateKeys();
@@ -1396,11 +1439,14 @@
             '</div>' +
             /* Supervisor access (admin only) */
             (ciIsAdmin() ? clockInSupervisorSectionHtml() : '') +
-            /* Clock-in box (admin / supervisor only — v18.1: the
-               supervisor standing with the person IS the physical
-               verification, so the record is verified straight away.
-               An unsigned terminal records nothing at all. */
-            '<div style="' + clockInCardStyle() + '">' +
+            /* Clock-in box — v18.2 item 3: NOT rendered at all in
+               the public (unsigned) view, so there is no input, no
+               radios and no button to find there. Supervisors and
+               the admin keep it. (v18.1: the supervisor standing
+               with the person IS the physical verification, so the
+               record is verified straight away. An unsigned
+               terminal records nothing at all.) */
+            (canV ? '<div style="' + clockInCardStyle() + '">' +
                 '<div style="font-weight:800;font-size:0.95rem;margin-bottom:4px;">👋 Clock in — supervisor records attendance</div>' +
                 '<div style="font-size:12px;color:#475569;margin-bottom:10px;">You are the supervisor (or admin) standing with the person. Enter their <b>Staff ID card number</b> or <b>phone / WhatsApp number</b> — their name pops up first, then you confirm. Clocking in for today, <b>' + today + '</b>.</div>' +
                 '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;"><input id="ciInput" type="text" placeholder="Staff ID card no. or phone no." autocomplete="off" style="flex:1;min-width:240px;border:2px solid #2563eb;border-radius:10px;padding:14px;font-size:18px;" onkeydown="if(event.key===\'Enter\'){clockInDoClockIn();}" oninput="clockInPreviewDebounced()">' +
@@ -1410,7 +1456,7 @@
                 '<div id="ciPreview" style="margin-top:10px;">' + clockInPreviewHtml() + '</div>' +
                 '<div id="ciResult" style="margin-top:10px;">' + clockInResultHtml() + '</div>' +
                 '<div style="font-size:12px;color:#64748b;margin-top:10px;">Going straight to the field? There is no self-service field clock-in — choose <b>Field</b> above after the video call, once you have seen where they are working. Your name is recorded on it.</div>' +
-            '</div>' +
+            '</div>' : '') +
             /* Register */
             '<div style="' + clockInCardStyle() + '" id="ciRegisterCard">' +
                 '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;justify-content:space-between;"><div style="font-weight:800;font-size:0.95rem;">📋 Register — ' + ciEsc(dateLabel) + '</div>' +
@@ -1420,16 +1466,20 @@
                     (clockInViewRange ? '<input id="ciDateEnd" type="date" value="' + ciEsc(clockInViewEnd || clockInViewDate || today) + '" onchange="clockInSetViewEnd(this.value)" style="border:1px solid #cbd5e1;border-radius:6px;padding:6px;">' : '') +
                     '<input id="ciQ" type="text" placeholder="Search person…" value="' + ciEsc(clockInFilterQ) + '" oninput="clockInSetFilter(\'q\', this.value)" style="border:1px solid #cbd5e1;border-radius:6px;padding:6px;width:130px;">' +
                     '<select id="ciLoc" onchange="clockInSetFilter(\'loc\', this.value)" style="border:1px solid #cbd5e1;border-radius:6px;padding:6px;"><option value="all"' + (clockInFilterLoc === 'all' ? ' selected' : '') + '>All locations</option><option value="Office"' + (clockInFilterLoc === 'Office' ? ' selected' : '') + '>Office</option><option value="Field"' + (clockInFilterLoc === 'Field' ? ' selected' : '') + '>Field</option></select>' +
-                    '<select id="ciSt" onchange="clockInSetFilter(\'st\', this.value)" style="border:1px solid #cbd5e1;border-radius:6px;padding:6px;"><option value="all"' + (clockInFilterSt === 'all' ? ' selected' : '') + '>All statuses</option><option value="verified"' + (clockInFilterSt === 'verified' ? ' selected' : '') + '>Verified</option><option value="pending"' + (clockInFilterSt === 'pending' ? ' selected' : '') + '>Pending</option><option value="no clock-in"' + (clockInFilterSt === 'no clock-in' ? ' selected' : '') + '>No clock-in</option></select>' +
+                    '<select id="ciSt" onchange="clockInSetFilter(\'st\', this.value)" style="border:1px solid #cbd5e1;border-radius:6px;padding:6px;"><option value="all"' + (clockInFilterSt === 'all' ? ' selected' : '') + '>All statuses</option><option value="verified"' + (clockInFilterSt === 'verified' ? ' selected' : '') + '>Verified</option><option value="no clock-in"' + (clockInFilterSt === 'no clock-in' ? ' selected' : '') + '>No clock-in</option></select>' +
                 '</div></div>' +
                 '<div id="ciRegisterCounts" style="font-size:12px;color:#475569;margin:8px 0;"></div>' +
                 '<div id="ciRegisterBody" style="overflow-x:auto;"></div>' +
             '</div>' +
-            /* Ghost analysis (admin / supervisor) */
-            '<div style="' + clockInCardStyle() + '">' +
+            /* Ghost analysis — ADMIN ONLY (v18.2). Supervisors and
+               public viewers see nothing of it: no section, no
+               flags, no caveat note, no mention that the checks
+               exist. The analysis and the admin review actions
+               stay exactly as built, behind this gate. */
+            (ciIsAdmin() ? '<div style="' + clockInCardStyle() + '">' +
                 '<div style="font-weight:800;font-size:0.95rem;margin-bottom:4px;">🕵️ Possible ghost work — ' + ciEsc(dateLabel) + '</div>' +
-                (canV ? '<div id="ciGhostBody"></div>' : lockNote) +
-            '</div>' +
+                '<div id="ciGhostBody"></div>' +
+            '</div>' : '') +
             /* Exports (admin / supervisor) */
             '<div style="' + clockInCardStyle() + '">' +
                 '<div style="font-weight:800;font-size:0.95rem;margin-bottom:4px;">⬇️ Export</div>' +
@@ -1441,7 +1491,7 @@
             '</div>' +
             '</div>';
         clockInRenderRegister();
-        if (canV) clockInRenderGhost();
+        if (ciIsAdmin()) clockInRenderGhost(); /* admin only (v18.2) */
     }
     function clockInResultHtml() {
         var r = clockInLastResult;
@@ -1451,48 +1501,82 @@
         if (r.kind === 'already') return '<div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:10px;font-size:14px;color:#92400e;"><b>⚠️ ' + ciEsc(r.text) + '</b><div style="font-size:12px;margin-top:2px;">' + ciEsc(r.sub || '') + '</div></div>';
         return '<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:10px;font-size:14px;color:#991b1b;"><b>✕ ' + ciEsc(r.text) + '</b><div style="font-size:12px;margin-top:2px;">' + ciEsc(r.sub || '') + '</div></div>';
     }
+    /* Register table (v18.2) — privacy, colour, order, collapsed absent:
+       - NO Staff ID / phone columns anywhere in the table (they stay
+         in the export rows and the Excel/HTML exports).
+       - Present first, earliest clock-in first (sortRegisterRows);
+         absent at the bottom, alphabetical.
+       - Verified rows get a soft-green tint, legacy pending rows a
+         soft-amber tint, absent rows stay plain.
+       - Absent names are hidden by default behind the toggle below
+         the table; the toggle count is the absent number after the
+         other filters. Default is collapsed on every full render
+         (clockInRender resets clockInShowAbsent).
+       - Delete only shows on a row WITH a clock-in record (verified
+         or legacy pending). A no-clock-in row never shows it, and a
+         blank-status row (checks off, no start date) never shows
+         any action at all — the old `status !== 'no clock-in'`
+         gate would have shown buttons there.
+       - No paper button and no paper indicator in the table any
+         more (v18.2): the `paper` field stays on records and in
+         the exports, but nothing in the view sets or shows it. */
+    function clockInToggleAbsent() {
+        clockInShowAbsent = !clockInShowAbsent;
+        clockInRenderRegister();
+    }
+    function clockInRegisterRowHtml(r, canV) {
+        var badge = r.status === 'verified' ? '<span style="background:#dcfce7;color:#166534;padding:2px 6px;border-radius:4px;font-weight:700;">✓ Verified</span>'
+            : r.status === 'pending' ? '<span style="background:#fef3c7;color:#92400e;padding:2px 6px;border-radius:4px;font-weight:700;">Pending</span>'
+            : '<span style="background:#fee2e2;color:#991b1b;padding:2px 6px;border-radius:4px;font-weight:700;">No clock-in</span>';
+        var method = r.method === 'id' ? 'ID card' : r.method === 'phone' ? 'Phone' : r.method === 'video' ? 'Video call' : r.method === 'admin' ? 'Admin confirmed' : '—';
+        var acts = '';
+        if (canV && (r.status === 'verified' || r.status === 'pending')) {
+            if (r.status === 'pending') acts += '<button onclick="clockInVerify(\'' + ciJsStr(r.username) + '\',\'' + r.date + '\')" style="font-size:11px;padding:3px 8px;background:#dcfce7;color:#166534;border:1px solid #86efac;border-radius:4px;cursor:pointer;font-weight:700;margin-right:4px;">✓ Verify</button>';
+            acts += '<button onclick="clockInDeleteRecord(\'' + ciJsStr(r.username) + '\',\'' + r.date + '\')" style="font-size:11px;padding:3px 8px;background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;border-radius:4px;cursor:pointer;">✕ Delete</button>';
+        }
+        var tint = r.status === 'verified' ? ' style="background:#f0fdf4;"' : r.status === 'pending' ? ' style="background:#fffbeb;"' : '';
+        return '<tr' + tint + '><td style="border:1px solid #e2e8f0;padding:6px 8px;font-weight:600;">' + ciEsc(r.name) + '<div style="font-size:10px;color:#94a3b8;font-weight:400;">' + ciEsc(r.username) + '</div></td>' +
+            '<td style="border:1px solid #e2e8f0;padding:6px 8px;">' + ciEsc(r.date) + '</td>' +
+            '<td style="border:1px solid #e2e8f0;padding:6px 8px;">' + ciEsc(r.time || '—') + '</td>' +
+            '<td style="border:1px solid #e2e8f0;padding:6px 8px;">' + ciEsc(r.location || '—') + '</td>' +
+            '<td style="border:1px solid #e2e8f0;padding:6px 8px;">' + method + '</td>' +
+            '<td style="border:1px solid #e2e8f0;padding:6px 8px;">' + badge + '</td>' +
+            '<td style="border:1px solid #e2e8f0;padding:6px 8px;">' + ciEsc(r.verifiedBy || '—') + '</td>' +
+            '<td style="border:1px solid #e2e8f0;padding:6px 8px;text-align:center;">' + (r.captures || 0) + '</td>' +
+            '<td style="border:1px solid #e2e8f0;padding:6px 8px;white-space:nowrap;">' + acts + '</td></tr>';
+    }
     function clockInRenderRegister() {
         var body = ciEl('ciRegisterBody');
         var counts = ciEl('ciRegisterCounts');
         if (!body) return;
-        var rows = clockInExportRowSet();
+        var rows = sortRegisterRows(clockInExportRowSet());
         var startDate = ciStartDate();
         var canV = api.canVerify(ciIsAdmin(), clockInRole);
+        var isPresent = function (r) { return r.status === 'verified' || r.status === 'pending'; };
+        var present = rows.filter(isPresent);
+        var absent = rows.filter(function (r) { return !isPresent(r); });
         var nVer = rows.filter(function (r) { return r.status === 'verified'; }).length;
-        var nPen = rows.filter(function (r) { return r.status === 'pending'; }).length;
-        var nNone = rows.filter(function (r) { return r.status === 'no clock-in'; }).length;
-        if (counts) counts.textContent = rows.length + ' shown · ' + nVer + ' verified · ' + nPen + ' pending · ' + nNone + ' no clock-in' + (startDate ? '' : ' · clock-in checks off (no start date set)');
+        if (counts) counts.textContent = present.length + ' shown · ' + nVer + ' verified · ' + absent.length + (clockInShowAbsent ? " didn't clock in (shown below)" : " didn't clock in (hidden)") + (startDate ? '' : ' · clock-in checks off (no start date set)');
         if (!rows.length) {
             body.innerHTML = '<div style="font-size:13px;color:#64748b;padding:10px;">No one matches these filters. Load a dashboard date (or clock someone in) to see the register.</div>';
             return;
         }
-        body.innerHTML = '<table style="width:100%;border-collapse:collapse;font-size:12px;">' +
-            '<thead><tr style="background:#f8fafc;">' +
-            ['Name', 'Staff ID', 'Phone', 'Date', 'Time', 'Location', 'Method', 'Status', 'Verified by', 'Captures', ''].map(function (h) { return '<th style="text-align:left;border:1px solid #e2e8f0;padding:6px 8px;">' + h + '</th>'; }).join('') +
-            '</tr></thead><tbody>' +
-            rows.map(function (r) {
-                var badge = r.status === 'verified' ? '<span style="background:#dcfce7;color:#166534;padding:2px 6px;border-radius:4px;font-weight:700;">✓ Verified</span>'
-                    : r.status === 'pending' ? '<span style="background:#fef3c7;color:#92400e;padding:2px 6px;border-radius:4px;font-weight:700;">Pending</span>'
-                    : '<span style="background:#fee2e2;color:#991b1b;padding:2px 6px;border-radius:4px;font-weight:700;">No clock-in</span>';
-                var method = r.method === 'id' ? 'ID card' : r.method === 'phone' ? 'Phone' : r.method === 'video' ? 'Video call' : r.method === 'admin' ? 'Admin confirmed' : '—';
-                var acts = '';
-                if (canV && r.status !== 'no clock-in') {
-                    if (r.status === 'pending') acts += '<button onclick="clockInVerify(\'' + ciJsStr(r.username) + '\',\'' + r.date + '\')" style="font-size:11px;padding:3px 8px;background:#dcfce7;color:#166534;border:1px solid #86efac;border-radius:4px;cursor:pointer;font-weight:700;margin-right:4px;">✓ Verify</button>';
-                    acts += '<button onclick="clockInTogglePaper(\'' + ciJsStr(r.username) + '\',\'' + r.date + '\')" title="Paper attendance (way 3) is only a note — it never overrides the clock-in" style="font-size:11px;padding:3px 8px;background:#e0e7ff;color:#3730a3;border:1px solid #c7d2fe;border-radius:4px;cursor:pointer;margin-right:4px;">' + (r.paper ? '📄 Paper noted ✓' : '📄 Paper') + '</button>';
-                    acts += '<button onclick="clockInDeleteRecord(\'' + ciJsStr(r.username) + '\',\'' + r.date + '\')" style="font-size:11px;padding:3px 8px;background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;border-radius:4px;cursor:pointer;">✕ Delete</button>';
-                }
-                return '<tr><td style="border:1px solid #e2e8f0;padding:6px 8px;font-weight:600;">' + ciEsc(r.name) + '<div style="font-size:10px;color:#94a3b8;font-weight:400;">' + ciEsc(r.username) + '</div></td>' +
-                    '<td style="border:1px solid #e2e8f0;padding:6px 8px;">' + ciEsc(r.staffId || '—') + '</td>' +
-                    '<td style="border:1px solid #e2e8f0;padding:6px 8px;">' + ciEsc(r.phone || '—') + '</td>' +
-                    '<td style="border:1px solid #e2e8f0;padding:6px 8px;">' + ciEsc(r.date) + '</td>' +
-                    '<td style="border:1px solid #e2e8f0;padding:6px 8px;">' + ciEsc(r.time || '—') + '</td>' +
-                    '<td style="border:1px solid #e2e8f0;padding:6px 8px;">' + ciEsc(r.location || '—') + '</td>' +
-                    '<td style="border:1px solid #e2e8f0;padding:6px 8px;">' + method + '</td>' +
-                    '<td style="border:1px solid #e2e8f0;padding:6px 8px;">' + badge + (r.paper ? '<div style="font-size:10px;color:#3730a3;margin-top:2px;">📄 paper noted</div>' : '') + '</td>' +
-                    '<td style="border:1px solid #e2e8f0;padding:6px 8px;">' + ciEsc(r.verifiedBy || '—') + '</td>' +
-                    '<td style="border:1px solid #e2e8f0;padding:6px 8px;text-align:center;">' + (r.captures || 0) + '</td>' +
-                    '<td style="border:1px solid #e2e8f0;padding:6px 8px;white-space:nowrap;">' + acts + '</td></tr>';
-            }).join('') + '</tbody></table>';
+        var head = '<thead><tr style="background:#f8fafc;">' +
+            ['Name', 'Date', 'Time', 'Location', 'Method', 'Status', 'Verified by', 'Captures', ''].map(function (h) { return '<th style="text-align:left;border:1px solid #e2e8f0;padding:6px 8px;">' + h + '</th>'; }).join('') +
+            '</tr></thead>';
+        var tableFor = function (list) {
+            return '<table style="width:100%;border-collapse:collapse;font-size:12px;">' + head + '<tbody>' +
+                list.map(function (r) { return clockInRegisterRowHtml(r, canV); }).join('') + '</tbody></table>';
+        };
+        var html = '';
+        if (present.length) html += tableFor(present);
+        else html += '<div style="font-size:13px;color:#64748b;padding:10px;">Nobody clocked in for this date yet.</div>';
+        if (absent.length) {
+            html += '<div style="margin-top:10px;"><button id="ciAbsentToggle" onclick="clockInToggleAbsent()" style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:8px 14px;font-weight:700;font-size:12px;cursor:pointer;">' +
+                (clockInShowAbsent ? 'Hide those who didn\'t clock in ▾' : 'Show those who didn\'t clock in (' + absent.length + ') ▸') + '</button></div>';
+            if (clockInShowAbsent) html += '<div id="ciAbsentBody" style="margin-top:8px;">' + tableFor(absent) + '</div>';
+        }
+        body.innerHTML = html;
     }
     function clockInRenderGhost() {
         var body = ciEl('ciGhostBody');
@@ -1710,13 +1794,10 @@
         clockInAfterChange(dk);
         ciShowStatus('Verified: ' + clockInPersonName(username) + ' (' + dk + ')', 'success');
     }
-    function clockInTogglePaper(username, dateKey) {
-        if (!api.canVerify(ciIsAdmin(), clockInRole)) { ciShowStatus('Only an admin or supervisor can note paper attendance', 'error'); return; }
-        var rec = ciMap()[api.recordKey(username, dateKey)];
-        if (!rec) return;
-        api.setPaperFlag(ciMap(), username, dateKey, !rec.paper);
-        clockInAfterChange(dateKey);
-    }
+    /* clockInTogglePaper was removed in v18.2 (paper button gone at
+       Immanuel's request). The `paper` field and setPaperFlag stay
+       in the data layer and the exports — nothing in the view sets
+       or shows it any more. */
     function clockInDeleteRecord(username, dateKey) {
         if (!api.canVerify(ciIsAdmin(), clockInRole)) { ciShowStatus('Only an admin or supervisor can delete a clock-in', 'error'); return; }
         try {
@@ -1745,7 +1826,9 @@
         if (clockInViewOn) clockInRender();
     }
     function clockInReviewFlag(flagId, decision) {
-        if (!api.canVerify(ciIsAdmin(), clockInRole)) { ciShowStatus('Only an admin or supervisor can review ghost-work flags', 'error'); return; }
+        /* Ghost review is admin-only (v18.2): supervisors lost the
+           mark-reviewed power along with the section itself. */
+        if (!ciIsAdmin()) { ciShowStatus('Only the admin can review ghost-work flags', 'error'); return; }
         var by = ciCurrentUserEmail() || 'Supervisor';
         var reviews = ciReviews();
         var flag = null;
@@ -1908,7 +1991,8 @@
     global.clockInUndoClockIn = clockInUndoClockIn;
     global.clockInVerify = clockInVerify;
     global.clockInVerifyFromTable = clockInVerifyFromTable;
-    global.clockInTogglePaper = clockInTogglePaper;
+    global.clockInToggleSupSection = clockInToggleSupSection;
+    global.clockInToggleAbsent = clockInToggleAbsent;
     global.clockInDeleteRecord = clockInDeleteRecord;
     global.clockInSetStartDate = clockInSetStartDate;
     global.clockInReviewFlag = clockInReviewFlag;

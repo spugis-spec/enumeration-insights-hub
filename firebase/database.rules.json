@@ -58,6 +58,14 @@
       ".read": true,
       ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
     },
+    "gisPoints": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "gisPointsIndex": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
     "historyLinks": {
       ".read": true,
       ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
@@ -79,6 +87,10 @@
       ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
     },
     "provisionalEnumerators": {
+      ".read": true,
+      ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
+    },
+    "settings": {
       ".read": true,
       ".write": "auth.uid === 'DYF3J9cWSQgSeGQu925tcef8mdU2'"
     },
