@@ -104,6 +104,13 @@ export function captureTimeValues(inputs: CaptureInput[]): string[] {
   return out;
 }
 
+/** The raw date/time cells of already-parsed rows (same key lookup as readRow). */
+export function captureTimeValuesForRows(rows: CaptureRow[]): string[] {
+  const out: string[] = [];
+  for (const r of rows) { const t = pickTime(r); if (t) out.push(String(t)); }
+  return out;
+}
+
 /** Feeders present in the rows, and whether each is in the uploaded lookup (used to build the "which feeders?" choice). */
 const SCI = /^\d+(\.\d+)?e\+?\d+$/i;
 /** Why a scan cannot be used (no rows, no DT IDs, DT IDs ruined by scientific notation, no lookup), or null when it is fine. */

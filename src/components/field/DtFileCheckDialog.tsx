@@ -3,8 +3,9 @@ import * as XLSX from "xlsx";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { type CaptureRow } from "@/lib/field/captureEngine";
+import { type CaptureRow, captureTimeValuesForRows } from "@/lib/field/captureEngine";
 import { type DT, type Model } from "@/lib/field/data";
+import { dateOrderLabel, orderForFile, setDateOrder, type DateOrder } from "@/lib/field/dates";
 import { createFileCheckScan, mergeFileCheckScan, missingAssignedDts, scanFileCheckRows, type FileCheckScan } from "@/lib/field/fileCheck";
 import { localToday } from "@/lib/field/stale";
 import { FeederName, selectCls } from "./common";
@@ -84,6 +85,7 @@ export function DtFileCheckDialog({ m, feederId, open, onOpenChange, onComplete,
   const today = localToday();
   const [fileName, setFileName] = useState("");
   const [rows, setRows] = useState<CaptureRow[] | null>(null);
+  const [fileOrder, setFileOrder] = useState<DateOrder | null>(null);
   const [parseErr, setParseErr] = useState("");
   const [progress, setProgress] = useState<Progress | null>(null);
   const [scan, setScan] = useState<FileCheckScan | null>(null);
@@ -107,6 +109,13 @@ export function DtFileCheckDialog({ m, feederId, open, onOpenChange, onComplete,
     try {
       const parsed = await readSheetWithProgress(file, (p) => { if (runRef.current === run) setProgress(p); });
       if (runRef.current !== run) return;
+      // Read the file's dates the same way the dashboard does: the "Date format in uploaded
+      // files" choice stored by the dashboard (localStorage `dateFormatOverride`), or the
+      // file's own unambiguous rows when that choice is auto — so 12/09/2026 reads as
+      // 9 December when the pattern is month-first, not 12 September. Set before the scan
+      // below runs, so every row is read with this order.
+      const order = orderForFile(captureTimeValuesForRows(parsed));
+      setDateOrder(order); setFileOrder(order);
       setRows(parsed); setFileName(file.name);
       if (!parsed.length) { setParseErr("That file has no data rows."); setProgress(null); }
     } catch (e: any) {
@@ -172,6 +181,7 @@ export function DtFileCheckDialog({ m, feederId, open, onOpenChange, onComplete,
             <input ref={fileRef} type="file" accept=".csv,.xlsx,.xls" className="hidden" onChange={(e) => { void onFile(e.target.files?.[0]); e.currentTarget.value = ""; }} />
             {fileName && <span className="text-sm font-semibold">{fileName}</span>}
             {rows && <span className="text-xs text-muted-foreground">{rows.length.toLocaleString()} rows read</span>}
+            {fileOrder && <span className="text-xs text-muted-foreground">Dates read {dateOrderLabel(fileOrder)} — change it under “Date format in uploaded files” in the Dashboard.</span>}
           </div>
           {parseErr && <p className="rounded border border-destructive bg-destructive/10 p-2 text-xs font-bold">{parseErr}</p>}
           {progress && (
