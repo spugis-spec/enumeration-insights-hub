@@ -3,6 +3,8 @@ import * as XLSX from "xlsx";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import type { CaptureRow } from "@/lib/field/captureEngine";
+import { captureTimeValuesForRows } from "@/lib/field/captureEngine";
+import { dateOrderLabel, orderForFile, setDateOrder, type DateOrder } from "@/lib/field/dates";
 import { addAppearedRows, buildAppearedWrites, createAppearedAcc, matchAppeared, missingDtsCsv, type AppearedAcc, type AppearedMatch } from "@/lib/field/appeared";
 import type { Model } from "@/lib/field/data";
 import { addMany, patchMany } from "@/lib/field/db";
@@ -91,6 +93,7 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
 }) {
   const [fileName, setFileName] = useState("");
   const [rows, setRows] = useState<CaptureRow[] | null>(null);
+  const [fileOrder, setFileOrder] = useState<DateOrder | null>(null);
   const [parseErr, setParseErr] = useState("");
   const [progress, setProgress] = useState<Progress | null>(null);
   const [acc, setAcc] = useState<AppearedAcc | null>(null);
@@ -123,6 +126,10 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
     try {
       const parsed = await readSheetWithProgress(file, (p) => { if (runRef.current === run) setProgress(p); });
       if (runRef.current !== run) return;
+      // Same date-pattern rule as "Check DTs against a file": the dashboard's stored
+      // "Date format in uploaded files" choice, or the file's own unambiguous rows.
+      const order = orderForFile(captureTimeValuesForRows(parsed));
+      setDateOrder(order); setFileOrder(order);
       setRows(parsed); setFileName(file.name);
       if (!parsed.length) { setParseErr("That file has no data rows."); setProgress(null); }
     } catch (e: any) {
@@ -248,6 +255,7 @@ export function DtAppearedDialog({ m, feederId, open, onOpenChange, onSaved }: {
                 <input ref={fileRef} type="file" accept=".csv,.xlsx,.xls" className="hidden" onChange={(e) => { void onFile(e.target.files?.[0]); e.currentTarget.value = ""; }} />
                 {fileName && <span className="text-sm font-semibold">{fileName}</span>}
                 {rows && <span className="text-xs text-muted-foreground">{rows.length.toLocaleString()} rows read</span>}
+                {fileOrder && <span className="text-xs text-muted-foreground">Dates read {dateOrderLabel(fileOrder)} — change it under “Date format in uploaded files” in the Dashboard.</span>}
               </div>
               {parseErr && <p className="rounded border border-destructive bg-destructive/10 p-2 text-xs font-bold">{parseErr}</p>}
               {bar && (

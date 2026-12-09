@@ -1,10 +1,16 @@
 /**
  * Reads the capture time from an uploaded file into an ISO string.
  *
- * Why this exists: `new Date("12/10/2026")` reads month-first, so 12 October became 10 December
- * (a date in the future). This app's exports are day-first, so slash/dash/dot dates are read
- * day-first, like the Dashboard does. The wall-clock digits are kept as written (no timezone shift),
- * so a capture at 00:05 stays on its own day.
+ * Slash/dash/dot dates can be read two ways (11/04/2026 = 11 April or 4 November), so the
+ * order is never guessed here alone. It is decided, in this order, by:
+ *  1. the user's explicit choice — the dashboard's "Date format in uploaded files" picker
+ *     (localStorage `dateFormatOverride`: 'DMY' / 'MDY' / 'auto'), read by dashboardDateOrder();
+ *  2. the file itself — detectDateOrder() finds an unambiguous row (a part above 12) and
+ *     that proves the order for the whole file (see orderForFile());
+ *  3. otherwise 'auto': day-first, except a reading that lands in the future is swapped
+ *     to month-first when that stays in range (a capture at 00:05 stays on its own day —
+ *     the wall-clock digits are kept as written, with no timezone shift).
+ * ISO dates and Excel serials are unambiguous and are read as-is.
  */
 /** How slash/dash/dot dates such as 11/04/2026 are read: day first, month first, or guessed (auto). */
 export type DateOrder = "auto" | "dmy" | "mdy";
@@ -12,6 +18,41 @@ let sessionOrder: DateOrder = "auto";
 /** Set once per upload (the Data Uploads tab asks when a file's dates can be read two ways). */
 export const setDateOrder = (o: DateOrder) => { sessionOrder = o; };
 export const getDateOrder = (): DateOrder => sessionOrder;
+
+/**
+ * The dashboard's "Date format in uploaded files" picker (legacy dashboard, Date Selection panel,
+ * `<select id="dateFormatSelect">`): 'auto' (auto-detect, ask if unclear), 'DMY' (day first) or
+ * 'MDY' (month first). The choice is stored in localStorage under `dateFormatOverride` and shared
+ * by every page on this origin, so the Field Manager can read the same choice the dashboard uses.
+ */
+export function dashboardDateOrder(): DateOrder {
+  try {
+    const v = typeof window === "undefined" ? null : window.localStorage.getItem("dateFormatOverride");
+    if (v === "MDY") return "mdy";
+    if (v === "DMY") return "dmy";
+    return "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+/**
+ * The order a freshly picked file should be read in. The dashboard's stored choice wins;
+ * with 'auto', the file's own unambiguous rows decide (detectDateOrder evidence); with
+ * neither, 'auto' — the parser's own day-first-with-future-swap heuristic. This is what the
+ * "Check DTs against a file" and "Find unassigned DTs in a file" dialogs call when a file is
+ * picked, so both places read dates the same way the dashboard does.
+ */
+export function orderForFile(values: (string | null | undefined)[]): DateOrder {
+  const stored = dashboardDateOrder();
+  if (stored !== "auto") return stored;
+  return detectDateOrder(values).evidence ?? "auto";
+}
+
+/** Plain words for the order a file is being read in (shown in the file-check dialogs). */
+export function dateOrderLabel(o: DateOrder): string {
+  return o === "mdy" ? "month first (MM/DD/YYYY)" : o === "dmy" ? "day first (DD/MM/YYYY)" : "auto-detect";
+}
 
 export function parseCaptureTime(v: string | null | undefined, now: Date = new Date(), order: DateOrder = sessionOrder): string | null {
   if (v == null) return null;
