@@ -960,6 +960,11 @@ describe("Clock-In — supervisor flow v18.1 (name first, confirm, verified, Und
     (sb as any).setTimeout = setTimeout;
     (sb as any).clearTimeout = clearTimeout;
     if (confirmResult !== "none") (sb as any).confirm = () => confirmResult;
+    // v18.7: the roster comes only from the selected date's SAVED
+    // dashboard (the view cache) — seed it BEFORE applyMode, as
+    // the old tests used to get it from reportResults (and the
+    // loader skips dates already cached).
+    (sb as any).clockInSeedViewDashboard(DAY, PEOPLE);
     (sb as any).clockInApplyMode(true);
     return { sb, db };
   }
@@ -1352,6 +1357,11 @@ describe("Clock-In — v18.2 register + roles (public/legacy/clock-in.js + index
     ci.clockIn(map, "ada", { dateKey: DAY, via: "id", input: "AEDC-001", now: "2026-12-10T07:30:00" });
     ci.verifyRecord(map, "ada", DAY, "sup@aedc");
     ci.clockIn(map, "bola", { dateKey: DAY, via: "phone", input: "08037654321", now: "2026-12-10T07:45:00" }); // legacy pending
+    // v18.7: the roster comes only from the selected date's SAVED
+    // dashboard (the view cache) — seed it BEFORE applyMode, as
+    // the old tests used to get it from reportResults (and the
+    // loader skips dates already cached).
+    (sb as any).clockInSeedViewDashboard(DAY, PEOPLE2);
     (sb as any).clockInApplyMode(true);
     return sb;
   }
@@ -1491,6 +1501,9 @@ describe("Clock-In — v18.2 register + roles (public/legacy/clock-in.js + index
     (sb as any).eihPhones = phones;
     (sb as any).eihClockInRole = "supervisor";
     (sb as any).confirm = () => true;
+    // v18.7: the roster comes only from the selected date's SAVED
+    // dashboard (the view cache) — seed it BEFORE applyMode.
+    (sb as any).clockInSeedViewDashboard(today, { ...PEOPLE2, dateKey: today, endDateKey: today });
     (sb as any).clockInApplyMode(true);
     expect(registerHtml()).toContain("Show those who didn't clock in (3) ▸");
     expect(countsText()).toBe("0 shown · 0 verified · 3 didn't clock in (hidden)");
@@ -1864,5 +1877,193 @@ describe("Clock-In — v18.6 register loads without a dashboard, stamp date, con
     expect(document.getElementById("clockInRoot")!.innerHTML).not.toContain("Records on other dates");
     localStorage.removeItem("eih.clockInStartDate");
     localStorage.removeItem("eih_view");
+  });
+});
+
+describe("Clock-In — v18.7 selected date's saved dashboard only (never the last loaded one)", () => {
+  const DAY9 = "2026-12-09";
+  const dash9 = {
+    dateKey: DAY9, endDateKey: DAY9, isDateRange: false,
+    aedc: { results: [
+      { username: "ada", fullname: "Ada A", total: 12, status: "present", savedFeeder: "" },
+      { username: "bola", fullname: "Bola B", total: 3, status: "present", savedFeeder: "" },
+      { username: "chidi", fullname: "Chidi C", total: 0, status: "present", savedFeeder: "" },
+    ] },
+    bss: { results: [] }, nysc: { results: [] },
+  };
+  const dash10 = {
+    dateKey: DAY, endDateKey: DAY, isDateRange: false,
+    aedc: { results: [
+      { username: "ada", fullname: "Ada A", total: 5, status: "present", savedFeeder: "" },
+      { username: "dave", fullname: "Dave D", total: 4, status: "present", savedFeeder: "" },
+    ] },
+    bss: { results: [] }, nysc: { results: [] },
+  };
+  const adaVerified10 = [{ u: "ada", d: DAY, sid: "AEDC-001", ph: "", t: "07:30", ts: 1, loc: "Office", m: "id", st: "verified", vb: "sup@aedc", va: 2, paper: false, ua: 2 }];
+
+  it("dashboardPeopleForDates: each date contributes only its own roster, tagged by date; missing dates contribute nobody", () => {
+    expect(ci.dashboardPeopleForDates({ [DAY9]: dash9, [DAY]: dash10 }, [DAY])).toEqual([
+      { username: "ada", fullname: "Ada A", total: 5, status: "present", usualFeeder: "", group: "aedc", dateKey: DAY },
+      { username: "dave", fullname: "Dave D", total: 4, status: "present", usualFeeder: "", group: "aedc", dateKey: DAY },
+    ]);
+    const both = ci.dashboardPeopleForDates({ [DAY9]: dash9, [DAY]: dash10 }, [DAY9, DAY]);
+    expect(both).toHaveLength(5);
+    expect(both.filter((p: any) => p.dateKey === DAY9).map((p: any) => p.username)).toEqual(["ada", "bola", "chidi"]);
+    expect(both.filter((p: any) => p.dateKey === DAY).map((p: any) => p.username)).toEqual(["ada", "dave"]);
+    expect(ci.dashboardPeopleForDates({ [DAY9]: dash9 }, [DAY])).toEqual([]);
+    expect(ci.dashboardPeopleForDates({}, [DAY])).toEqual([]);
+    expect(ci.dashboardPeopleForDates({ [DAY9]: dash9, [DAY]: dash10 }, [])).toEqual([]);
+  });
+
+  it("buildExportRows: a person tagged with a date only gets rows for that date (untagged people keep the old all-dates behaviour)", () => {
+    const tagged = [
+      { username: "bola", fullname: "Bola B", total: 3, status: "present", dateKey: DAY9 },
+      { username: "dave", fullname: "Dave D", total: 4, status: "present", dateKey: DAY },
+    ];
+    const rows = ci.buildExportRows({ people: tagged, dateKeys: [DAY9, DAY], clockIns: {}, startDate: START, filters: {} });
+    expect(rows.map((r: any) => r.username + "@" + r.date)).toEqual(["bola@" + DAY9, "dave@" + DAY]);
+    const untagged = [{ username: "ada", fullname: "Ada A", total: 12, status: "present" }];
+    expect(ci.buildExportRows({ people: untagged, dateKeys: [DAY9, DAY], clockIns: {}, startDate: START, filters: {} }).map((r: any) => r.date)).toEqual([DAY9, DAY]);
+  });
+
+  it("ghost (b) flags are per-date: a Dec 9 capture is not a Dec 10 no-clock-in", () => {
+    const tagged = [
+      { username: "chidi", fullname: "Chidi C", total: 3, status: "present", usualFeeder: "", dateKey: DAY9 },
+      { username: "dave", fullname: "Dave D", total: 4, status: "present", usualFeeder: "", dateKey: DAY },
+    ];
+    const state = () => "none";
+    const dec10 = ci.analyzeGhostWork({ custRows: null, people: tagged, clockInState: state, dateKeys: [DAY] });
+    expect(dec10.counts.b).toBe(1);
+    expect(dec10.flags.filter((f: any) => f.kind === "b").map((f: any) => f.users[0].username)).toEqual(["dave"]);
+    expect(dec10.flags.find((f: any) => f.kind === "b").dateLabel).toBe(DAY);
+    const dec9 = ci.analyzeGhostWork({ custRows: null, people: tagged, clockInState: state, dateKeys: [DAY9] });
+    expect(dec9.counts.b).toBe(1);
+    expect(dec9.flags.filter((f: any) => f.kind === "b").map((f: any) => f.users[0].username)).toEqual(["chidi"]);
+    // Untagged people keep the old behaviour (flagged on the viewed date).
+    const untagged = [{ username: "chidi", fullname: "Chidi C", total: 3, status: "present", usualFeeder: "" }];
+    expect(ci.analyzeGhostWork({ custRows: null, people: untagged, clockInState: state, dateKeys: [DAY] }).counts.b).toBe(1);
+  });
+
+  /** Admin box whose MAIN dashboard is showing Dec 9 (the trap:
+      the last-loaded dashboard). The Clock-In view is then put on
+      Dec 10. `withDash10` seeds a saved Dec 10 dashboard. */
+  function trapBox(withDash10: boolean) {
+    clearClockInLocal();
+    document.body.innerHTML = '<div id="dashboardCapture"><div class="gis-hero"></div><div id="clockInRoot"></div></div>';
+    const store: Record<string, any> = {
+      ["dashboards/" + DAY9]: dash9,
+      ["clockIns/" + DAY]: adaVerified10,
+    };
+    if (withDash10) store["dashboards/" + DAY] = dash10;
+    const db = makeDbStub(store);
+    const sb = makePageSandbox({
+      isAdminMode: true,
+      firebaseInitialized: true,
+      currentUser: { uid: OWNER_UID, email: "admin@aedc" },
+      database: db,
+      reportResults: dash9,
+    });
+    (sb as any).window = sb;
+    (sb as any).eihStaffIds = staffIds;
+    (sb as any).eihPhones = phones;
+    (sb as any).confirm = () => true;
+    (sb as any).clockInApplyMode(true);
+    return { sb, db };
+  }
+  async function waitFor(fn: () => boolean) {
+    for (let i = 0; i < 50 && !fn(); i++) await new Promise((r) => setTimeout(r, 10));
+  }
+  const countsText = () => document.getElementById("ciRegisterCounts")!.textContent || "";
+  const registerHtml = () => document.getElementById("ciRegisterBody")!.innerHTML;
+  const ghostHtml = () => document.getElementById("ciGhostBody")!.innerHTML;
+  async function openDec10(sb: any) {
+    (sb as any).clockInSetViewDate(DAY);
+    await (sb as any).clockInLoadDates([DAY]);
+    await (sb as any).clockInLoadViewDashboards([DAY]);
+  }
+  function cleanLocal() {
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  }
+
+  it("register on Dec 10 with NO saved Dec 10 dashboard: verified clock-ins show, 0 didn't clock in, and the note says so (Dec 9 figures never leak)", async () => {
+    const { sb } = trapBox(false);
+    await openDec10(sb);
+    await waitFor(() => registerHtml().includes("No saved dashboard for 2026-12-10 yet"));
+    expect(countsText()).toBe("1 shown · 1 verified · 0 didn't clock in (hidden)");
+    // No dashboard person for this date, so the row shows the
+    // username (v18.6 behaviour) — the full name comes from the
+    // saved dashboard, and there is none for this date.
+    expect(registerHtml()).toContain("ada");
+    expect(registerHtml()).toContain("✓ Verified");
+    expect(registerHtml()).not.toContain("Bola B");
+    expect(registerHtml()).not.toContain("Chidi C");
+    expect(registerHtml()).not.toContain("Dave D");
+    // Ghost: no (b) flags from Dec 9, and the empty state says why.
+    // (Poll for the dashboard clause itself — "Nothing flagged"
+    // shows before the load settles too.)
+    await waitFor(() => ghostHtml().includes("no saved dashboard for 2026-12-10 yet"));
+    expect(ghostHtml()).toContain("Nothing flagged for this date / range");
+    expect(ghostHtml()).toContain("no saved dashboard for 2026-12-10 yet");
+    expect(ghostHtml()).not.toContain("Captures, no clock-in");
+    cleanLocal();
+  });
+
+  it("register on Dec 10 WITH a saved Dec 10 dashboard: the absent list and (b) flags come from Dec 10 only", async () => {
+    const { sb } = trapBox(true);
+    await openDec10(sb);
+    await waitFor(() => countsText().includes("1 didn't clock in"));
+    expect(countsText()).toBe("1 shown · 1 verified · 1 didn't clock in (hidden)");
+    expect(registerHtml()).not.toContain("No saved dashboard");
+    // Dave is the only absent person; Dec 9-only people never appear.
+    expect(registerHtml()).toContain("Show those who didn't clock in (1) ▸");
+    (sb as any).clockInToggleAbsent();
+    expect(registerHtml()).toContain("Dave D");
+    expect(registerHtml()).not.toContain("Bola B");
+    expect(registerHtml()).not.toContain("Chidi C");
+    // Ghost: one (b) flag — Dave, 4 captures, no clock-in on Dec 10.
+    await waitFor(() => ghostHtml().includes("(b) Captures, no clock-in"));
+    expect(ghostHtml()).toContain("Dave D");
+    expect(ghostHtml()).not.toContain("Bola B");
+    expect(ghostHtml()).not.toContain("Chidi C");
+    cleanLocal();
+  });
+
+  it("switching the selected date reloads the right saved dashboard (Dec 10 → Dec 9)", async () => {
+    const { sb } = trapBox(true);
+    await openDec10(sb);
+    await waitFor(() => countsText().includes("1 didn't clock in"));
+    expect(countsText()).toBe("1 shown · 1 verified · 1 didn't clock in (hidden)");
+    (sb as any).clockInSetViewDate(DAY9);
+    await (sb as any).clockInLoadDates([DAY9]);
+    await (sb as any).clockInLoadViewDashboards([DAY9]);
+    await waitFor(() => countsText().includes("3 didn't clock in"));
+    expect(countsText()).toBe("0 shown · 0 verified · 3 didn't clock in (hidden)");
+    expect(registerHtml()).not.toContain("No saved dashboard");
+    (sb as any).clockInToggleAbsent();
+    expect(registerHtml()).toContain("Chidi C");
+    expect(registerHtml()).not.toContain("Dave D");
+    cleanLocal();
+  });
+
+  it("range view: each date contributes only its own saved dashboard", async () => {
+    const { sb } = trapBox(true);
+    (sb as any).clockInSetView("range");
+    (sb as any).clockInSetViewDate(DAY9);
+    (sb as any).clockInSetViewEnd(DAY);
+    await (sb as any).clockInLoadDates([DAY9, DAY]);
+    await (sb as any).clockInLoadViewDashboards([DAY9, DAY]);
+    await waitFor(() => countsText().includes("4 didn't clock in"));
+    expect(countsText()).toBe("1 shown · 1 verified · 4 didn't clock in (hidden)");
+    (sb as any).clockInToggleAbsent();
+    const html = registerHtml();
+    const count = (s: string) => html.split(s).length - 1;
+    expect(count("Bola B")).toBe(1); // Dec 9 only — never on a Dec 10 row
+    expect(count("Dave D")).toBe(1); // Dec 10 only
+    expect(count("Ada A")).toBe(2); // Dec 9 absent row + Dec 10 verified row
+    expect(count("Chidi C")).toBe(1);
+    expect(html).toContain("2026-12-09");
+    expect(html).toContain("2026-12-10");
+    cleanLocal();
   });
 });
