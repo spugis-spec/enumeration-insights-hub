@@ -880,6 +880,7 @@
     var clockInFilterSt = 'all';
     var clockInShowAbsent = false; /* register: absent names hidden until the toggle is clicked; collapsed again on every full render */
     var clockInSupSectionOpen = false; /* supervisor-access section: collapsed by default, arrow toggles it */
+    var clockInDateScan = null; /* admin "records on other dates" diagnostic: null | {state:'loading'} | {state:'done', rows:[{d, n}]} | {state:'error', text} */
     var clockInLastResult = null;      /* clock-in box result {kind, text, record} */
     var clockInPreview = null;         /* name-first preview {kind, username, via, input, record} */
     var clockInPreviewFor = '';        /* raw input the preview was built from */
@@ -974,6 +975,115 @@
                 return 'error';
             });
         } catch (e) { return Promise.resolve('error'); }
+    }
+    /** Load the shared register for the given dates — clockIns/{date}
+        and clockInReviews/{date} — into this page's in-memory maps.
+        The Clock-In view used to get these ONLY as a side effect of
+        loading a dashboard, so with no report published for a date
+        the register showed 0 verified even when supervisors had
+        clocked people in that morning (v18.6: the launch-day bug).
+        Reads are public by the database rules, so this runs for
+        admin, supervisors and the public view alike, with or
+        without a dashboard. A date that fails to load never blocks
+        the rest. */
+    function clockInLoadDates(dateKeys) {
+        try {
+            if (typeof firebaseInitialized === 'undefined' || !firebaseInitialized || typeof database === 'undefined') return Promise.resolve(false);
+            var keys = (dateKeys || []).filter(function (k) { return !!k; });
+            if (!keys.length) return Promise.resolve(true);
+            var chain = Promise.resolve();
+            keys.forEach(function (dk) {
+                chain = chain.then(function () {
+                    return database.ref('clockIns/' + dk).once('value').then(function (snap) {
+                        try { if (typeof clockIns !== 'undefined' && clockIns && typeof EihClockIn !== 'undefined') EihClockIn.recordsFromArray(snap.val(), clockIns); } catch (e) {}
+                        return database.ref('clockInReviews/' + dk).once('value');
+                    }).then(function (snap) {
+                        try { if (typeof clockInReviews !== 'undefined' && clockInReviews && typeof EihClockIn !== 'undefined') EihClockIn.reviewsFromArray(snap.val(), clockInReviews); } catch (e) {}
+                    }).catch(function () { /* keep loading the other dates */ });
+                });
+            });
+            return chain.then(function () {
+                try { if (typeof updateDashboard === 'function') updateDashboard(); } catch (e) {}
+                if (clockInViewOn) clockInRender();
+                return true;
+            });
+        } catch (e) { return Promise.resolve(false); }
+    }
+    /** Plain sub-text for a clock-in save that did NOT confirm.
+        Names the likely cause so a supervisor is never left
+        guessing — and never told it worked when it did not. */
+    function clockInPersistFailSub(st) {
+        if (st === 'denied') return 'The shared register refused the write — this supervisor has not been granted access yet, or the database rules for clock-ins have not been published. Nothing was recorded. Ask the admin to check the grant (and the rules) and try again.';
+        if (st === 'signed-out') return 'You are no longer signed in — nothing was recorded. Sign in again and try again.';
+        if (st === 'offline') return 'The app is not connected to the database — nothing was recorded. Check the connection and try again.';
+        return 'The save failed — nothing was recorded. Check the connection and try again.';
+    }
+    /** Run a persist, then call `ok()` when the shared register
+        confirms, or `fail(status)` when it does not. Always returns
+        a promise, so callers can await the confirmed outcome. */
+    function clockInPersistThen(dk, ok, fail) {
+        try {
+            var p = clockInPersistDay(dk);
+            if (p && typeof p.then === 'function') return p.then(function (st) { if (st === 'saved') { if (ok) ok(); } else if (fail) fail(st); return st; });
+            if (fail) fail('error');
+            return Promise.resolve('error');
+        } catch (e) { if (fail) fail('error'); return Promise.resolve('error'); }
+    }
+    /** Admin diagnostic (v18.6): list every date that has clock-in
+        records in the shared register, with or without a published
+        report for that date. Read-only — it never moves or deletes
+        a record. A date that was saved under a wrong key shows up
+        here, and clicking it opens that date's register. */
+    function clockInScanAllDates() {
+        if (!ciIsAdmin()) return Promise.resolve(false);
+        clockInDateScan = { state: 'loading' };
+        if (clockInViewOn) clockInRender();
+        try {
+            if (typeof firebaseInitialized === 'undefined' || !firebaseInitialized || typeof database === 'undefined') {
+                clockInDateScan = { state: 'error', text: 'Not connected to the database.' };
+                if (clockInViewOn) clockInRender();
+                return Promise.resolve(false);
+            }
+            return database.ref('clockIns').once('value').then(function (snap) {
+                var v = (snap && snap.val()) || {};
+                var rows = [];
+                Object.keys(v).sort().forEach(function (dk) {
+                    var day = v[dk];
+                    var list = Array.isArray(day) ? day : Object.keys(day || {}).map(function (k) { return day[k]; });
+                    rows.push({ d: dk, n: list.length });
+                });
+                clockInDateScan = { state: 'done', rows: rows };
+                if (clockInViewOn) clockInRender();
+                return true;
+            }).catch(function () {
+                clockInDateScan = { state: 'error', text: 'Could not read the shared register — check the connection and try again.' };
+                if (clockInViewOn) clockInRender();
+                return false;
+            });
+        } catch (e) {
+            clockInDateScan = { state: 'error', text: 'Could not read the shared register — check the connection and try again.' };
+            if (clockInViewOn) clockInRender();
+            return Promise.resolve(false);
+        }
+    }
+    function clockInJumpToDate(dk) {
+        if (!dk) return;
+        clockInViewRange = false;
+        clockInViewDate = dk; clockInViewEnd = dk;
+        clockInRender();
+        clockInLoadDates([dk]);
+    }
+    function clockInDateScanHtml() {
+        var scan = clockInDateScan;
+        if (!scan) return '<span style="font-size:12px;color:#94a3b8;">Not scanned yet.</span>';
+        if (scan.state === 'loading') return '<span style="font-size:12px;color:#475569;">Scanning the shared register…</span>';
+        if (scan.state === 'error') return '<div style="font-size:12px;color:#991b1b;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:10px;">' + ciEsc(scan.text || 'Could not read the shared register.') + '</div>';
+        if (!scan.rows || !scan.rows.length) return '<div style="font-size:12px;color:#475569;">No clock-in records anywhere in the shared register yet.</div>';
+        var startDate = ciStartDate();
+        return '<div style="font-size:12px;">' + scan.rows.map(function (row) {
+            var before = startDate && String(row.d) < String(startDate);
+            return '<div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid #f1f5f9;"><button onclick="clockInJumpToDate(\'' + ciJsStr(row.d) + '\')" style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:6px;padding:5px 10px;font-weight:700;cursor:pointer;">' + ciEsc(row.d) + '</button><span><b>' + row.n + '</b> record' + (row.n === 1 ? '' : 's') + (before ? ' <span style="color:#92400e;">(before the start date — the register shows these as No clock-in)</span>' : '') + '</span></div>';
+        }).join('') + '</div>';
     }
     /** A review belongs to a day when it was made on that single
         day, or when it was made in a range covering that day. */
@@ -1298,6 +1408,11 @@
                 if (!clockInViewDate) clockInViewDate = clockInDefaultDate();
                 if (!clockInViewEnd) clockInViewEnd = clockInViewDate;
                 clockInRender();
+                /* v18.6: load the shared register for the date this
+                   view shows — the view used to show 0 verified
+                   whenever no dashboard was published for the date,
+                   even when supervisors had clocked people in. */
+                clockInLoadDates(clockInViewDateKeys());
                 var h = ciEl('dashboardDateHeader');
                 if (h) h.innerHTML = '&#128338; Clock-In — in-house attendance';
             } else {
@@ -1318,6 +1433,13 @@
         } catch (e) {}
         return api.todayKey();
     }
+    /** The date a clock-in is stamped with: the date this view is
+        showing (the register date), never the device clock alone.
+        The register, the box text and the record all use this one
+        date, so a clock-in can never land on a date the register
+        is not showing. Falls back to the device's today when the
+        view has no date yet. */
+    function clockInStampDate() { return clockInViewDate || api.todayKey(); }
     function clockInViewDateKeys() {
         if (clockInViewRange) {
             var s = clockInViewDate, e = clockInViewEnd || clockInViewDate;
@@ -1400,6 +1522,14 @@
     function clockInRender() {
         var root = ciEl('clockInRoot');
         if (!root || !clockInViewOn) return;
+        /* v18.6: a re-render rebuilds the whole view, including the
+           clock-in input — preserve what the supervisor already
+           typed (and the focus), or a load finishing mid-typing
+           wipes their input. Intentional clears happen before the
+           render (doClockIn / Undo clear the box first), so a
+           cleared box stays cleared. */
+        var keepInput = null, keepFocus = false;
+        try { var _ciIn = ciEl('ciInput'); if (_ciIn) { keepInput = _ciIn.value; keepFocus = (typeof document !== 'undefined' && document.activeElement === _ciIn); } } catch (e) {}
         var canV = api.canVerify(ciIsAdmin(), clockInRole);
         clockInShowAbsent = false; /* absent names collapse again on every full render (v18.2) */
         var startDate = ciStartDate();
@@ -1448,7 +1578,7 @@
                terminal records nothing at all.) */
             (canV ? '<div style="' + clockInCardStyle() + '">' +
                 '<div style="font-weight:800;font-size:0.95rem;margin-bottom:4px;">👋 Clock in — supervisor records attendance</div>' +
-                '<div style="font-size:12px;color:#475569;margin-bottom:10px;">You are the supervisor (or admin) standing with the person. Enter their <b>Staff ID card number</b> or <b>phone / WhatsApp number</b> — their name pops up first, then you confirm. Clocking in for today, <b>' + today + '</b>.</div>' +
+                '<div style="font-size:12px;color:#475569;margin-bottom:10px;">You are the supervisor (or admin) standing with the person. Enter their <b>Staff ID card number</b> or <b>phone / WhatsApp number</b> — their name pops up first, then you confirm. Clocking in for <b>' + ciEsc(clockInStampDate()) + '</b>.</div>' +
                 '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;"><input id="ciInput" type="text" placeholder="Staff ID card no. or phone no." autocomplete="off" style="flex:1;min-width:240px;border:2px solid #2563eb;border-radius:10px;padding:14px;font-size:18px;" onkeydown="if(event.key===\'Enter\'){clockInDoClockIn();}" oninput="clockInPreviewDebounced()">' +
                 '<label style="font-size:13px;font-weight:700;display:flex;gap:6px;align-items:center;white-space:nowrap;"><input type="radio" name="ciLocChoice" value="Office" checked> Office</label>' +
                 '<label style="font-size:13px;font-weight:700;display:flex;gap:6px;align-items:center;white-space:nowrap;"><input type="radio" name="ciLocChoice" value="Field"> Field — video call confirmed</label>' +
@@ -1458,8 +1588,7 @@
                 '<div style="font-size:12px;color:#64748b;margin-top:10px;">Going straight to the field? There is no self-service field clock-in — choose <b>Field</b> above after the video call, once you have seen where they are working. Your name is recorded on it.</div>' +
             '</div>' : '') +
             /* Register */
-            '<div style="' + clockInCardStyle() + '" id="ciRegisterCard">' +
-                '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;justify-content:space-between;"><div style="font-weight:800;font-size:0.95rem;">📋 Register — ' + ciEsc(dateLabel) + '</div>' +
+            '<div style="' + clockInCardStyle() + '" id="ciRegisterCard">' +                '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;justify-content:space-between;"><div style="font-weight:800;font-size:0.95rem;">📋 Register — ' + ciEsc(dateLabel) + '</div>' +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:12px;">' +
                     '<select id="ciMode" onchange="clockInSetView(this.value)" style="border:1px solid #cbd5e1;border-radius:6px;padding:6px;"><option value="single"' + (clockInViewRange ? '' : ' selected') + '>Single date</option><option value="range"' + (clockInViewRange ? ' selected' : '') + '>Date range</option></select>' +
                     '<input id="ciDate" type="date" value="' + ciEsc(clockInViewDate || today) + '" onchange="clockInSetViewDate(this.value)" style="border:1px solid #cbd5e1;border-radius:6px;padding:6px;">' +
@@ -1471,6 +1600,16 @@
                 '<div id="ciRegisterCounts" style="font-size:12px;color:#475569;margin:8px 0;"></div>' +
                 '<div id="ciRegisterBody" style="overflow-x:auto;"></div>' +
             '</div>' +
+            /* Records on other dates (admin only, v18.6): if a
+               clock-in was saved under a different date, find it
+               here — this lists every date in the shared register,
+               with or without a published report. Read-only. */
+            (ciIsAdmin() ? '<div style="' + clockInCardStyle() + '">' +
+                '<div style="font-weight:800;font-size:0.95rem;margin-bottom:4px;">🔍 Records on other dates</div>' +
+                '<div style="font-size:12px;color:#475569;margin-bottom:8px;">Lists every date in the shared clock-in register, with or without a published report for that date. Click a date to open its register.</div>' +
+                '<div><button onclick="clockInScanAllDates()" style="background:#e2e8f0;border:0;border-radius:8px;padding:9px 14px;font-weight:700;cursor:pointer;">🔍 Scan all dates</button></div>' +
+                '<div id="ciDateScanBody" style="margin-top:8px;">' + clockInDateScanHtml() + '</div>' +
+            '</div>' : '') +
             /* Ghost analysis — ADMIN ONLY (v18.2). Supervisors and
                public viewers see nothing of it: no section, no
                flags, no caveat note, no mention that the checks
@@ -1492,6 +1631,7 @@
             '</div>';
         clockInRenderRegister();
         if (ciIsAdmin()) clockInRenderGhost(); /* admin only (v18.2) */
+        if (keepInput !== null) { try { var _ciIn2 = ciEl('ciInput'); if (_ciIn2) { _ciIn2.value = keepInput; if (keepFocus) _ciIn2.focus(); } } catch (e) {} }
     }
     function clockInResultHtml() {
         var r = clockInLastResult;
@@ -1628,8 +1768,12 @@
         } catch (e) {}
         return username;
     }
-    function clockInAfterChange(dk) {
-        clockInPersistDay(dk);
+    /** Re-render after a local change (dashboard rows + Clock-In
+        view). No save — callers that change the shared register
+        persist first (clockInPersistThen) and refresh here once
+        the write confirms, so the screen never shows a change
+        the shared register refused. */
+    function clockInRefresh(dk) {
         try { if (typeof updateDashboard === 'function') updateDashboard(); } catch (e) {}
         if (clockInViewOn) clockInRender();
     }
@@ -1649,8 +1793,8 @@
     function clockInPreviewForInput(raw) {
         var found = api.identifyPerson(raw, ciStaffIds(), ciPhones());
         if (!found) return { kind: 'notfound', input: String(raw || '').trim() };
-        var today = api.todayKey();
-        var rec = ciMap()[api.recordKey(found.username, today)];
+        var dk = clockInStampDate();
+        var rec = ciMap()[api.recordKey(found.username, dk)];
         if (rec) return { kind: 'already', username: found.username, via: found.via, input: String(raw || '').trim(), record: rec };
         return { kind: 'found', username: found.username, via: found.via, input: String(raw || '').trim() };
     }
@@ -1719,9 +1863,9 @@
             clockInUpdatePreview();
             return;
         }
-        var today = api.todayKey();
-        clockInEnsureStartDate(today);
-        var existing = ciMap()[api.recordKey(found.username, today)];
+        var dk = clockInStampDate();
+        clockInEnsureStartDate(dk);
+        var existing = ciMap()[api.recordKey(found.username, dk)];
         var name = clockInPersonName(found.username);
         if (existing) {
             clockInLastResult = {
@@ -1741,45 +1885,85 @@
         try {
             if (typeof confirm === 'function' && !confirm('Clock in ' + name + ' — ' + loc + ', verified by you (' + by + ')?')) return;
         } catch (e) {}
-        var res = api.clockIn(ciMap(), found.username, { dateKey: today, via: found.via, input: String(raw).trim(), location: loc, method: method, verified: true, verifiedBy: by });
+        var res = api.clockIn(ciMap(), found.username, { dateKey: dk, via: found.via, input: String(raw).trim(), location: loc, method: method, verified: true, verifiedBy: by });
         if (res.already) {
             clockInLastResult = {
                 kind: 'already',
                 text: name + ' already clocked in today.',
                 sub: 'Clocked in at ' + (res.record.t || '—') + ' (' + (res.record.loc || 'Office') + ') — status: ' + (res.record.st === 'verified' ? 'verified' : 'pending supervisor approval') + '.'
             };
-        } else {
+            clockInPreview = null; clockInPreviewFor = '';
+            if (inp) inp.value = '';
+            if (clockInViewOn) clockInRender();
+            try { var boxA = ciEl('ciInput'); if (boxA) boxA.focus(); } catch (e) {}
+            return;
+        }
+        /* v18.6: the record only counts as clocked in once the
+           shared register confirms the write. Until then the green
+           success box must NOT appear — a refused write used to
+           show fake success while nothing was saved. On failure the
+           local-only record is removed again, so the screen never
+           disagrees with the shared register. */
+        var finish = function () {
+            clockInPreview = null; clockInPreviewFor = '';
+            if (inp) inp.value = '';
+            clockInRefresh(dk);
+            try { var boxB = ciEl('ciInput'); if (boxB) boxB.focus(); } catch (e) {}
+        };
+        return clockInPersistThen(dk, function () {
             clockInLastResult = {
-                kind: 'ok', u: found.username, d: today,
+                kind: 'ok', u: found.username, d: dk,
                 text: name + ' clocked in at ' + res.record.t + ' — ' + loc + ', verified by you.',
                 sub: 'Verified straight away by ' + by + ' (' + (loc === 'Field' ? 'Field, video call confirmed' : (found.via === 'id' ? 'identified by Staff ID card' : 'identified by phone number')) + '). Wrong person? Press Undo below.'
             };
-            clockInAfterChange(today);
-        }
-        clockInPreview = null; clockInPreviewFor = '';
-        if (inp) inp.value = '';
-        if (clockInViewOn) clockInRender();
-        try { var box = ciEl('ciInput'); if (box) box.focus(); } catch (e) {}
+            finish();
+        }, function (st) {
+            api.deleteRecord(ciMap(), found.username, dk);
+            clockInLastResult = {
+                kind: 'error',
+                text: 'Could not save this clock-in to the shared register.',
+                sub: clockInPersistFailSub(st)
+            };
+            finish();
+        });
     }
     /** Undo a clock-in just made (a mistake): one click, no second
         confirm on top of it — the click itself is the intent. The
         person can be clocked in again immediately. */
     function clockInUndoClockIn(username, dateKey) {
         if (!clockInCanClockIn()) { ciShowStatus('Only an admin or supervisor can undo a clock-in', 'error'); return; }
+        var key = api.recordKey(username, dateKey);
+        var before = ciMap()[key] || null;
         if (!api.deleteRecord(ciMap(), username, dateKey)) return;
         var name = clockInPersonName(username);
         clockInPreview = null; clockInPreviewFor = '';
-        clockInLastResult = { kind: 'undone', text: 'Undone — ' + name + ' can be clocked in again.', sub: '' };
-        clockInAfterChange(dateKey);
-        try { var box = ciEl('ciInput'); if (box) { box.value = ''; box.focus(); } } catch (e) {}
+        var done = function () { try { var box = ciEl('ciInput'); if (box) { box.value = ''; box.focus(); } } catch (e) {} };
+        return clockInPersistThen(dateKey, function () {
+            clockInLastResult = { kind: 'undone', text: 'Undone — ' + name + ' can be clocked in again.', sub: '' };
+            clockInRefresh(dateKey);
+            done();
+        }, function (st) {
+            if (before) ciMap()[key] = before;
+            clockInLastResult = { kind: 'error', text: 'Could not undo this clock-in — the shared register did not accept the change.', sub: clockInPersistFailSub(st) };
+            clockInRefresh(dateKey);
+            done();
+        });
     }
     function clockInVerify(username, dateKey) {
         if (!api.canVerify(ciIsAdmin(), clockInRole)) { ciShowStatus('Only an admin or supervisor can verify attendance', 'error'); return; }
         var by = ciCurrentUserEmail() || 'Supervisor';
+        var key = api.recordKey(username, dateKey);
+        var before = ciMap()[key] ? { st: ciMap()[key].st, vb: ciMap()[key].vb, va: ciMap()[key].va, ua: ciMap()[key].ua } : null;
         var r = api.verifyRecord(ciMap(), username, dateKey, by);
         if (!r) { ciShowStatus('Nothing pending to verify for ' + clockInPersonName(username), 'warning'); return; }
-        clockInAfterChange(dateKey);
-        ciShowStatus('Verified: ' + clockInPersonName(username) + ' (' + dateKey + ')', 'success');
+        return clockInPersistThen(dateKey, function () {
+            clockInRefresh(dateKey);
+            ciShowStatus('Verified: ' + clockInPersonName(username) + ' (' + dateKey + ')', 'success');
+        }, function (st) {
+            if (before && ciMap()[key]) { ciMap()[key].st = before.st; ciMap()[key].vb = before.vb; ciMap()[key].va = before.va; ciMap()[key].ua = before.ua; }
+            clockInRefresh(dateKey);
+            ciShowStatus('Could not save the verification — ' + clockInPersistFailSub(st), 'error');
+        });
     }
     /** Admin verify from a dashboard table row (single date only).
         Verifies the pending record — or creates and verifies one
@@ -1790,9 +1974,18 @@
         if (!api.canTableVerify(ciIsAdmin(), clockInRole)) { ciShowStatus('Only the admin can verify from the dashboard table', 'error'); return; }
         var dk = report.dateKey || api.todayKey();
         var by = ciCurrentUserEmail() || 'Admin';
+        var key = api.recordKey(username, dk);
+        var before = ciMap()[key] ? { st: ciMap()[key].st, vb: ciMap()[key].vb, va: ciMap()[key].va, ua: ciMap()[key].ua } : null;
         api.adminConfirm(ciMap(), username, dk, by);
-        clockInAfterChange(dk);
-        ciShowStatus('Verified: ' + clockInPersonName(username) + ' (' + dk + ')', 'success');
+        return clockInPersistThen(dk, function () {
+            clockInRefresh(dk);
+            ciShowStatus('Verified: ' + clockInPersonName(username) + ' (' + dk + ')', 'success');
+        }, function (st) {
+            if (before && ciMap()[key]) { ciMap()[key].st = before.st; ciMap()[key].vb = before.vb; ciMap()[key].va = before.va; ciMap()[key].ua = before.ua; }
+            else if (!before) api.deleteRecord(ciMap(), username, dk);
+            clockInRefresh(dk);
+            ciShowStatus('Could not save the verification — ' + clockInPersistFailSub(st), 'error');
+        });
     }
     /* clockInTogglePaper was removed in v18.2 (paper button gone at
        Immanuel's request). The `paper` field and setPaperFlag stay
@@ -1803,9 +1996,18 @@
         try {
             if (typeof confirm === 'function' && !confirm('Delete the clock-in for ' + clockInPersonName(username) + ' on ' + dateKey + '? They can clock in again afterwards.')) return;
         } catch (e) {}
+        var key = api.recordKey(username, dateKey);
+        var before = ciMap()[key] || null;
         if (!api.deleteRecord(ciMap(), username, dateKey)) return;
-        clockInAfterChange(dateKey);
-        ciShowStatus('Clock-in deleted for ' + clockInPersonName(username), 'success');
+        var name = clockInPersonName(username);
+        return clockInPersistThen(dateKey, function () {
+            clockInRefresh(dateKey);
+            ciShowStatus('Clock-in deleted for ' + name, 'success');
+        }, function (st) {
+            if (before) ciMap()[key] = before;
+            clockInRefresh(dateKey);
+            ciShowStatus('Could not delete the clock-in — the shared register did not accept the change. ' + clockInPersistFailSub(st), 'error');
+        });
     }
     function clockInSetStartDate() {
         if (!ciIsAdmin()) { ciShowStatus('Only the admin can set the start date', 'error'); return; }
@@ -1842,9 +2044,10 @@
         clockInViewRange = (mode === 'range');
         if (!clockInViewEnd) clockInViewEnd = clockInViewDate;
         clockInRender();
+        clockInLoadDates(clockInViewDateKeys());
     }
-    function clockInSetViewDate(v) { if (v) { clockInViewDate = v; if (!clockInViewRange) clockInViewEnd = v; clockInRender(); } }
-    function clockInSetViewEnd(v) { if (v) { clockInViewEnd = v; clockInRender(); } }
+    function clockInSetViewDate(v) { if (v) { clockInViewDate = v; if (!clockInViewRange) clockInViewEnd = v; clockInRender(); clockInLoadDates(clockInViewDateKeys()); } }
+    function clockInSetViewEnd(v) { if (v) { clockInViewEnd = v; clockInRender(); clockInLoadDates(clockInViewDateKeys()); } }
     function clockInSetFilter(field, value) {
         if (field === 'q') clockInFilterQ = value;
         if (field === 'loc') clockInFilterLoc = value;
@@ -2007,6 +2210,11 @@
     global.clockInPatchCcTable = clockInPatchCcTable;
     global.clockInPersistDay = clockInPersistDay;
     global.clockInPersistReviewsForDates = clockInPersistReviewsForDates;
+    global.clockInLoadDates = clockInLoadDates;
+    global.clockInScanAllDates = clockInScanAllDates;
+    global.clockInJumpToDate = clockInJumpToDate;
+    global.clockInStampDate = clockInStampDate;
+    global.clockInRefresh = clockInRefresh;
     global.clockInDetectRole = clockInDetectRole;
     global.clockInLoadSupervisors = clockInLoadSupervisors;
     global.clockInGrantSupervisor = clockInGrantSupervisor;
