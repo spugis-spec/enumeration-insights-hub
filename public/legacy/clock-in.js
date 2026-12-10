@@ -371,6 +371,30 @@
         if (d.isDateRange) return rowStateForRange(map, username, dateKeysForDashboard(d), startDate);
         return rowStateForDate(map, username, d.dateKey || '', startDate);
     }
+    /** Roster for the Clock-In view's selected dates, built from
+        EACH date's OWN saved dashboard (dashboards/{date} in RTDB)
+        — never the main dashboard's last-loaded report. `dashByDate`
+        maps a date key to its saved dashboard object (or null when
+        none was saved for that date). Every person is tagged with
+        the date their row comes from, so a person on Dec 9's roster
+        only never appears on Dec 10; dates with no saved dashboard
+        contribute nobody. v18.7: the register used to read
+        `reportResults` (whatever the main dashboard last loaded),
+        so opening Clock-In on Dec 10 showed Dec 9's absent list
+        and ghost flags. */
+    function dashboardPeopleForDates(dashByDate, dateKeys) {
+        var out = [];
+        (dateKeys || []).forEach(function (dk) {
+            var dash = (dashByDate || {})[dk];
+            if (!dash) return;
+            ['aedc', 'bss', 'nysc'].forEach(function (g) {
+                ((dash[g] || {}).results || []).forEach(function (r) {
+                    out.push({ username: r.username, fullname: r.fullname, total: r.total || 0, status: r.status || 'present', usualFeeder: r.savedFeeder || '', group: g, dateKey: dk });
+                });
+            });
+        });
+        return out;
+    }
 
     /* ---------- Access ---------- */
     /** In-view verification, ghost review, exports and the start
@@ -538,26 +562,41 @@
         people.forEach(function (p) {
             var total = Number(p.total) || 0;
             if (total <= 0) return;
-            var st = dateKeys.length === 1 ? stateOf(p.username, dateKeys[0])
-                : (function () {
-                    var any = false, anyInScope = false;
-                    dateKeys.forEach(function (dk) {
-                        var s = stateOf(p.username, dk);
-                        if (s === 'off') return;
-                        anyInScope = true;
-                        if (s === 'pending' || s === 'verified') any = true;
-                    });
-                    return !anyInScope ? 'off' : (any ? 'has' : 'none');
-                })();
+            /* v18.7: a roster person tagged with a dateKey only
+               counts on the dates being viewed — a Dec 9 roster
+               person with captures and no clock-in on Dec 9 must
+               never be flagged as a Dec 10 no-clock-in. Untagged
+               people keep the old single-date / range logic. */
+            if (p.dateKey && !dateSet[p.dateKey]) return;
+            var st, when;
+            if (p.dateKey) {
+                st = stateOf(p.username, p.dateKey);
+                when = ' on ' + p.dateKey;
+            } else if (dateKeys.length === 1) {
+                st = stateOf(p.username, dateKeys[0]);
+                when = ' on ' + rangeLabel;
+            } else {
+                var any = false, anyInScope = false;
+                dateKeys.forEach(function (dk) {
+                    var s = stateOf(p.username, dk);
+                    if (s === 'off') return;
+                    anyInScope = true;
+                    if (s === 'pending' || s === 'verified') any = true;
+                });
+                st = !anyInScope ? 'off' : (any ? 'has' : 'none');
+                when = ' anywhere in ' + rangeLabel;
+            }
             if (st !== 'none') return;
+            var entry = personEntry(p.username);
+            entry.captures = total; /* the entry's own date total, not a same-name row from another date */
             flags.push({
-                kind: 'b', dateLabel: rangeLabel,
-                users: [personEntry(p.username)],
+                kind: 'b', dateLabel: p.dateKey || rangeLabel,
+                users: [entry],
                 feeder: p.usualFeeder || '',
                 captures: total,
                 lowCaptures: total <= LOW_CAPTURE_COUNT,
                 detail: (p.fullname || p.username) + ' captured ' + total + ' time' + (total === 1 ? '' : 's') +
-                    ' with no clock-in' + (dateKeys.length > 1 ? ' anywhere in ' + rangeLabel : ' on ' + rangeLabel) +
+                    ' with no clock-in' + when +
                     (total <= LOW_CAPTURE_COUNT ? ' — just a few captures, the pattern to look at first.' : '.')
             });
         });
@@ -770,7 +809,12 @@
             seen[recordKey(username, dk)] = true;
         };
         dateKeys.forEach(function (dk) {
-            people.forEach(function (p) { pushRow(p.username, p.fullname, dk, p.total, p.status); });
+            /* v18.7: a roster person tagged with a dateKey only
+               contributes to that date's rows — a Dec 9 roster
+               person never appears on Dec 10. Untagged people
+               (older callers / tests) still contribute to every
+               date, as before. */
+            people.forEach(function (p) { if (p.dateKey && p.dateKey !== dk) return; pushRow(p.username, p.fullname, dk, p.total, p.status); });
             /* Records for people with no dashboard row (e.g. a
                clock-in for someone not on this date's report). */
             Object.keys(map).forEach(function (k) {
@@ -847,6 +891,7 @@
         rowStateForRange: rowStateForRange,
         dateKeysForDashboard: dateKeysForDashboard,
         rowStateForDashboard: rowStateForDashboard,
+        dashboardPeopleForDates: dashboardPeopleForDates,
         canVerify: canVerify,
         canTableVerify: canTableVerify,
         writeDeniedText: writeDeniedText,
@@ -875,6 +920,15 @@
     var clockInViewDate = '';
     var clockInViewEnd = '';
     var clockInViewRange = false;
+    /* v18.7: the Clock-In view's OWN saved dashboards — dateKey ->
+       dashboard object, or null when checked and none was saved
+       for that date. This is what the register's absent list and
+       the ghost (b) flags read from. It must NEVER be the main
+       dashboard's reportResults: that is whatever the main
+       dashboard last loaded, so a register opened on Dec 10 showed
+       Dec 9's people. A missing entry means "not checked yet". */
+    var clockInViewDash = {};
+    var clockInViewDashLoading = {}; /* dateKey -> true while a dashboards/{date} fetch is in flight */
     var clockInFilterQ = '';
     var clockInFilterLoc = 'all';
     var clockInFilterSt = 'all';
@@ -1009,6 +1063,62 @@
             });
         } catch (e) { return Promise.resolve(false); }
     }
+    /** Load the saved dashboard for each of the Clock-In view's
+        selected dates — dashboards/{date} in RTDB — into the view's
+        own cache. v18.7: the view used to read `reportResults`
+        (whatever the main dashboard last loaded), so a register
+        opened on Dec 10 showed Dec 9's absent list and ghost
+        flags. Now each date loads its own saved dashboard; a date
+        with none saved caches as null and contributes no roster.
+        Dates cached as null are re-checked on every trigger, so
+        publishing a report and reopening the view picks it up. A
+        failed read stays uncached, so the next trigger retries
+        instead of claiming "no dashboard". Never touches
+        reportResults or the main dashboard. */
+    function clockInLoadViewDashboards(dateKeys) {
+        try {
+            if (typeof firebaseInitialized === 'undefined' || !firebaseInitialized || typeof database === 'undefined') return Promise.resolve(false);
+            var keys = (dateKeys || []).filter(function (k) { return !!k; });
+            if (!keys.length) return Promise.resolve(true);
+            var pending = [];
+            keys.forEach(function (dk) {
+                if (clockInViewDashLoading[dk]) { pending.push(Promise.resolve(false)); return; }
+                if (Object.prototype.hasOwnProperty.call(clockInViewDash, dk) && clockInViewDash[dk]) return; /* already have this date's dashboard */
+                clockInViewDashLoading[dk] = true;
+                pending.push(database.ref('dashboards/' + dk).once('value').then(function (snap) {
+                    var v = null;
+                    try { v = snap.val(); } catch (e) { v = null; }
+                    /* A fresher value may have landed while this
+                       fetch was in flight — never clobber an object
+                       already in the cache (a checked null may still
+                       be replaced by a newly published dashboard). */
+                    if (!Object.prototype.hasOwnProperty.call(clockInViewDash, dk) || !clockInViewDash[dk]) clockInViewDash[dk] = v || null;
+                }).catch(function () { /* stays uncached — retry on the next trigger */ }).then(function () { delete clockInViewDashLoading[dk]; }));
+            });
+            return Promise.all(pending).then(function () {
+                if (clockInViewOn) clockInRender();
+                return true;
+            });
+        } catch (e) { return Promise.resolve(false); }
+    }
+    /** Dates the view selected that have been checked and have NO
+        saved dashboard. Only checked dates count — a date still
+        loading is not "missing". */
+    function clockInViewDashMissing() {
+        var out = [];
+        clockInViewDateKeys().forEach(function (dk) {
+            if (Object.prototype.hasOwnProperty.call(clockInViewDash, dk) && !clockInViewDash[dk]) out.push(dk);
+        });
+        return out;
+    }
+    /** True while any selected date's saved dashboard is still loading. */
+    function clockInViewDashPending() {
+        var keys = clockInViewDateKeys();
+        for (var i = 0; i < keys.length; i++) {
+            if (!Object.prototype.hasOwnProperty.call(clockInViewDash, keys[i])) return true;
+        }
+        return false;
+    }
     /** Plain sub-text for a clock-in save that did NOT confirm.
         Names the likely cause so a supervisor is never left
         guessing — and never told it worked when it did not. */
@@ -1072,6 +1182,7 @@
         clockInViewDate = dk; clockInViewEnd = dk;
         clockInRender();
         clockInLoadDates([dk]);
+        clockInLoadViewDashboards([dk]);
     }
     function clockInDateScanHtml() {
         var scan = clockInDateScan;
@@ -1413,6 +1524,7 @@
                    whenever no dashboard was published for the date,
                    even when supervisors had clocked people in. */
                 clockInLoadDates(clockInViewDateKeys());
+                clockInLoadViewDashboards(clockInViewDateKeys());
                 var h = ciEl('dashboardDateHeader');
                 if (h) h.innerHTML = '&#128338; Clock-In — in-house attendance';
             } else {
@@ -1451,18 +1563,14 @@
         }
         return clockInViewDate ? [clockInViewDate] : [];
     }
+    /** Roster for the Clock-In view: the SELECTED date's (or
+        range's) OWN saved dashboard(s) from clockInViewDash
+        (v18.7) — never the main dashboard's reportResults, which
+        is whatever the main dashboard last loaded. A date with no
+        saved dashboard contributes nobody, so the absent list and
+        the ghost (b) flags can never borrow another date's people. */
     function clockInDashboardPeople() {
-        var out = [];
-        try {
-            var report = ciReport();
-            if (!report) return out;
-            ['aedc', 'bss', 'nysc'].forEach(function (g) {
-                ((report[g] || {}).results || []).forEach(function (r) {
-                    out.push({ username: r.username, fullname: r.fullname, total: r.total || 0, status: r.status || 'present', usualFeeder: r.savedFeeder || '', group: g });
-                });
-            });
-        } catch (e) {}
-        return out;
+        try { return api.dashboardPeopleForDates(clockInViewDash, clockInViewDateKeys()); } catch (e) { return []; }
     }
     function clockInStaffList() {
         var out = {}, order = [];
@@ -1696,9 +1804,23 @@
         var present = rows.filter(isPresent);
         var absent = rows.filter(function (r) { return !isPresent(r); });
         var nVer = rows.filter(function (r) { return r.status === 'verified'; }).length;
-        if (counts) counts.textContent = present.length + ' shown · ' + nVer + ' verified · ' + absent.length + (clockInShowAbsent ? " didn't clock in (shown below)" : " didn't clock in (hidden)") + (startDate ? '' : ' · clock-in checks off (no start date set)');
+        /* v18.7: the absent list comes only from the selected
+           date's own saved dashboard — never the last-loaded one.
+           Say so plainly when a selected date has no saved
+           dashboard yet, instead of showing another date's
+           figures; while it is still loading, say that. */
+        var dashMissing = clockInViewDashMissing();
+        var dashPending = clockInViewDashPending();
+        var dashNote = (!dashPending && dashMissing.length)
+            ? '<div style="font-size:12px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:10px;margin:8px 0;">📅 No saved dashboard for ' + dashMissing.map(ciEsc).join(', ') + ' yet — the absent list and capture checks use only that date\'s saved report, so they will appear once the report is published.</div>'
+            : '';
+        if (counts) counts.textContent = present.length + ' shown · ' + nVer + ' verified · ' + absent.length + (clockInShowAbsent ? " didn't clock in (shown below)" : " didn't clock in (hidden)") + (startDate ? '' : ' · clock-in checks off (no start date set)') + (dashPending ? ' · loading saved dashboard…' : '');
         if (!rows.length) {
-            body.innerHTML = '<div style="font-size:13px;color:#64748b;padding:10px;">No one matches these filters. Load a dashboard date (or clock someone in) to see the register.</div>';
+            if (!dashPending && dashMissing.length && dashMissing.length === clockInViewDateKeys().length) {
+                body.innerHTML = '<div style="font-size:13px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:10px;">📅 No saved dashboard for ' + dashMissing.map(ciEsc).join(', ') + ' yet — nobody is listed as absent. Clock-ins for this date still appear here once recorded; the absent list will appear once the report is published.</div>';
+            } else {
+                body.innerHTML = dashNote + '<div style="font-size:13px;color:#64748b;padding:10px;">No one matches these filters. Clock someone in to see the register.</div>';
+            }
             return;
         }
         var head = '<thead><tr style="background:#f8fafc;">' +
@@ -1708,7 +1830,7 @@
             return '<table style="width:100%;border-collapse:collapse;font-size:12px;">' + head + '<tbody>' +
                 list.map(function (r) { return clockInRegisterRowHtml(r, canV); }).join('') + '</tbody></table>';
         };
-        var html = '';
+        var html = dashNote;
         if (present.length) html += tableFor(present);
         else html += '<div style="font-size:13px;color:#64748b;padding:10px;">Nobody clocked in for this date yet.</div>';
         if (absent.length) {
@@ -1726,7 +1848,17 @@
         var kindLabel = { a: 'Same model + same DT', b: 'Captures, no clock-in', c: 'Outside usual feeder', d: 'Foreign username' };
         var head = '<div style="font-size:12px;color:#7c2d12;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;padding:10px;margin-bottom:10px;"><b>⚠️ Read this first:</b> ' + ciEsc(res.caveat) + '</div>';
         if (!res.flags.length) {
-            body.innerHTML = head + '<div style="font-size:13px;color:#166534;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:10px;">✅ Nothing flagged for this date / range' + (res.hasCustRows ? '.' : ' (customer enumeration rows were not uploaded in this session, so the model + DT checks could not run — the no-clock-in check above still ran).') + '</div>';
+            /* v18.7: when the selected date has no saved dashboard,
+               the no-clock-in check had no roster to check — say so
+               instead of implying it ran. */
+            var dashMissing = clockInViewDashMissing();
+            var dashPending = clockInViewDashPending();
+            var noDash = !dashPending && dashMissing.length > 0;
+            var why = '';
+            if (!res.hasCustRows && noDash) why = ' (customer enumeration rows were not uploaded in this session, so the model + DT checks could not run — and no saved dashboard for ' + dashMissing.map(ciEsc).join(', ') + ' yet, so the no-clock-in check had no roster to check).';
+            else if (!res.hasCustRows) why = ' (customer enumeration rows were not uploaded in this session, so the model + DT checks could not run — the no-clock-in check above still ran).';
+            else if (noDash) why = ' (no saved dashboard for ' + dashMissing.map(ciEsc).join(', ') + ' yet, so the no-clock-in check had no roster to check).';
+            body.innerHTML = head + '<div style="font-size:13px;color:#166534;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:10px;">✅ Nothing flagged for this date / range' + (why || '.') + '</div>';
             return;
         }
         body.innerHTML = head +
@@ -2045,9 +2177,10 @@
         if (!clockInViewEnd) clockInViewEnd = clockInViewDate;
         clockInRender();
         clockInLoadDates(clockInViewDateKeys());
+        clockInLoadViewDashboards(clockInViewDateKeys());
     }
-    function clockInSetViewDate(v) { if (v) { clockInViewDate = v; if (!clockInViewRange) clockInViewEnd = v; clockInRender(); clockInLoadDates(clockInViewDateKeys()); } }
-    function clockInSetViewEnd(v) { if (v) { clockInViewEnd = v; clockInRender(); clockInLoadDates(clockInViewDateKeys()); } }
+    function clockInSetViewDate(v) { if (v) { clockInViewDate = v; if (!clockInViewRange) clockInViewEnd = v; clockInRender(); clockInLoadDates(clockInViewDateKeys()); clockInLoadViewDashboards(clockInViewDateKeys()); } }
+    function clockInSetViewEnd(v) { if (v) { clockInViewEnd = v; clockInRender(); clockInLoadDates(clockInViewDateKeys()); clockInLoadViewDashboards(clockInViewDateKeys()); } }
     function clockInSetFilter(field, value) {
         if (field === 'q') clockInFilterQ = value;
         if (field === 'loc') clockInFilterLoc = value;
@@ -2211,6 +2344,7 @@
     global.clockInPersistDay = clockInPersistDay;
     global.clockInPersistReviewsForDates = clockInPersistReviewsForDates;
     global.clockInLoadDates = clockInLoadDates;
+    global.clockInLoadViewDashboards = clockInLoadViewDashboards;
     global.clockInScanAllDates = clockInScanAllDates;
     global.clockInJumpToDate = clockInJumpToDate;
     global.clockInStampDate = clockInStampDate;
@@ -2224,6 +2358,11 @@
     /* Test seam: current role / view state. */
     Object.defineProperty(global, 'eihClockInRole', { get: function () { return clockInRole; }, set: function (v) { clockInRole = v; }, configurable: true });
     Object.defineProperty(global, 'eihClockInViewOn', { get: function () { return clockInViewOn; }, configurable: true });
+    /* Test seam: seed the view's saved-dashboard cache directly
+       (lets tests put a date's dashboard in place without an async
+       fetch; the loader path itself is covered by the v18.7
+       tests). */
+    global.clockInSeedViewDashboard = function (dk, dash) { try { clockInViewDash[dk] = dash || null; } catch (e) {} };
 
     if (typeof document !== 'undefined') {
         if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', clockInInit);
