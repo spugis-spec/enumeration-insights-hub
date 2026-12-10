@@ -990,7 +990,7 @@ describe("Clock-In — supervisor flow v18.1 (name first, confirm, verified, Und
     expect(document.getElementById("ciPreview")!.innerHTML).toContain("Bola B");
     expect(document.getElementById("ciPreview")!.innerHTML).toContain("Press <b>Clock in</b> to confirm");
     expect((sb as any).clockIns).toEqual({});
-    (sb as any).clockInDoClockIn();
+    await (sb as any).clockInDoClockIn();
     const rec = (sb as any).clockIns["bola::" + today];
     expect(rec).toBeDefined();
     expect(rec.st).toBe("verified");
@@ -1062,19 +1062,19 @@ describe("Clock-In — supervisor flow v18.1 (name first, confirm, verified, Und
     expect(Object.keys((sb as any).clockIns)).toHaveLength(1);
   });
 
-  it("Undo deletes the record just made (no second confirm) and the person can clock in again immediately", () => {
+  it("Undo deletes the record just made (no second confirm) and the person can clock in again immediately", async () => {
     const { sb } = supervisorBox();
     const today = ci.todayKey();
     typeId(sb, "AEDC-002");
-    (sb as any).clockInDoClockIn();
+    await (sb as any).clockInDoClockIn();
     expect((sb as any).clockIns["bola::" + today]).toBeDefined();
-    (sb as any).clockInUndoClockIn("bola", today);
+    await (sb as any).clockInUndoClockIn("bola", today);
     expect((sb as any).clockIns["bola::" + today]).toBeUndefined();
     expect(document.getElementById("ciResult")!.innerHTML).toContain("Undone");
     expect(document.getElementById("ciResult")!.innerHTML).toContain("can be clocked in again");
     // Clock in again right away — verified, as before.
     typeId(sb, "AEDC-002");
-    (sb as any).clockInDoClockIn();
+    await (sb as any).clockInDoClockIn();
     expect((sb as any).clockIns["bola::" + today]?.st).toBe("verified");
   });
 
@@ -1471,7 +1471,7 @@ describe("Clock-In — v18.2 register + roles (public/legacy/clock-in.js + index
     localStorage.removeItem("eih_view");
   });
 
-  it("live status (item 4): clocking in moves the person to the top of the register at once, and Undo moves them back behind the toggle — no reload", () => {
+  it("live status (item 4): clocking in moves the person to the top of the register at once, and Undo moves them back behind the toggle — no reload", async () => {
     clearClockInLocal();
     document.body.innerHTML = '<div id="dashboardCapture"><div class="gis-hero"></div><div id="clockInRoot"></div></div>';
     // The register shows the report date, and a clock-in is stamped
@@ -1496,13 +1496,13 @@ describe("Clock-In — v18.2 register + roles (public/legacy/clock-in.js + index
     expect(countsText()).toBe("0 shown · 0 verified · 3 didn't clock in (hidden)");
     (document.getElementById("ciInput") as HTMLInputElement).value = "AEDC-002";
     (sb as any).clockInUpdatePreview();
-    (sb as any).clockInDoClockIn();
+    await (sb as any).clockInDoClockIn();
     // Bola is present now, at the top, verified — same document, no reload.
     expect(registerHtml()).toContain("Bola B");
     expect(registerHtml()).toContain("✓ Verified");
     expect(registerHtml()).not.toContain("Chidi C");
     expect(countsText()).toBe("1 shown · 1 verified · 2 didn't clock in (hidden)");
-    (sb as any).clockInUndoClockIn("bola", ci.todayKey());
+    await (sb as any).clockInUndoClockIn("bola", ci.todayKey());
     expect(registerHtml()).not.toContain("Bola B");
     expect(registerHtml()).toContain("Show those who didn't clock in (3) ▸");
     expect(countsText()).toBe("0 shown · 0 verified · 3 didn't clock in (hidden)");
@@ -1597,3 +1597,272 @@ describe("Clock-In — v18.2 register + roles (public/legacy/clock-in.js + index
   });
 });
 
+
+/* ---------- v18.6: launch-day failure — admin sees nothing ----------
+   Confirmed causes (read from public/legacy/clock-in.js + index.html):
+   (1) The Clock-In view never loaded clockIns/{date} for its selected
+       date — the in-memory map was filled ONLY as a side effect of
+       loading a dashboard. With no report published for today, the
+       admin's register read an empty map and showed 0 verified even
+       though the (granted) supervisors' writes had succeeded.
+   (2) The green success box appeared before the RTDB write
+       confirmed, so a refused write still looked successful.
+   (3) A clock-in was stamped with the device's "today", while the
+       register reads the view's date — the two could disagree.
+   Ruled out by Immanuel's evidence: the published 23-node rules DO
+   allow clockIns writes by his UID and granted supervisor UIDs, and
+   the three supervisors ARE granted — so neither "rules unpublished"
+   nor "ungranted supervisor" explains the missing records. The
+   missing settings/gisPoints/gisPointsIndex nodes only affect
+   dailyTarget + GIS points on Save to Cloud, never clock-ins. */
+describe("Clock-In — v18.6 register loads without a dashboard, stamp date, confirmed saves", () => {
+  const EMPTY_PEOPLE = {
+    dateKey: DAY, endDateKey: DAY, isDateRange: false,
+    aedc: { results: [] }, bss: { results: [] }, nysc: { results: [] },
+  };
+
+  /** Admin sandbox with NO dashboard people at all — the launch-day
+      shape: no report published for the date, so the register can
+      only show what the shared register holds. */
+  function adminNoDashboardBox(db: any) {
+    clearClockInLocal();
+    document.body.innerHTML = '<div id="dashboardCapture"><div class="gis-hero"></div><div id="clockInRoot"></div></div>';
+    const sb = makePageSandbox({
+      isAdminMode: true,
+      firebaseInitialized: true,
+      currentUser: { uid: OWNER_UID, email: "admin@aedc" },
+      database: db,
+      reportResults: EMPTY_PEOPLE,
+    });
+    (sb as any).window = sb;
+    (sb as any).eihStaffIds = staffIds;
+    (sb as any).eihPhones = phones;
+    (sb as any).confirm = () => true;
+    (sb as any).clockInApplyMode(true);
+    return { sb, db };
+  }
+
+  /** Local supervisor box (the v18.1 helper lives inside its own
+      describe block, so this one is scoped to the v18.6 tests). */
+  function typeIdV186(sb: Record<string, unknown>, value: string) {
+    (document.getElementById("ciInput") as HTMLInputElement).value = value;
+    (sb as any).clockInUpdatePreview();
+  }
+  function supervisorBoxV186() {
+    clearClockInLocal();
+    document.body.innerHTML = '<div id="dashboardCapture"><div class="gis-hero"></div><div id="clockInRoot"></div></div>';
+    const db = makeDbStub();
+    const sb = makePageSandbox({
+      isAdminMode: false,
+      firebaseInitialized: true,
+      currentUser: { uid: "u-sup-1", email: "sup@aedc" },
+      database: db,
+      reportResults: {
+        dateKey: DAY, endDateKey: DAY, isDateRange: false,
+        aedc: { results: [
+          { username: "ada", fullname: "Ada A", total: 12, status: "present", savedFeeder: "" },
+          { username: "bola", fullname: "Bola B", total: 3, status: "present", savedFeeder: "" },
+          { username: "chidi", fullname: "Chidi C", total: 0, status: "present", savedFeeder: "" },
+        ] },
+        bss: { results: [] }, nysc: { results: [] },
+      },
+    });
+    (sb as any).window = sb;
+    (sb as any).eihStaffIds = staffIds;
+    (sb as any).eihPhones = phones;
+    (sb as any).eihClockInRole = "supervisor";
+    (sb as any).setTimeout = setTimeout;
+    (sb as any).clearTimeout = clearTimeout;
+    (sb as any).confirm = () => true;
+    (sb as any).clockInApplyMode(true);
+    return { sb, db };
+  }
+
+  function bolaRecord(day: string) {
+    return [{ u: "bola", d: day, sid: "AEDC-002", ph: "", t: "07:30", ts: 1, loc: "Office", m: "id", st: "verified", vb: "sup@aedc", va: 2, paper: false, ua: 2 }];
+  }
+
+  it("reads the exact record shape from Immanuel's console (array of short-field records) — no mapping fix needed", () => {
+    // Ground truth: clockIns/2026-12-10 index 0 in his Firebase console.
+    const consoleNode = [{
+      d: "2026-12-10", loc: "Office", m: "id", paper: false, ph: "",
+      sid: "602668bss", st: "verified", t: "09:54", ts: 1796892877918,
+      u: "agada_ene", ua: 1796892877918, va: 1796892877918,
+      vb: "friday.ocheikwu@abujaelectricity.com",
+    }];
+    const map = ci.recordsFromArray(consoleNode, {});
+    const r = map["agada_ene::2026-12-10"];
+    expect(r).toBeDefined();
+    expect(r.u).toBe("agada_ene");
+    expect(r.d).toBe("2026-12-10");
+    expect(r.loc).toBe("Office");
+    expect(r.m).toBe("id");
+    expect(r.st).toBe("verified");
+    expect(r.t).toBe("09:54");
+    expect(r.vb).toBe("friday.ocheikwu@abujaelectricity.com");
+    expect(r.sid).toBe("602668bss");
+    expect(r.ph).toBe("");
+    expect(r.paper).toBe(false);
+    expect(r.ts).toBe(1796892877918);
+    expect(r.va).toBe(1796892877918);
+    expect(r.ua).toBe(1796892877918);
+    // And the same records as a username-keyed map (the other shape the code can produce).
+    const asMap = ci.recordsFromArray({ agada_ene: consoleNode[0] }, {});
+    expect(asMap["agada_ene::2026-12-10"]).toBeDefined();
+  });
+
+  it("the register shows a supervisor's clock-in for the date with NO dashboard loaded (load on view, not on dashboard load)", async () => {
+    const db = makeDbStub({ ["clockIns/" + DAY]: bolaRecord(DAY) });
+    const { sb } = adminNoDashboardBox(db);
+    // Before the load, the in-memory map is empty — the old bug.
+    expect((sb as any).clockIns).toEqual({});
+    await (sb as any).clockInLoadDates([DAY]);
+    expect((sb as any).clockIns["bola::" + DAY]).toBeDefined();
+    expect((sb as any).clockIns["bola::" + DAY].st).toBe("verified");
+    const body = document.getElementById("ciRegisterBody")!.innerHTML;
+    // No dashboard person for this date, so the row shows the username.
+    expect(body).toContain("bola");
+    expect(body).toContain("✓ Verified");
+    expect(document.getElementById("ciRegisterCounts")!.textContent).toContain("1 shown");
+    expect(document.getElementById("ciRegisterCounts")!.textContent).toContain("1 verified");
+    expect(document.getElementById("ciRegisterCounts")!.textContent).toContain("0 didn't clock in");
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+
+  it("opening the view loads the shared register for the shown date by itself (no dashboard needed)", async () => {
+    const db = makeDbStub({ ["clockIns/" + DAY]: bolaRecord(DAY) });
+    const { sb } = adminNoDashboardBox(db);
+    // applyMode fired the load; wait for its async chain to land.
+    for (let i = 0; i < 20 && !(sb as any).clockIns["bola::" + DAY]; i++) await new Promise((r) => setTimeout(r, 10));
+    expect((sb as any).clockIns["bola::" + DAY]).toBeDefined();
+    expect(document.getElementById("ciRegisterBody")!.innerHTML).toContain("bola");
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+
+  it("the range view surfaces records across the whole range (each day loaded)", async () => {
+    const db = makeDbStub({ ["clockIns/" + DAY]: bolaRecord(DAY), ["clockIns/" + DAY2]: bolaRecord(DAY2) });
+    const { sb } = adminNoDashboardBox(db);
+    (sb as any).clockInSetView("range");
+    (sb as any).clockInSetViewDate(DAY);
+    (sb as any).clockInSetViewEnd(DAY2);
+    await (sb as any).clockInLoadDates([DAY, DAY2]);
+    const counts = document.getElementById("ciRegisterCounts")!.textContent;
+    expect(counts).toContain("2 shown");
+    expect(counts).toContain("2 verified");
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+
+  it("a clock-in is stamped with the date the view shows, not the device's today", async () => {
+    const { sb } = supervisorBoxV186();
+    // Move the view to tomorrow; the device's today stays 2026-12-10.
+    (sb as any).clockInSetViewDate(DAY2);
+    await (sb as any).clockInLoadDates([DAY2]);
+    expect((sb as any).clockInStampDate()).toBe(DAY2);
+    expect(document.getElementById("clockInRoot")!.innerHTML).toContain("Clocking in for <b>" + DAY2 + "</b>");
+    typeIdV186(sb, "AEDC-002");
+    await (sb as any).clockInDoClockIn();
+    expect((sb as any).clockIns["bola::" + DAY2]).toBeDefined();
+    expect((sb as any).clockIns["bola::" + ci.todayKey()]).toBeUndefined();
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+
+  it("a refused write shows an error, NOT success — and the local-only record is rolled back", async () => {
+    clearClockInLocal();
+    document.body.innerHTML = '<div id="dashboardCapture"><div class="gis-hero"></div><div id="clockInRoot"></div></div>';
+    const denied = Object.assign(new Error("PERMISSION_DENIED: Permission denied"), { code: "PERMISSION_DENIED" });
+    const db = makeDbStub({}, { ["clockIns/" + DAY]: denied });
+    const sb = makePageSandbox({
+      isAdminMode: false,
+      firebaseInitialized: true,
+      currentUser: { uid: "u-sup-1", email: "sup@aedc" },
+      database: db,
+      reportResults: {
+        dateKey: DAY, endDateKey: DAY, isDateRange: false,
+        aedc: { results: [{ username: "bola", fullname: "Bola B", total: 3, status: "present", savedFeeder: "" }] },
+        bss: { results: [] }, nysc: { results: [] },
+      },
+    });
+    (sb as any).window = sb;
+    (sb as any).eihStaffIds = staffIds;
+    (sb as any).eihPhones = phones;
+    (sb as any).eihClockInRole = "supervisor";
+    (sb as any).confirm = () => true;
+    (sb as any).clockInApplyMode(true);
+    (document.getElementById("ciInput") as HTMLInputElement).value = "AEDC-002";
+    (sb as any).clockInUpdatePreview();
+    await (sb as any).clockInDoClockIn();
+    const result = document.getElementById("ciResult")!.innerHTML;
+    expect(result).toContain("Could not save this clock-in");
+    expect(result).not.toContain("clocked in at");
+    expect(result).not.toContain("Undo this clock-in");
+    expect((sb as any).clockIns).toEqual({});
+    expect(db.store["clockIns/" + DAY]).toBeUndefined();
+    expect(document.getElementById("clockInRoot")!.innerHTML).toContain("Supervisor access not set up yet");
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+
+  it("Undo rolls the record back when the shared register refuses the undo", async () => {
+    const denied = Object.assign(new Error("PERMISSION_DENIED: Permission denied"), { code: "PERMISSION_DENIED" });
+    const db = makeDbStub({}, { ["clockIns/" + DAY]: denied });
+    const { sb } = supervisorBoxV186();
+    // Re-point this sandbox at the denying database.
+    (sb as any).database = db;
+    const today = ci.todayKey();
+    typeIdV186(sb, "AEDC-002");
+    // The first clock-in is refused too, so seed the record directly.
+    ci.clockIn((sb as any).clockIns, "bola", { dateKey: today, via: "id", input: "AEDC-002", verified: true, verifiedBy: "sup@aedc", now: today + "T07:30:00" });
+    await (sb as any).clockInUndoClockIn("bola", today);
+    expect((sb as any).clockIns["bola::" + today]).toBeDefined();
+    expect(document.getElementById("ciResult")!.innerHTML).toContain("Could not undo");
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+
+  it("the start-date gate cannot hide today's records, and records before it render as No clock-in", () => {
+    const map: Record<string, any> = {};
+    ci.clockIn(map, "bola", { dateKey: DAY, via: "id", input: "AEDC-002", verified: true, verifiedBy: "sup@aedc", now: DAY + "T07:30:00" });
+    ci.clockIn(map, "ada", { dateKey: "2026-10-12", via: "id", input: "AEDC-001", verified: true, verifiedBy: "sup@aedc", now: "2026-10-12T07:30:00" });
+    expect(ci.rowStateForDate(map, "bola", DAY, START)).toBe("verified");
+    expect(ci.rowStateForDate(map, "ada", "2026-10-12", START)).toBe("off");
+    const rows = ci.buildExportRows({
+      people: [{ username: "ada", fullname: "Ada A", total: 0, status: "present" }],
+      dateKeys: ["2026-10-12"], clockIns: map, startDate: START,
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].status).toBe("");
+    expect(rows[0].time).toBe("07:30");
+  });
+
+  it("the admin diagnostic lists every date with records and jumps to one (supervisors see nothing of it)", async () => {
+    const db = makeDbStub({
+      clockIns: { "2026-12-10": bolaRecord(DAY), "2026-10-12": bolaRecord("2026-10-12") },
+      ["clockIns/" + DAY]: bolaRecord(DAY),
+      "clockIns/2026-10-12": bolaRecord("2026-10-12"),
+    });
+    const { sb } = adminNoDashboardBox(db);
+    expect(document.getElementById("clockInRoot")!.innerHTML).toContain("Records on other dates");
+    await (sb as any).clockInScanAllDates();
+    const scan = document.getElementById("ciDateScanBody")!.innerHTML;
+    const scanText = document.getElementById("ciDateScanBody")!.textContent || "";
+    expect(scan).toContain("2026-12-10");
+    expect(scanText).toContain("1 record");
+    expect(scan).toContain("2026-10-12");
+    expect(scan).toContain("before the start date");
+    (sb as any).clockInJumpToDate("2026-10-12");
+    await (sb as any).clockInLoadDates(["2026-10-12"]);
+    expect((document.getElementById("ciDate") as HTMLInputElement).value).toBe("2026-10-12");
+    expect((sb as any).clockIns["bola::2026-10-12"]).toBeDefined();
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+    // A supervisor never sees the diagnostic section at all.
+    const { sb: supSb } = supervisorBoxV186();
+    expect(document.getElementById("clockInRoot")!.innerHTML).not.toContain("Records on other dates");
+    localStorage.removeItem("eih.clockInStartDate");
+    localStorage.removeItem("eih_view");
+  });
+});
