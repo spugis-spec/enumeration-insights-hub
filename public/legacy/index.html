@@ -4394,6 +4394,14 @@
         if(goToDashBtn) goToDashBtn.style.display='flex';
         document.getElementById('dateRangeDisplay').textContent=reportResults.dateRange;
         updateDashboard();
+        // v18.8: load the date's clock-in records now, so the
+        // Absent rule (which runs inside updateDashboard) can apply
+        // once they land — submissions without a clock-in default
+        // to Absent. Its completion re-renders the dashboard, so
+        // the rows correct themselves as soon as the read lands. A
+        // failed load leaves the rows as generated (present, with
+        // the "No clockin detected" badge) instead of guessing.
+        try { if (typeof clockInLoadDates === 'function') clockInLoadDates(dateKeysInRange); } catch (e) {}
         showStatus(`Report generated: ${reportResults.aedc.totals.total+reportResults.bss.totals.total+reportResults.nysc.totals.total} total entries`,'success');
         // Auto-build feeder validation panel after every report generation
         buildFeederValidationPanel();
@@ -4434,7 +4442,9 @@
 
     function updateStatus(group, index, status) {
         if(reportResults[group]&&reportResults[group].results[index]){
-            reportResults[group].results[index].status=status;
+            const r = reportResults[group].results[index];
+            r.status=status;
+            try { if (typeof clockInMarkManualStatus === 'function') clockInMarkManualStatus(r.username, status); } catch (e) {}
             if(status==='excused' && isAdminMode){ openExcuseModal(group, index); }
             updateDashboard();
         }
@@ -5014,6 +5024,11 @@
     // DASHBOARD - MAIN UPDATE
     // ============================================
     function updateDashboard() {
+        // v18.8: Clock-In Absent rule first — submissions without
+        // a clock-in default to Absent (manual overrides protected
+        // by their markers). Runs before any table renders, and is
+        // a no-op until the date's clock-ins have been read.
+        try { if (typeof clockInApplyAbsentRule === 'function') clockInApplyAbsentRule(); } catch (e) {}
         const dateKey = reportResults.dateKey || '';
         const isDatePaired = isPairedMode(dateKey);
 
@@ -5256,6 +5271,7 @@
         if(reportResults[group]&&reportResults[group].results[index]){
             const r = reportResults[group].results[index];
             r.status = status;
+            try { if (typeof clockInMarkManualStatus === 'function') clockInMarkManualStatus(r.username, status); } catch (e) {}
             // Clear feeder override when user is marked non-present or has zero work
             if(status !== 'present' || (r.total||0) === 0){
                 delete feederOverrides[r.username];
@@ -6419,6 +6435,9 @@
                 if (typeof EihClockIn !== 'undefined') EihClockIn.recordsFromArray(ciSnap.val(), clockIns);
                 const crSnap = await database.ref(`clockInReviews/${dateKey}`).once('value');
                 if (typeof EihClockIn !== 'undefined') EihClockIn.reviewsFromArray(crSnap.val(), clockInReviews);
+                // v18.8: this date's clock-ins are read now, so the
+                // Absent rule may run for the loaded dashboard.
+                try { if (typeof clockInMarkDatesLoaded === 'function') clockInMarkDatesLoaded([dateKey]); } catch (e2) {}
             } catch (e) { /* non-critical: the dashboard copy still loads */ }
             try { if (typeof clockInLocalMerge === 'function') clockInLocalMerge(dateKey); } catch (e) {}
             feederOverrides = reportResults.feederOverrides ? {...reportResults.feederOverrides} : {};
@@ -6508,6 +6527,9 @@
                         if (ciDay.val()) mergedClockInRecords = mergedClockInRecords.concat(toArray(ciDay.val()));
                         const crDay = await database.ref(`clockInReviews/${dk}`).once('value');
                         if (crDay.val()) mergedClockInReviews = mergedClockInReviews.concat(toArray(crDay.val()));
+                        // v18.8: this day's clock-ins are read now, so
+                        // the Absent rule may run for the loaded range.
+                        try { if (typeof clockInMarkDatesLoaded === 'function') clockInMarkDatesLoaded([dk]); } catch (e2) {}
                     } catch (e) { /* non-critical for the range */ }
                     // merge each day's saved call-back notice rows into the range view
                     if(dayRaw.cbfSnapshot){
@@ -9112,6 +9134,123 @@ function buildTargetCell(r, borderColor, isDateRange) {
     </div>`;
 }
 
+/* ---------- Clock-In Absent rule (v18.8) ----------
+   A name with value on the generated dashboard (total > 0) whose
+   person was NOT clocked in for the report's date(s) is Absent by
+   default — field submissions alone do not make someone present.
+   The rule runs inside updateDashboard(), so it re-evaluates
+   whenever the dashboard re-renders, but it only touches rows
+   while the date's clock-ins have actually been read
+   (clockInDatesLoaded) — an empty clock-in map must never be
+   mistaken for "nobody clocked in" before the read lands.
+   Manual decisions are never overwritten:
+   - Sick / Excused / supervision rows are never touched.
+   - A row the admin manually set to Present (dropdown, or the
+     "Mark clocked in" button) carries remarksData[username]
+     .clockInManualPresent = <report key> and is skipped.
+   - A row this rule set to Absent carries
+     .clockInAutoAbsent = <report key>; when a clock-in for that
+     person appears later, the rule flips it back to Present.
+     A manually Absent row (no auto marker) is never flipped.
+   The report key is "start|end" so a marker never leaks across
+   dates or ranges. Returns how many rows changed. */
+function clockInReportKey() {
+    try {
+        if (typeof reportResults === 'undefined' || !reportResults || !reportResults.dateKey) return '';
+        return reportResults.dateKey + '|' + (reportResults.endDateKey || reportResults.dateKey);
+    } catch (e) { return ''; }
+}
+function clockInApplyAbsentRule() {
+    try {
+        if (typeof reportResults === 'undefined' || !reportResults || !reportResults.dateKey) return 0;
+        if (typeof EihClockIn === 'undefined' || !EihClockIn.rowStateForDashboard) return 0;
+        const startDate = (typeof clockInStartDate !== 'undefined' && clockInStartDate) ? String(clockInStartDate) : null;
+        if (!startDate) return 0; // integration off — dates before the start date are untouched
+        const keys = (typeof enumerateDateKeys === 'function')
+            ? enumerateDateKeys(reportResults.dateKey, reportResults.endDateKey || reportResults.dateKey)
+            : [reportResults.dateKey];
+        if (typeof clockInDatesLoaded === 'function' && !clockInDatesLoaded(keys)) return 0;
+        const reportKey = clockInReportKey();
+        if (!reportKey) return 0;
+        let changed = 0;
+        ['aedc', 'bss', 'nysc'].forEach(g => {
+            ((reportResults[g] || {}).results || []).forEach(r => {
+                if ((r.total || 0) <= 0) return; // zero submissions: the admin marks those absent himself
+                const st = EihClockIn.rowStateForDashboard(clockIns, r.username, reportResults, startDate);
+                const ov = (typeof remarksData !== 'undefined' && remarksData) ? (remarksData[r.username] || {}) : {};
+                if (st === 'none') {
+                    if (r.status === 'present' && ov.clockInManualPresent !== reportKey) {
+                        r.status = 'absent';
+                        if (typeof remarksData !== 'undefined' && remarksData) {
+                            remarksData[r.username] = ov;
+                            ov.clockInAutoAbsent = reportKey;
+                        }
+                        changed++;
+                    }
+                } else if (st === 'verified' || st === 'pending') {
+                    // They did clock in — a rule-set Absent flips back
+                    // to Present. A manual Absent (no auto marker) stays.
+                    if (r.status === 'absent' && ov.clockInAutoAbsent === reportKey) {
+                        r.status = 'present';
+                        delete ov.clockInAutoAbsent;
+                        changed++;
+                    }
+                }
+            });
+        });
+        return changed;
+    } catch (e) { return 0; }
+}
+/* After the admin confirms someone from a dashboard row (the
+   "Mark clocked in" button), their row is Present again — their
+   work counts — and a manual-present marker keeps the rule from
+   flipping it back. Called from clockInVerifyFromTable's success
+   path, so a failed save never changes the row. */
+function clockInSetRowPresent(username) {
+    try {
+        if (typeof reportResults === 'undefined' || !reportResults || !username) return false;
+        const key = clockInReportKey();
+        let done = false;
+        ['aedc', 'bss', 'nysc'].forEach(g => {
+            ((reportResults[g] || {}).results || []).forEach(r => {
+                if (String(r.username || '').toLowerCase() === String(username).toLowerCase()) {
+                    r.status = 'present';
+                    if (typeof remarksData !== 'undefined' && remarksData) {
+                        const ov = remarksData[r.username] || {};
+                        remarksData[r.username] = ov;
+                        delete ov.clockInAutoAbsent;
+                        if (key) ov.clockInManualPresent = key;
+                    }
+                    done = true;
+                }
+            });
+        });
+        return done;
+    } catch (e) { return false; }
+}
+
+/* A manual status change from a dashboard/results-table
+   dropdown (v18.8): a manual Present is the admin's own call and
+   must survive the Absent rule; any other manual status clears
+   both markers, so a manual Absent is never flipped back to
+   Present by the rule either. Markers live in remarksData, so
+   they save with the dashboard like every other per-user note. */
+function clockInMarkManualStatus(username, status) {
+    try {
+        if (typeof remarksData === 'undefined' || !remarksData || !username) return;
+        const ov = remarksData[username] || {};
+        remarksData[username] = ov;
+        const key = clockInReportKey();
+        if (status === 'present') {
+            delete ov.clockInAutoAbsent;
+            if (key) ov.clockInManualPresent = key;
+        } else {
+            delete ov.clockInAutoAbsent;
+            delete ov.clockInManualPresent;
+        }
+    } catch (e) {}
+}
+
 /* ---------- Editable Status override ---------- */
 function perfOv(username) { return (remarksData[username] || {}); }
 /* ---------- Target maths used by Status + Remark ---------- */
@@ -9134,7 +9273,15 @@ function buildStatusCellWithOverride(r, group, index, originalHtml, isDateRange)
     // as before — clockInStatusCellHtml returns '' in those cases.
     if (typeof clockInStatusCellHtml === 'function') {
         const ciHtml = clockInStatusCellHtml(r, group, index, isDateRange);
-        if (ciHtml) return ciHtml;
+        if (ciHtml) {
+            // v18.8: an auto-Absent row keeps its attendance select
+            // under the badge + button, so the admin can still mark
+            // the person sick / excused from this table. (A present
+            // row with no clock-in keeps the v18 behaviour: the
+            // badge replaces the cell.)
+            if ((r.status || 'present') === 'absent' && (r.total || 0) > 0) return ciHtml + originalHtml;
+            return ciHtml;
+        }
     }
     const ov = perfOv(r.username).customStatus || '';
     let html;

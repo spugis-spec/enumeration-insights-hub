@@ -346,24 +346,34 @@
         return 'none';
     }
     /** Date keys covered by a dashboard: [dateKey] for a single
-        day, every day in the range for a range view. */
+        day, every day in the range for a range view. A saved range
+        dashboard encodes the range in its key ("2026-12-09_to_
+        2026-12-10"); a freshly GENERATED range report carries the
+        end in endDateKey instead (dateKey is the start). Both
+        shapes enumerate the whole range — v18.8 fixed the
+        generated shape, which used to check only the start date. */
     function dateKeysForDashboard(dash) {
         var d = dash || {};
         var start = d.dateKey || '';
         if (!start) return [];
-        if (d.isDateRange && start.indexOf('_to_') !== -1) {
+        if (!d.isDateRange) return [start];
+        var endKey = start;
+        if (start.indexOf('_to_') !== -1) {
             var parts = start.split('_to_');
-            var out = [], cur = new Date(parts[0] + 'T00:00:00');
-            var end = new Date((parts[1] || parts[0]) + 'T00:00:00');
-            if (isNaN(cur.getTime()) || isNaN(end.getTime())) return [start];
-            while (cur <= end) {
-                out.push(todayKey(cur));
-                cur.setDate(cur.getDate() + 1);
-                if (out.length > 366) break;
-            }
-            return out.length ? out : [start];
+            start = parts[0];
+            endKey = parts[1] || parts[0];
+        } else if (d.endDateKey) {
+            endKey = d.endDateKey;
         }
-        return [start];
+        var out = [], cur = new Date(start + 'T00:00:00');
+        var end = new Date(endKey + 'T00:00:00');
+        if (isNaN(cur.getTime()) || isNaN(end.getTime())) return [d.dateKey];
+        while (cur <= end) {
+            out.push(todayKey(cur));
+            cur.setDate(cur.getDate() + 1);
+            if (out.length > 366) break;
+        }
+        return out.length ? out : [d.dateKey];
     }
     /** State for a dashboard row (single date or range). */
     function rowStateForDashboard(map, username, dash, startDate) {
@@ -391,6 +401,64 @@
                 ((dash[g] || {}).results || []).forEach(function (r) {
                     out.push({ username: r.username, fullname: r.fullname, total: r.total || 0, status: r.status || 'present', usualFeeder: r.savedFeeder || '', group: g, dateKey: dk });
                 });
+            });
+        });
+        return out;
+    }
+    /** Squashed identity key: lowercased, punctuation and spaces
+        stripped ("Friday Ocheikwu" and "friday.ocheikwu" both
+        become "fridayocheikwu"). This is the SAME identification
+        the Field Manager already uses for supervisors
+        (src/lib/field/data.ts: supervisorKeys squashes each
+        enumerator's `supervisor` field the same way), so a
+        supervisor is recognised whether the name arrives as a
+        mapping username, a full name, or an email local-part. */
+    function squashKey(s) {
+        return String(s || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+    }
+    /** Supervisor identity keys from the two existing sources:
+        (a) people with role supervisor in Firestore users/{uid}
+            ({uid, email, name/full_name} — the list the admin
+            grants clock-in access from), matched by squashed
+            email local-part and squashed full name;
+        (b) supervisor NAMES recorded on Field Manager enumerator
+            records (each enumerator's `supervisor` field).
+        Pure — the caller loads the two lists; this only builds
+        the lookup. An empty list degrades to "nobody is a
+        supervisor", never to an error. */
+    function supervisorKeysFromSources(supervisorList, enumeratorSupervisorNames) {
+        var keys = {};
+        (supervisorList || []).forEach(function (p) {
+            var email = String((p && p.email) || '');
+            var local = email.split('@')[0];
+            if (local) keys[squashKey(local)] = true;
+            if (p && p.name) keys[squashKey(p.name)] = true;
+            if (p && p.full_name) keys[squashKey(p.full_name)] = true;
+        });
+        (enumeratorSupervisorNames || []).forEach(function (n) { if (n) keys[squashKey(n)] = true; });
+        return keys;
+    }
+    /** True when a mapping person is one of the supervisors
+        (matched by squashed username or squashed full name). */
+    function isSupervisorPerson(username, fullname, supervisorKeys) {
+        if (!supervisorKeys) return false;
+        return !!supervisorKeys[squashKey(username)] || !!supervisorKeys[squashKey(fullname)];
+    }
+    /** The Clock-In roster (v18.8): ALL staff on the enumeration
+        mapping — usernameMappings {aedc, bss, nysc}, each a Map
+        of username -> full name — EXCEPT the supervisors.
+        Pure: `mapping` is the three group Maps, `supervisorKeys`
+        the lookup from supervisorKeysFromSources. A person with
+        zero submissions is still on the roster (the admin marks
+        those absent himself on the dashboard); the roster never
+        depends on any dashboard, saved or generated. */
+    function mappingRoster(mapping, supervisorKeys) {
+        var out = [];
+        ['aedc', 'bss', 'nysc'].forEach(function (g) {
+            var m = (mapping || {})[g];
+            if (m && m.forEach) m.forEach(function (fullname, username) {
+                if (isSupervisorPerson(username, fullname, supervisorKeys)) return;
+                out.push({ username: username, fullname: fullname, group: g });
             });
         });
         return out;
@@ -892,6 +960,10 @@
         dateKeysForDashboard: dateKeysForDashboard,
         rowStateForDashboard: rowStateForDashboard,
         dashboardPeopleForDates: dashboardPeopleForDates,
+        squashKey: squashKey,
+        supervisorKeysFromSources: supervisorKeysFromSources,
+        isSupervisorPerson: isSupervisorPerson,
+        mappingRoster: mappingRoster,
         canVerify: canVerify,
         canTableVerify: canTableVerify,
         writeDeniedText: writeDeniedText,
@@ -922,13 +994,29 @@
     var clockInViewRange = false;
     /* v18.7: the Clock-In view's OWN saved dashboards — dateKey ->
        dashboard object, or null when checked and none was saved
-       for that date. This is what the register's absent list and
-       the ghost (b) flags read from. It must NEVER be the main
+       for that date. v18.8: the register's absent list NO LONGER
+       reads this (it comes from the enumeration mapping); only
+       the ghost-work (b) "Captures, no clock-in" check still
+       needs a saved dashboard's rows. It must NEVER be the main
        dashboard's reportResults: that is whatever the main
        dashboard last loaded, so a register opened on Dec 10 showed
        Dec 9's people. A missing entry means "not checked yet". */
     var clockInViewDash = {};
     var clockInViewDashLoading = {}; /* dateKey -> true while a dashboards/{date} fetch is in flight */
+    /* v18.8: dates whose clock-in records have actually been read
+       (clockIns/{date} fetched, even when nobody clocked in that
+       day). The dashboard Absent rule only runs for a report whose
+       dates are all in here — an empty clock-in map must never be
+       mistaken for "nobody clocked in" before the read lands. */
+    var clockInLoadedDates = {};
+    /* v18.8: supervisor NAMES from Field Manager enumerator
+       records (each enumerator's `supervisor` field) — the same
+       identification src/lib/field/data.ts uses (supervisorKeys).
+       Loaded for signed-in staff; a public viewer cannot read the
+       collection, so their roster simply does not exclude by this
+       source (the users-role source below still applies for the
+       admin, and the roster degrades to the full mapping). */
+    var clockInEnumeratorSupervisors = [];
     var clockInFilterQ = '';
     var clockInFilterLoc = 'all';
     var clockInFilterSt = 'all';
@@ -1040,6 +1128,23 @@
         admin, supervisors and the public view alike, with or
         without a dashboard. A date that fails to load never blocks
         the rest. */
+    /** Mark dates whose clock-in records have been read (from
+        clockIns/{date}, whether or not anyone clocked in that
+        day). The dashboard Absent rule treats an unmarked date as
+        "not loaded yet" and does nothing for it. */
+    function clockInMarkDatesLoaded(dateKeys) {
+        try { (dateKeys || []).forEach(function (dk) { if (dk) clockInLoadedDates[dk] = true; }); } catch (e) {}
+    }
+    /** True when every date in the list has had its clock-in
+        records read. */
+    function clockInDatesLoaded(dateKeys) {
+        try {
+            var keys = dateKeys || [];
+            if (!keys.length) return false;
+            for (var i = 0; i < keys.length; i++) { if (!clockInLoadedDates[keys[i]]) return false; }
+            return true;
+        } catch (e) { return false; }
+    }
     function clockInLoadDates(dateKeys) {
         try {
             if (typeof firebaseInitialized === 'undefined' || !firebaseInitialized || typeof database === 'undefined') return Promise.resolve(false);
@@ -1050,6 +1155,7 @@
                 chain = chain.then(function () {
                     return database.ref('clockIns/' + dk).once('value').then(function (snap) {
                         try { if (typeof clockIns !== 'undefined' && clockIns && typeof EihClockIn !== 'undefined') EihClockIn.recordsFromArray(snap.val(), clockIns); } catch (e) {}
+                        clockInMarkDatesLoaded([dk]);
                         return database.ref('clockInReviews/' + dk).once('value');
                     }).then(function (snap) {
                         try { if (typeof clockInReviews !== 'undefined' && clockInReviews && typeof EihClockIn !== 'undefined') EihClockIn.reviewsFromArray(snap.val(), clockInReviews); } catch (e) {}
@@ -1101,10 +1207,14 @@
             });
         } catch (e) { return Promise.resolve(false); }
     }
-    /** Dates the view selected that have been checked and have NO
-        saved dashboard. Only checked dates count — a date still
-        loading is not "missing". */
-    function clockInViewDashMissing() {
+    /** Dates the view selected whose saved dashboard has been
+        checked and found missing (no saved dashboard for that
+        date). Only checked dates count — a date whose saved-
+        dashboard fetch is still in flight is not "missing".
+        v18.8: this is used ONLY by the ghost-work empty state
+        now — the register roster comes from the enumeration
+        mapping, not from any dashboard, so it never needs it. */
+    function clockInRosterMissing() {
         var out = [];
         clockInViewDateKeys().forEach(function (dk) {
             if (Object.prototype.hasOwnProperty.call(clockInViewDash, dk) && !clockInViewDash[dk]) out.push(dk);
@@ -1314,7 +1424,7 @@
                         try {
                             qs.forEach(function (d) {
                                 var data = d.data() || {};
-                                list.push({ uid: d.id, email: data.email || '' });
+                                list.push({ uid: d.id, email: data.email || '', name: data.full_name || '' });
                             });
                         } catch (e) {}
                         list.sort(function (a, b) { return String(a.email || a.uid).localeCompare(String(b.email || b.uid)); });
@@ -1325,6 +1435,62 @@
             } catch (e) { clockInSupLoadFailed = true; }
             return Promise.all([p1, p2]).then(function () { done(); return true; });
         } catch (e) { return Promise.resolve(false); }
+    }
+    /* v18.8: supervisor NAMES from the Field Manager enumerator
+       records — each enumerator's `supervisor` field, the same
+       identification src/lib/field/data.ts uses (supervisorKeys).
+       Readable by signed-in staff (Firestore isStaff rule); a
+       signed-out public viewer cannot read the collection, so
+       the load fails silently and the roster simply does not
+       exclude by this source. Never breaks the view. */
+    function clockInLoadSupervisorNames() {
+        try {
+            if (typeof firebase === 'undefined' || !firebase.firestore) return Promise.resolve(false);
+            return firebase.firestore().collection('enumerators').get().then(function (qs) {
+                var names = [];
+                try {
+                    qs.forEach(function (d) {
+                        var v = (d.data() || {}).supervisor;
+                        if (v) names.push(String(v));
+                    });
+                } catch (e) {}
+                clockInEnumeratorSupervisors = names;
+                if (clockInViewOn) clockInRender();
+                return true;
+            }).catch(function () { return false; });
+        } catch (e) { return Promise.resolve(false); }
+    }
+    /** Supervisor identity keys from both existing sources:
+        the granted-supervisor list (Firestore users role
+        supervisor) and the enumerator records' supervisor names.
+        Empty when neither list has loaded — the roster then
+        degrades to the full mapping, never to an error. */
+    function clockInSupervisorKeys() {
+        try { return api.supervisorKeysFromSources(clockInSupervisorList, clockInEnumeratorSupervisors); } catch (e) { return {}; }
+    }
+    /** The register roster (v18.8): ALL staff on the enumeration
+        mapping (usernameMappings), except the supervisors. The
+        mapping is the legacy page's own global, read guarded. */
+    function clockInMappingRoster() {
+        try {
+            var mapping = null;
+            try { mapping = (typeof usernameMappings !== 'undefined' && usernameMappings) ? usernameMappings : null; } catch (e) { mapping = null; }
+            return api.mappingRoster(mapping, clockInSupervisorKeys());
+        } catch (e) { return []; }
+    }
+    /** Mapping roster people tagged with each selected date, in
+        the shape buildExportRows expects (total 0 — the roster
+        carries no dashboard figures; captures show 0 in the
+        register and live on the dashboard itself). */
+    function clockInMappingPeople(dateKeys) {
+        try {
+            var roster = clockInMappingRoster();
+            var out = [];
+            (dateKeys || []).forEach(function (dk) {
+                roster.forEach(function (p) { out.push({ username: p.username, fullname: p.fullname, total: 0, status: '', group: p.group, dateKey: dk }); });
+            });
+            return out;
+        } catch (e) { return []; }
     }
     function clockInGrantSupervisor(uid) {
         if (!ciIsAdmin()) { ciShowStatus('Only the admin can grant supervisor access', 'error'); return Promise.resolve(false); }
@@ -1426,13 +1592,26 @@
     }
     function clockInStatusCellHtml(r, group, index, isDateRange) {
         try {
-            if (!r || (r.status || 'present') !== 'present') return '';
+            if (!r) return '';
+            var rowStatus = r.status || 'present';
+            /* v18.8: an Absent row that HAS work (total > 0) but no
+               clock-in is the clock-in rule's own doing — show the
+               same "No clockin detected" badge and a button that
+               marks the person clocked in (creates the verified
+               record for the report date AND makes their work
+               count). A manually Absent row with no work, or a
+               Sick / Excused / supervision row, already explains
+               itself and is left alone. */
+            var isAutoAbsent = rowStatus === 'absent' && (r.total || 0) > 0;
+            if (!isAutoAbsent && rowStatus !== 'present') return '';
             var st = api.rowStateForDashboard(ciMap(), r.username, ciReport() || {}, ciStartDate());
             if (st === 'off' || st === 'verified') return '';
+            if (isAutoAbsent && st !== 'none') return '';
             var html = clockInBadgeHtml(st);
             var admin = ciIsAdmin();
             if (api.canTableVerify(admin, clockInRole) && !isDateRange) {
-                html += '<div style="margin-top:3px;"><button onclick="clockInVerifyFromTable(\'' + ciJsStr(r.username) + '\')" class="no-print" style="font-size:9px;padding:2px 8px;background:#dcfce7;color:#166534;border:1px solid #86efac;border-radius:4px;cursor:pointer;font-weight:700;">&#10003; Verify</button></div>';
+                var btnLabel = isAutoAbsent ? '&#10003; Mark clocked in' : '&#10003; Verify';
+                html += '<div style="margin-top:3px;"><button onclick="clockInVerifyFromTable(\'' + ciJsStr(r.username) + '\')" class="no-print" style="font-size:9px;padding:2px 8px;background:#dcfce7;color:#166534;border:1px solid #86efac;border-radius:4px;cursor:pointer;font-weight:700;">' + btnLabel + '</button></div>';
             }
             if (admin) {
                 var ov = '';
@@ -1444,8 +1623,16 @@
     }
     function clockInRemarkHtml(r, isDateRange) {
         try {
-            if (!r || (r.status || 'present') !== 'present') return '';
+            if (!r) return '';
+            var rowStatus = r.status || 'present';
+            /* v18.8: same extension as the Status cell — an Absent
+               row with work and no clock-in explains itself here
+               too, so the reason for the Absent is visible in the
+               Remark as well as the Status cell. */
+            var isAutoAbsent = rowStatus === 'absent' && (r.total || 0) > 0;
+            if (!isAutoAbsent && rowStatus !== 'present') return '';
             var st = api.rowStateForDashboard(ciMap(), r.username, ciReport() || {}, ciStartDate());
+            if (isAutoAbsent && st !== 'none') return '';
             if (st === 'none') return '<div data-ci-note="1" style="font-size:9px;color:#991b1b;font-weight:700;line-height:1.3;">&#128683; ' + NO_CLOCKIN_TEXT + '</div>';
             if (st === 'pending') return '<div data-ci-note="1" style="font-size:9px;color:#b45309;font-weight:700;line-height:1.3;">&#9203; ' + PENDING_TEXT + '</div>';
             return '';
@@ -1484,14 +1671,23 @@
                     var cells = tr.cells;
                     if (!cells || cells.length < 12) return;
                     var r = byName[(cells[1].textContent || '').trim()];
-                    if (!r || (r.status || 'present') !== 'present') return;
+                    if (!r) return;
+                    /* v18.8: same extension as the Classic Status
+                       cell — an Absent row with work and no
+                       clock-in gets the badge and the button too,
+                       keeping its "Absent" label above them. */
+                    var rowStatus = r.status || 'present';
+                    var isAutoAbsent = rowStatus === 'absent' && (r.total || 0) > 0;
+                    if (!isAutoAbsent && rowStatus !== 'present') return;
                     var st = api.rowStateForDashboard(ciMap(), r.username, report, ciStartDate());
                     if (st !== 'none' && st !== 'pending') return;
+                    if (isAutoAbsent && st !== 'none') return;
                     var badge = clockInBadgeHtml(st);
                     if (canTable && !isRange) {
-                        badge += '<div style="margin-top:3px;"><button onclick="clockInVerifyFromTable(\'' + ciJsStr(r.username) + '\')" class="no-print" style="font-size:9px;padding:2px 8px;background:#dcfce7;color:#166534;border:1px solid #86efac;border-radius:4px;cursor:pointer;font-weight:700;">&#10003; Verify</button></div>';
+                        var btnLabel = isAutoAbsent ? '&#10003; Mark clocked in' : '&#10003; Verify';
+                        badge += '<div style="margin-top:3px;"><button onclick="clockInVerifyFromTable(\'' + ciJsStr(r.username) + '\')" class="no-print" style="font-size:9px;padding:2px 8px;background:#dcfce7;color:#166534;border:1px solid #86efac;border-radius:4px;cursor:pointer;font-weight:700;">' + btnLabel + '</button></div>';
                     }
-                    cells[9].innerHTML = badge;
+                    cells[9].innerHTML = (isAutoAbsent ? '<div style="font-weight:700;color:#991b1b;">Absent</div>' : '') + badge;
                     var note = clockInRemarkHtml(r, isRange);
                     if (note && !cells[11].querySelector('[data-ci-note]')) cells[11].innerHTML = cells[11].innerHTML + note;
                 });
@@ -1525,6 +1721,11 @@
                    even when supervisors had clocked people in. */
                 clockInLoadDates(clockInViewDateKeys());
                 clockInLoadViewDashboards(clockInViewDateKeys());
+                /* v18.8: supervisor names for the roster exclusion
+                   (Field Manager enumerator records — fails
+                   silently for public viewers, who cannot read
+                   the collection). */
+                clockInLoadSupervisorNames();
                 var h = ciEl('dashboardDateHeader');
                 if (h) h.innerHTML = '&#128338; Clock-In — in-house attendance';
             } else {
@@ -1563,14 +1764,22 @@
         }
         return clockInViewDate ? [clockInViewDate] : [];
     }
-    /** Roster for the Clock-In view: the SELECTED date's (or
-        range's) OWN saved dashboard(s) from clockInViewDash
-        (v18.7) — never the main dashboard's reportResults, which
-        is whatever the main dashboard last loaded. A date with no
-        saved dashboard contributes nobody, so the absent list and
-        the ghost (b) flags can never borrow another date's people. */
+    /** Roster for the Clock-In view: each selected date's OWN
+        SAVED dashboard (clockInViewDash, v18.7) — the durable
+        record. v18.8: this is used ONLY by the ghost-work (b)
+        "Captures, no clock-in" check now, which still needs a
+        saved dashboard's rows (capture counts). The register
+        roster comes from the enumeration mapping instead
+        (clockInMappingPeople) — never from any dashboard. */
     function clockInDashboardPeople() {
-        try { return api.dashboardPeopleForDates(clockInViewDash, clockInViewDateKeys()); } catch (e) { return []; }
+        try {
+            var keys = clockInViewDateKeys();
+            var byDate = {};
+            keys.forEach(function (dk) {
+                if (clockInViewDash[dk]) byDate[dk] = clockInViewDash[dk];
+            });
+            return api.dashboardPeopleForDates(byDate, keys);
+        } catch (e) { return []; }
     }
     function clockInStaffList() {
         var out = {}, order = [];
@@ -1600,7 +1809,7 @@
     function clockInExportRowSet() {
         var dateKeys = clockInViewDateKeys();
         return api.buildExportRows({
-            people: clockInDashboardPeople(),
+            people: clockInMappingPeople(dateKeys),
             dateKeys: dateKeys,
             clockIns: ciMap(),
             startDate: ciStartDate(),
@@ -1804,23 +2013,15 @@
         var present = rows.filter(isPresent);
         var absent = rows.filter(function (r) { return !isPresent(r); });
         var nVer = rows.filter(function (r) { return r.status === 'verified'; }).length;
-        /* v18.7: the absent list comes only from the selected
-           date's own saved dashboard — never the last-loaded one.
-           Say so plainly when a selected date has no saved
-           dashboard yet, instead of showing another date's
-           figures; while it is still loading, say that. */
-        var dashMissing = clockInViewDashMissing();
-        var dashPending = clockInViewDashPending();
-        var dashNote = (!dashPending && dashMissing.length)
-            ? '<div style="font-size:12px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:10px;margin:8px 0;">📅 No saved dashboard for ' + dashMissing.map(ciEsc).join(', ') + ' yet — the absent list and capture checks use only that date\'s saved report, so they will appear once the report is published.</div>'
-            : '';
-        if (counts) counts.textContent = present.length + ' shown · ' + nVer + ' verified · ' + absent.length + (clockInShowAbsent ? " didn't clock in (shown below)" : " didn't clock in (hidden)") + (startDate ? '' : ' · clock-in checks off (no start date set)') + (dashPending ? ' · loading saved dashboard…' : '');
+        /* v18.8: the roster is the enumeration mapping (minus
+           supervisors), so the register needs no dashboard at
+           all — there is no "no report yet" state any more. All
+           mapping staff show at first as not clocked in, until
+           they are clocked in and verified, when their status
+           changes and they move into the verified list. */
+        if (counts) counts.textContent = present.length + ' shown · ' + nVer + ' verified · ' + absent.length + (clockInShowAbsent ? " didn't clock in (shown below)" : " didn't clock in (hidden)") + (startDate ? '' : ' · clock-in checks off (no start date set)');
         if (!rows.length) {
-            if (!dashPending && dashMissing.length && dashMissing.length === clockInViewDateKeys().length) {
-                body.innerHTML = '<div style="font-size:13px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:10px;">📅 No saved dashboard for ' + dashMissing.map(ciEsc).join(', ') + ' yet — nobody is listed as absent. Clock-ins for this date still appear here once recorded; the absent list will appear once the report is published.</div>';
-            } else {
-                body.innerHTML = dashNote + '<div style="font-size:13px;color:#64748b;padding:10px;">No one matches these filters. Clock someone in to see the register.</div>';
-            }
+            body.innerHTML = '<div style="font-size:13px;color:#64748b;padding:10px;">No one matches these filters. Clock someone in to see the register.</div>';
             return;
         }
         var head = '<thead><tr style="background:#f8fafc;">' +
@@ -1830,7 +2031,7 @@
             return '<table style="width:100%;border-collapse:collapse;font-size:12px;">' + head + '<tbody>' +
                 list.map(function (r) { return clockInRegisterRowHtml(r, canV); }).join('') + '</tbody></table>';
         };
-        var html = dashNote;
+        var html = '';
         if (present.length) html += tableFor(present);
         else html += '<div style="font-size:13px;color:#64748b;padding:10px;">Nobody clocked in for this date yet.</div>';
         if (absent.length) {
@@ -1848,16 +2049,19 @@
         var kindLabel = { a: 'Same model + same DT', b: 'Captures, no clock-in', c: 'Outside usual feeder', d: 'Foreign username' };
         var head = '<div style="font-size:12px;color:#7c2d12;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;padding:10px;margin-bottom:10px;"><b>⚠️ Read this first:</b> ' + ciEsc(res.caveat) + '</div>';
         if (!res.flags.length) {
-            /* v18.7: when the selected date has no saved dashboard,
+            /* v18.7: when the selected date has no SAVED dashboard,
                the no-clock-in check had no roster to check — say so
-               instead of implying it ran. */
-            var dashMissing = clockInViewDashMissing();
+               instead of implying it ran. v18.8: the register roster
+               no longer needs a dashboard (it comes from the
+               mapping), but this check still does — it needs the
+               saved dashboard's rows and their capture counts. */
+            var dashMissing = clockInRosterMissing();
             var dashPending = clockInViewDashPending();
             var noDash = !dashPending && dashMissing.length > 0;
             var why = '';
-            if (!res.hasCustRows && noDash) why = ' (customer enumeration rows were not uploaded in this session, so the model + DT checks could not run — and no saved dashboard for ' + dashMissing.map(ciEsc).join(', ') + ' yet, so the no-clock-in check had no roster to check).';
+            if (!res.hasCustRows && noDash) why = ' (customer enumeration rows were not uploaded in this session, so the model + DT checks could not run — and no saved dashboard for ' + dashMissing.map(ciEsc).join(', ') + ' yet (not published), so the no-clock-in check had no roster to check).';
             else if (!res.hasCustRows) why = ' (customer enumeration rows were not uploaded in this session, so the model + DT checks could not run — the no-clock-in check above still ran).';
-            else if (noDash) why = ' (no saved dashboard for ' + dashMissing.map(ciEsc).join(', ') + ' yet, so the no-clock-in check had no roster to check).';
+            else if (noDash) why = ' (no saved dashboard for ' + dashMissing.map(ciEsc).join(', ') + ' yet (not published), so the no-clock-in check had no roster to check).';
             body.innerHTML = head + '<div style="font-size:13px;color:#166534;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:10px;">✅ Nothing flagged for this date / range' + (why || '.') + '</div>';
             return;
         }
@@ -2110,6 +2314,13 @@
         var before = ciMap()[key] ? { st: ciMap()[key].st, vb: ciMap()[key].vb, va: ciMap()[key].va, ua: ciMap()[key].ua } : null;
         api.adminConfirm(ciMap(), username, dk, by);
         return clockInPersistThen(dk, function () {
+            /* The write confirmed, so this date's clock-ins are
+               known-good in memory now — and the dashboard row for
+               this person is Present again (their work counts).
+               Both happen before the refresh, so the re-render
+               shows the row as Present and the person as verified. */
+            clockInMarkDatesLoaded([dk]);
+            try { if (typeof clockInSetRowPresent === 'function') clockInSetRowPresent(username); } catch (e) {}
             clockInRefresh(dk);
             ciShowStatus('Verified: ' + clockInPersonName(username) + ' (' + dk + ')', 'success');
         }, function (st) {
@@ -2345,6 +2556,10 @@
     global.clockInPersistReviewsForDates = clockInPersistReviewsForDates;
     global.clockInLoadDates = clockInLoadDates;
     global.clockInLoadViewDashboards = clockInLoadViewDashboards;
+    global.clockInLoadSupervisorNames = clockInLoadSupervisorNames;
+    global.clockInMarkDatesLoaded = clockInMarkDatesLoaded;
+    global.clockInDatesLoaded = clockInDatesLoaded;
+    global.clockInMappingPeople = clockInMappingPeople;
     global.clockInScanAllDates = clockInScanAllDates;
     global.clockInJumpToDate = clockInJumpToDate;
     global.clockInStampDate = clockInStampDate;
@@ -2363,6 +2578,11 @@
        fetch; the loader path itself is covered by the v18.7
        tests). */
     global.clockInSeedViewDashboard = function (dk, dash) { try { clockInViewDash[dk] = dash || null; } catch (e) {} };
+    /* Test seam: seed the two supervisor sources directly
+       (granted-supervisor list + enumerator-record supervisor
+       names), so tests can prove the roster exclusion without a
+       Firestore read. */
+    global.clockInSeedSupervisors = function (list, names) { try { clockInSupervisorList = list || []; clockInEnumeratorSupervisors = names || []; } catch (e) {} };
 
     if (typeof document !== 'undefined') {
         if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', clockInInit);
