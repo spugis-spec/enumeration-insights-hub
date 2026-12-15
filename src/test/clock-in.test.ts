@@ -10,9 +10,26 @@ const moduleSrc = readFileSync(modulePath, "utf8");
 const ncPath = join(__dirname, "../../public/legacy/not-connected.js");
 const ncSrc = readFileSync(ncPath, "utf8");
 
+/**
+ * The fixtures are written for launch day, 2026-12-10 (DAY below): the
+ * page stamps clock-ins with the viewed date, which defaults to "today".
+ * Pin Date inside the vm sandboxes to that morning so the UI tests do not
+ * rot as real today moves on. setTimeout stays real (debounce test).
+ */
+const FIXED_NOW = "2026-12-10T08:00:00";
+class PinnedDate extends Date {
+  constructor(...args: any[]) {
+    if (args.length === 0) super(FIXED_NOW);
+    else super(...(args as [any]));
+  }
+  static override now(): number {
+    return new Date(FIXED_NOW).getTime();
+  }
+}
+
 /** Load public/legacy/clock-in.js the way the page does (window.EihClockIn). */
 function loadModule(): any {
-  const sandbox: any = { console, module: { exports: {} } };
+  const sandbox: any = { console, module: { exports: {} }, Date: PinnedDate };
   vm.createContext(sandbox);
   vm.runInContext(moduleSrc, sandbox);
   return sandbox.module.exports;
@@ -379,6 +396,7 @@ function makePageSandbox(overrides: Record<string, unknown> = {}) {
     console,
     document,
     localStorage,
+    Date: PinnedDate,
     clockIns: {},
     clockInReviews: {},
     clockInStartDate: START,

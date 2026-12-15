@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import {
-  VERDICT_META, countVerdicts, recordCentre, recordLatLngs, recordsInBbox,
-  type BuildingSet, type Classified, type Verdict,
+  VERDICT_META, arrowEndpoints, countVerdicts, normalizeCode, recordCentre, recordLatLngs,
+  recordsInBbox,
+  type ArrowDirection, type BuildingSet, type Classified, type PatternHint, type Verdict,
 } from "@/lib/buildingCode";
 import { cn } from "@/lib/utils";
 
@@ -30,25 +31,50 @@ type Basemap = "satellite" | "streets";
  *   has ~228k buildings — never drawn all at once), bold outlines, and
  *   building-code labels on the buildings that matter
  * - correct points green, borderline amber, wrong points blinking hard
- * - an arrow from the entered building to each misplaced point (the
- *   focused error always; a toggle shows arrows for all filtered errors)
+ * - correction arrows either way: from the entered building to every
+ *   misplaced point, or from every misplaced point back to the building
+ *   code it was entered as (the focused error always; a toggle shows
+ *   arrows for all filtered errors)
+ * - click a building to isolate the error points that fell into it, each
+ *   arrowing back to the building code it should go to (v19.1); click
+ *   empty map space to clear
+ * - reference users' points as small grey dots (off by default), and an
+ *   optional dashed outline on buildings nobody captured (v19.1)
  */
 export function BuildingCodeMap({
-  set, rows, focusRow, onFocusRow, fitSignal,
+  set, rows, referenceRows, showReference, focusRow, onFocusRow, fitSignal,
+  arrowDirection, onArrowDirection, clickedBuilding, onBuildingClick,
+  buildingArrows, uncoveredRecs, hints,
 }: {
   set: BuildingSet;
-  /** Filtered classified rows to show. */
+  /** Filtered classified rows of the users being checked. */
   rows: Classified[];
+  /** Rows of users NOT being checked — reference only. */
+  referenceRows: Classified[];
+  showReference: boolean;
   focusRow: number | null;
   onFocusRow: (rowIndex: number | null) => void;
   /** Bump to re-fit the map to the points (new data loaded). */
   fitSignal: number;
+  arrowDirection: ArrowDirection;
+  onArrowDirection: (d: ArrowDirection) => void;
+  /** Building code isolated by clicking it on the map, or null. */
+  clickedBuilding: string | null;
+  onBuildingClick: (code: string | null) => void;
+  /** Building isolation is active: arrow every shown error point back to
+   *  the building code it was entered as. */
+  buildingArrows: boolean;
+  /** Buildings with no work points to outline dashed, or null when off. */
+  uncoveredRecs: number[] | null;
+  /** Customer-number pattern hints by rowIndex (popup line). */
+  hints: Map<number, PatternHint>;
 }) {
   const el = useRef<HTMLDivElement>(null);
   const map = useRef<L.Map | null>(null);
   const buildingsLayer = useRef<L.LayerGroup | null>(null);
   const arrowsLayer = useRef<L.LayerGroup | null>(null);
   const pointsLayer = useRef<L.LayerGroup | null>(null);
+  const referenceLayer = useRef<L.LayerGroup | null>(null);
   const labelsLayer = useRef<L.LayerGroup | null>(null);
   const tileLayer = useRef<L.TileLayer | null>(null);
   const [basemap, setBasemap] = useState<Basemap>(() => {
@@ -59,8 +85,16 @@ export function BuildingCodeMap({
   const [allArrows, setAllArrows] = useState(false);
   const [truncated, setTruncated] = useState(false);
   const [viewTick, setViewTick] = useState(0);
+  // Latest building-click callback for the once-registered map handler.
+  const buildingClickRef = useRef(onBuildingClick);
+  buildingClickRef.current = onBuildingClick;
 
   const counts = useMemo(() => countVerdicts(rows), [rows]);
+  const uncoveredSet = useMemo(
+    () => (uncoveredRecs ? new Set(uncoveredRecs) : null),
+    [uncoveredRecs],
+  );
+  const clickedKey = clickedBuilding ? normalizeCode(clickedBuilding) : null;
 
   /** Building highlight sets derived from the filtered rows. */
   const highlights = useMemo(() => {
@@ -89,9 +123,13 @@ export function BuildingCodeMap({
     map.current = m;
     buildingsLayer.current = L.layerGroup().addTo(m);
     arrowsLayer.current = L.layerGroup().addTo(m);
+    referenceLayer.current = L.layerGroup().addTo(m);
     pointsLayer.current = L.layerGroup().addTo(m);
     labelsLayer.current = L.layerGroup().addTo(m);
     m.on("moveend zoomend", () => setViewTick((t) => t + 1));
+    // Clicking empty map space clears the building isolation. Building
+    // polygons and points stop their clicks bubbling up to here.
+    m.on("click", () => buildingClickRef.current(null));
     return () => {
       m.remove();
       map.current = null;
@@ -139,20 +177,31 @@ export function BuildingCodeMap({
     const inView = new Set(indices);
     // Row-related buildings are always drawn, even if the viewport cap cut them.
     for (const rec of [...highlights.entered.keys(), ...highlights.actual, ...highlights.correct]) inView.add(rec);
+    if (uncoveredSet) for (const rec of uncoveredSet) inView.add(rec);
+    if (clickedKey) {
+      for (const rec of set.byCode.get(clickedKey) ?? []) inView.add(rec);
+    }
 
     for (const rec of inView) {
+      const code = set.codes[rec] ?? "";
+      const isClicked = clickedKey !== null && normalizeCode(code) === clickedKey;
       const enteredColor = highlights.entered.get(rec);
       const isActual = highlights.actual.has(rec);
       const isCorrect = highlights.correct.has(rec);
-      const style: L.PolylineOptions = enteredColor
-        ? { color: enteredColor, weight: 3.5, fillColor: enteredColor, fillOpacity: 0.18 }
-        : isActual
-          ? { color: VERDICT_META.wrong.color, weight: 3, fillColor: VERDICT_META.wrong.color, fillOpacity: 0.15 }
-          : isCorrect
-            ? { color: VERDICT_META.correct.color, weight: 3, fillColor: VERDICT_META.correct.color, fillOpacity: 0.18 }
-            : { color: "#ffffff", weight: 1.6, fillColor: "#ffffff", fillOpacity: 0.07 };
-      L.polygon(recordLatLngs(set, rec), { renderer, ...style })
-        .bindPopup(`<div style="font-family:inherit"><strong>Building ${esc(set.codes[rec] || "(no code)")}</strong></div>`)
+      const isUncovered = uncoveredSet?.has(rec) ?? false;
+      const style: L.PolylineOptions = isClicked
+        ? { color: "#7c3aed", weight: 5, fillColor: "#7c3aed", fillOpacity: 0.22 }
+        : enteredColor
+          ? { color: enteredColor, weight: 3.5, fillColor: enteredColor, fillOpacity: 0.18 }
+          : isActual
+            ? { color: VERDICT_META.wrong.color, weight: 3, fillColor: VERDICT_META.wrong.color, fillOpacity: 0.15 }
+            : isCorrect
+              ? { color: VERDICT_META.correct.color, weight: 3, fillColor: VERDICT_META.correct.color, fillOpacity: 0.18 }
+              : isUncovered
+                ? { color: "#f59e0b", weight: 2.5, dashArray: "6 5", fillColor: "#f59e0b", fillOpacity: 0.10 }
+                : { color: "#ffffff", weight: 1.6, fillColor: "#ffffff", fillOpacity: 0.07 };
+      L.polygon(recordLatLngs(set, rec), { renderer, bubblingMouseEvents: false, ...style })
+        .on("click", () => buildingClickRef.current(code || null))
         .addTo(g);
     }
 
@@ -167,6 +216,7 @@ export function BuildingCodeMap({
       seenLabel.add(rec);
       labelRecs.push(rec);
     };
+    if (clickedKey) (set.byCode.get(clickedKey) ?? []).forEach(addLabel);
     if (m.getZoom() >= 17) {
       highlights.entered.forEach((_, rec) => addLabel(rec));
       highlights.actual.forEach(addLabel);
@@ -181,7 +231,34 @@ export function BuildingCodeMap({
         icon: L.divIcon({ className: "bc-label-wrap", html: `<span class="bc-label">${esc(code)}</span>`, iconSize: [0, 0] }),
       }).addTo(lg);
     }
-  }, [set, highlights, viewTick]);
+  }, [set, highlights, viewTick, clickedKey, uncoveredSet]);
+
+  // Reference points: small grey dots, no blinking, no arrows.
+  useEffect(() => {
+    const g = referenceLayer.current;
+    if (!g) return;
+    g.clearLayers();
+    if (!showReference) return;
+    const renderer = L.canvas({ padding: 0.5 });
+    for (const r of referenceRows) {
+      if (r.lat === null || r.lon === null) continue;
+      const popup =
+        `<div style="font-family:inherit;min-width:200px"><strong>${esc(r.username)}</strong> — reference only (not being checked)<br/>` +
+        `<b>Entered code:</b> ${esc(r.enteredCode || "(blank)")}<br/>` +
+        (r.actualCodes.length ? `<b>Point sits in:</b> ${esc(r.actualCodes.join(", "))}<br/>` : "") +
+        (r.customerNo !== null ? `<b>Customer no:</b> ${r.customerNo}<br/>` : "") +
+        `<b>Location:</b> ${r.lat.toFixed(6)}, ${r.lon.toFixed(6)}</div>`;
+      L.circleMarker([r.lat, r.lon], {
+        renderer,
+        bubblingMouseEvents: false,
+        radius: 4,
+        color: "#ffffff",
+        weight: 1.2,
+        fillColor: "#9ca3af",
+        fillOpacity: 0.9,
+      }).bindPopup(popup).addTo(g);
+    }
+  }, [referenceRows, showReference]);
 
   // Points.
   useEffect(() => {
@@ -192,11 +269,14 @@ export function BuildingCodeMap({
     for (const r of rows) {
       if (r.lat === null || r.lon === null) continue;
       const meta = VERDICT_META[r.verdict];
+      const hint = hints.get(r.rowIndex);
       const popup =
         `<div style="font-family:inherit;min-width:200px"><strong>${esc(r.username)}</strong> — ${meta.label}<br/>` +
         `<b>Entered code:</b> ${esc(r.enteredCode || "(blank)")}${r.codeFixed ? ` <i>(fixed to ${esc(r.canonicalCode ?? "")})</i>` : ""}<br/>` +
         (r.actualCodes.length ? `<b>Point sits in:</b> ${esc(r.actualCodes.join(", "))}<br/>` : r.verdict === "no-building" ? `<b>Point sits in:</b> no building<br/>` : "") +
         (r.distanceM !== null ? `<b>Distance to entered building:</b> ${r.distanceM.toFixed(1)} m<br/>` : "") +
+        (r.customerNo !== null ? `<b>Customer no:</b> ${r.customerNo}<br/>` : "") +
+        (hint ? `<b>Pattern:</b> ${esc(hint.label)}<br/>` : "") +
         (r.dtId ? `<b>DT:</b> ${esc(r.dtId)}<br/>` : "") +
         (r.customer ? `<b>Customer:</b> ${esc(r.customer)}<br/>` : "") +
         (r.time ? `<b>Time:</b> ${esc(r.time)}<br/>` : "") +
@@ -213,6 +293,7 @@ export function BuildingCodeMap({
           })
         : L.circleMarker([r.lat, r.lon], {
             renderer,
+            bubblingMouseEvents: false,
             radius: r.verdict === "correct" ? 6 : 7.5,
             color: "#ffffff",
             weight: 2,
@@ -221,26 +302,34 @@ export function BuildingCodeMap({
           });
       marker.bindPopup(popup).on("click", () => onFocusRow(r.rowIndex)).addTo(g);
     }
-  }, [rows, blinkOn, onFocusRow]);
+  }, [rows, blinkOn, onFocusRow, hints]);
 
-  // Arrows from the entered building to misplaced points.
-  const arrowRows = useMemo(() => {
-    const errs = rows.filter((r) => r.nearest && r.lat !== null && r.verdict !== "correct");
-    if (allArrows) return errs.slice(0, MAX_ARROWS);
+  // Correction arrows. Building isolation arrows every shown error point
+  // back to the building code it was entered as; otherwise the direction
+  // toggle governs the focused error and the all-errors arrows.
+  const arrowSpec = useMemo(() => {
+    const errs = rows.filter((r) => arrowEndpoints(r, "building-to-point") !== null);
+    if (buildingArrows) {
+      return { list: errs.slice(0, MAX_ARROWS), direction: "point-to-building" as ArrowDirection, chip: false };
+    }
+    if (allArrows) {
+      return { list: errs.slice(0, MAX_ARROWS), direction: arrowDirection, chip: false };
+    }
     const focused = errs.find((r) => r.rowIndex === focusRow);
-    return focused ? [focused] : [];
-  }, [rows, allArrows, focusRow]);
+    return { list: focused ? [focused] : [], direction: arrowDirection, chip: true };
+  }, [rows, buildingArrows, allArrows, arrowDirection, focusRow]);
 
   useEffect(() => {
     const g = arrowsLayer.current;
     if (!g) return;
     g.clearLayers();
-    for (const r of arrowRows) {
+    for (const r of arrowSpec.list) {
+      const ends = arrowEndpoints(r, arrowSpec.direction);
+      if (!ends) continue;
       const color = VERDICT_META[r.verdict].color;
-      const from: [number, number] = [r.nearest!.lat, r.nearest!.lon];
-      const to: [number, number] = [r.lat!, r.lon!];
-      L.polyline([from, to], { color, weight: 3.5, opacity: 0.95 }).addTo(g);
-      // Arrowhead at the point, rotated to the direction of travel.
+      const { from, to } = ends;
+      L.polyline([from, to], { color, weight: 3.5, opacity: 0.95, interactive: false }).addTo(g);
+      // Arrowhead at the head end, rotated to the direction of travel.
       const dLon = (to[1] - from[1]) * Math.cos((to[0] * Math.PI) / 180);
       const dLat = to[0] - from[0];
       const deg = (Math.atan2(dLon, dLat) * 180) / Math.PI;
@@ -253,10 +342,10 @@ export function BuildingCodeMap({
         }),
       }).addTo(g);
       // The entered code, pinned on its building — only for the single
-      // focused arrow; with arrows for all errors the chips would bury
+      // focused arrow; with arrows for many errors the chips would bury
       // the map, and the building labels already name the buildings.
-      if (!allArrows) {
-        L.marker(from, {
+      if (arrowSpec.chip && r.nearest) {
+        L.marker([r.nearest.lat, r.nearest.lon], {
           interactive: false,
           icon: L.divIcon({
             className: "bc-chip-wrap",
@@ -266,7 +355,7 @@ export function BuildingCodeMap({
         }).addTo(g);
       }
     }
-  }, [arrowRows, allArrows]);
+  }, [arrowSpec]);
 
   // Zoom to the focused error (building + point both in frame).
   useEffect(() => {
@@ -313,10 +402,30 @@ export function BuildingCodeMap({
           aria-pressed={allArrows}
           onClick={() => setAllArrows(!allArrows)}
           className={cn("rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-accent", allArrows && "bg-accent font-bold ring-1 ring-primary")}
-          title="Draw an arrow from the entered building to every misplaced point currently shown"
+          title="Draw a correction arrow for every misplaced point currently shown"
         >
           Arrows for all errors: {allArrows ? "on" : "off"}
         </button>
+        <span className="inline-flex overflow-hidden rounded-md border" role="group" aria-label="Arrow direction">
+          <button
+            type="button"
+            aria-pressed={arrowDirection === "building-to-point"}
+            onClick={() => onArrowDirection("building-to-point")}
+            className={cn("px-3 py-1.5 text-sm font-medium", arrowDirection === "building-to-point" ? "bg-primary text-primary-foreground" : "hover:bg-accent")}
+            title="Arrows run from the entered building to every misplaced point"
+          >
+            Building → point
+          </button>
+          <button
+            type="button"
+            aria-pressed={arrowDirection === "point-to-building"}
+            onClick={() => onArrowDirection("point-to-building")}
+            className={cn("px-3 py-1.5 text-sm font-medium", arrowDirection === "point-to-building" ? "bg-primary text-primary-foreground" : "hover:bg-accent")}
+            title="Arrows run from every misplaced point back to the building code it was entered as"
+          >
+            Point → building
+          </button>
+        </span>
         <button
           type="button"
           aria-pressed={blinkOn}
@@ -344,13 +453,27 @@ export function BuildingCodeMap({
             <span className="text-muted-foreground">{note} ({counts[v]})</span>
           </span>
         ))}
+        {showReference && (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="inline-block h-3 w-3 rounded-full border-2 border-white shadow" style={{ background: "#9ca3af" }} />
+            <b>Reference</b>
+            <span className="text-muted-foreground">users not being checked ({referenceRows.length})</span>
+          </span>
+        )}
+        {uncoveredRecs && (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="inline-block h-3 w-5 rounded-sm border-2 border-dashed shadow" style={{ borderColor: "#f59e0b" }} />
+            <b>No work points</b>
+            <span className="text-muted-foreground">buildings nobody captured ({uncoveredRecs.length})</span>
+          </span>
+        )}
       </div>
       {truncated && (
         <p className="mt-1 text-xs text-muted-foreground">
           Too many buildings in view to draw them all — showing the first {MAX_BUILDINGS_DRAWN.toLocaleString()}. Zoom in to see the rest.
         </p>
       )}
-      {allArrows && arrowRows.length >= MAX_ARROWS && (
+      {(allArrows || buildingArrows) && arrowSpec.list.length >= MAX_ARROWS && (
         <p className="mt-1 text-xs text-muted-foreground">
           Showing arrows for the first {MAX_ARROWS} errors — filter by username or DT to see the rest.
         </p>

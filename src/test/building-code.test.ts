@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import {
-  classifyWork, countVerdicts, distanceToRecord, errorsCsv, normalizeCode,
-  parseBuildingShapefile, parseWorkRows, pointInRecord, recordsAtPoint,
-  summarizeByUsername, type BuildingSet, type WorkRow,
+  arrowEndpoints, buildCustomerRanges, claimedCodes, classifyWork, countVerdicts,
+  distanceToRecord, errorExportRows, errorsCsv, errorsFellInto, groupErrors,
+  normalizeCode, parseBuildingShapefile, parseWorkRows, patternHint, patternHints,
+  pointInRecord, recordsAtPoint, summarizeByUsername, uncoveredBuildings,
+  type BuildingSet, type WorkRow,
 } from "@/lib/buildingCode";
 
 /* ---------- tiny SHP/DBF fixture builders (mirror the real file layout) ---------- */
@@ -117,7 +119,8 @@ async function fixtureSet(): Promise<BuildingSet> {
 
 const workRow = (partial: Partial<WorkRow>): WorkRow => ({
   rowIndex: 0, username: "Tester", enteredCode: "", lon: null, lat: null,
-  dtId: "512102148001", feeder: "512102", time: "", customer: "", raw: {}, ...partial,
+  dtId: "512102148001", feeder: "512102", time: "", customer: "", customerNo: null,
+  raw: {}, ...partial,
 });
 
 describe("Building Code Analyzer — SHP/DBF parser", () => {
@@ -291,5 +294,213 @@ describe("Building Code Analyzer — own page outside Field Manager", () => {
 
   it("is named Building Code Analyzer on the page itself", () => {
     expect(page).toContain("Building Code Analyzer</h2>");
+  });
+});
+
+/* ---------- v19.1: customer_no, arrows, building click, grouping, pattern, coverage ---------- */
+
+// Fixture points: inside HLDVC JHH07 (0.001, 0.001), inside HLDTL JHGZJ
+// (0.0118, 0.0018, outside its hole), inside HLNA0 CODE2 (0.041, 0.001).
+const IN_HLDVC = { lon: 0.001, lat: 0.001 };
+const IN_HLDTL = { lon: 0.0118, lat: 0.0018 };
+const IN_HLNA0 = { lon: 0.041, lat: 0.001 };
+
+describe("Building Code Analyzer v19.1 — customer_no parsing", () => {
+  it("detects customer_no separately from customer_name and parses the number", () => {
+    const rows = [{
+      username: "Ujata_Lucy", building_code: "HLDTL JHGZJ", long_x: 7.3713, lat_y: 9.0997,
+      customer_name: "Victor", customer_no: 20, "DT ID": "512102148001",
+    }, {
+      username: "Ujata_Lucy", building_code: "HLDTL JHGZJ", long_x: 7.3713, lat_y: 9.0997,
+      customer_name: "Na", customer_no: "", "DT ID": "512102148001",
+    }];
+    const { work, detected, error } = parseWorkRows(rows);
+    expect(error).toBeUndefined();
+    expect(detected.customerNo).toBe("customer_no");
+    expect(detected.customer).toBe("customer_name");
+    expect(work[0]!.customerNo).toBe(20);
+    expect(work[0]!.customer).toBe("Victor");
+    expect(work[1]!.customerNo).toBeNull();
+  });
+});
+
+describe("Building Code Analyzer v19.1 — arrow direction", () => {
+  it("building-to-point and point-to-building flip the same endpoints", async () => {
+    const set = await fixtureSet();
+    const [wrong] = classifyWork(set, [
+      workRow({ enteredCode: "HLDVC JHH07", ...IN_HLDTL }),
+    ], { toleranceM: 5, fixCodes: true });
+    const fwd = arrowEndpoints(wrong!, "building-to-point")!;
+    const back = arrowEndpoints(wrong!, "point-to-building")!;
+    expect(fwd.from).toEqual(back.to);
+    expect(fwd.to).toEqual(back.from);
+    expect(fwd.to).toEqual([IN_HLDTL.lat, IN_HLDTL.lon]); // head at the point
+    expect(back.to[1]).toBeCloseTo(0.002, 9); // head at the entered building's wall
+  });
+
+  it("correct points and code-not-found rows have no arrow", async () => {
+    const set = await fixtureSet();
+    const out = classifyWork(set, [
+      workRow({ rowIndex: 0, enteredCode: "HLDVC JHH07", ...IN_HLDVC }),
+      workRow({ rowIndex: 1, enteredCode: "NA", ...IN_HLDVC }),
+    ], { toleranceM: 5, fixCodes: true });
+    expect(arrowEndpoints(out[0]!, "building-to-point")).toBeNull();
+    expect(arrowEndpoints(out[1]!, "point-to-building")).toBeNull();
+  });
+});
+
+describe("Building Code Analyzer v19.1 — click a building", () => {
+  it("isolates exactly the wrong points that fell into the clicked building", async () => {
+    const set = await fixtureSet();
+    const out = classifyWork(set, [
+      workRow({ rowIndex: 0, username: "Lucy", enteredCode: "HLDVC JHH07", ...IN_HLDTL }),
+      workRow({ rowIndex: 1, username: "Lucy", enteredCode: "HLDVC JHH07", lon: 0.0117, lat: 0.0017 }),
+      workRow({ rowIndex: 2, username: "Felix", enteredCode: "HLNA0 CODE2", ...IN_HLDTL }),
+      workRow({ rowIndex: 3, username: "Lucy", enteredCode: "HLDTL JHGZJ", ...IN_HLDTL }), // correct — not an error
+      workRow({ rowIndex: 4, username: "Lucy", enteredCode: "HLDVC JHH07", ...IN_HLNA0 }), // fell elsewhere
+    ], { toleranceM: 5, fixCodes: true });
+    const fell = errorsFellInto(out, "HLDTL JHGZJ");
+    expect(fell.map((r) => r.rowIndex)).toEqual([0, 1, 2]);
+    expect(claimedCodes(fell)).toEqual([
+      { code: "HLDVC JHH07", count: 2 },
+      { code: "HLNA0 CODE2", count: 1 },
+    ]);
+    // Case/spacing-insensitive, and a building with no errors isolates none.
+    expect(errorsFellInto(out, "hldtlj hgzj")).toHaveLength(3);
+    expect(errorsFellInto(out, "HLDUP CODE1")).toEqual([]);
+  });
+});
+
+describe("Building Code Analyzer v19.1 — grouped errors", () => {
+  it("groups by entered code: biggest first, usernames and distance range carried", async () => {
+    const set = await fixtureSet();
+    const out = classifyWork(set, [
+      workRow({ rowIndex: 0, username: "Lucy", enteredCode: "HLDVC JHH07", ...IN_HLDTL }),
+      workRow({ rowIndex: 1, username: "Lucy", enteredCode: "HLDVCJHH07", ...IN_HLNA0 }), // fixed code, same group
+      workRow({ rowIndex: 2, username: "Felix", enteredCode: "HLDVC JHH07", lon: 0.005, lat: 0.005 }), // no building
+      workRow({ rowIndex: 3, username: "Lucy", enteredCode: "HLDTL JHGZJ", ...IN_HLDVC }),
+      workRow({ rowIndex: 4, username: "Benard", enteredCode: "NA", ...IN_HLDVC }),
+      workRow({ rowIndex: 5, username: "Lucy", enteredCode: "HLDVC JHH07", ...IN_HLDVC }), // correct, excluded by caller
+    ], { toleranceM: 5, fixCodes: true });
+    const errors = out.filter((r) => r.verdict !== "correct");
+    const groups = groupErrors(errors, "entered");
+    expect(groups.map((g) => [g.code, g.rows.length])).toEqual([
+      ["HLDVC JHH07", 3],
+      ["HLDTL JHGZJ", 1],
+      ["NA", 1],
+    ]);
+    expect(groups[0]!.usernames).toEqual(["Felix", "Lucy"]);
+    expect(groups[0]!.maxDistanceM).toBeGreaterThan(groups[0]!.minDistanceM!);
+    // Rows inside a group are farthest-first.
+    const dists = groups[0]!.rows.map((r) => r.distanceM ?? -1);
+    expect(dists).toEqual([...dists].sort((a, b) => b - a));
+  });
+
+  it("groups by actual building, with a no-building sentinel group", async () => {
+    const set = await fixtureSet();
+    const out = classifyWork(set, [
+      workRow({ rowIndex: 0, enteredCode: "HLDVC JHH07", ...IN_HLDTL }),
+      workRow({ rowIndex: 1, enteredCode: "HLNA0 CODE2", ...IN_HLDTL }),
+      workRow({ rowIndex: 2, enteredCode: "HLDVC JHH07", lon: 0.005, lat: 0.005 }),
+    ], { toleranceM: 5, fixCodes: true });
+    const groups = groupErrors(out, "actual");
+    expect(groups.map((g) => [g.code, g.rows.length])).toEqual([
+      ["HLDTL JHGZJ", 2],
+      ["no building", 1],
+    ]);
+  });
+});
+
+describe("Building Code Analyzer v19.1 — customer-number pattern", () => {
+  async function patternFixture() {
+    const set = await fixtureSet();
+    const rows = [
+      // Correct points building the ranges: HLDVC 65–70, HLDTL 20–22, HLNA0 66–69.
+      workRow({ rowIndex: 0, username: "Felix", enteredCode: "HLDVC JHH07", ...IN_HLDVC, customerNo: 65 }),
+      workRow({ rowIndex: 1, username: "Felix", enteredCode: "HLDVC JHH07", ...IN_HLDVC, customerNo: 70 }),
+      workRow({ rowIndex: 2, username: "Benard", enteredCode: "HLDTL JHGZJ", ...IN_HLDTL, customerNo: 20 }),
+      workRow({ rowIndex: 3, username: "Benard", enteredCode: "HLDTL JHGZJ", ...IN_HLDTL, customerNo: 22 }),
+      workRow({ rowIndex: 4, username: "Felix", enteredCode: "HLNA0 CODE2", ...IN_HLNA0, customerNo: 66 }),
+      workRow({ rowIndex: 5, username: "Felix", enteredCode: "HLNA0 CODE2", ...IN_HLNA0, customerNo: 69 }),
+      // Wrong points to classify.
+      workRow({ rowIndex: 6, username: "Lucy", enteredCode: "HLDVC JHH07", ...IN_HLDTL, customerNo: 21 }),
+      workRow({ rowIndex: 7, username: "Lucy", enteredCode: "HLDVC JHH07", ...IN_HLDTL, customerNo: 68 }),
+      workRow({ rowIndex: 8, username: "Lucy", enteredCode: "HLDVC JHH07", ...IN_HLNA0, customerNo: 67 }),
+      workRow({ rowIndex: 9, username: "Lucy", enteredCode: "HLDVC JHH07", ...IN_HLDTL, customerNo: 40 }),
+      workRow({ rowIndex: 10, username: "Lucy", enteredCode: "HLDVC JHH07", ...IN_HLDTL, customerNo: null }),
+      workRow({ rowIndex: 11, username: "Lucy", enteredCode: "HLDUP CODE1", ...IN_HLDTL, customerNo: 21 }),
+      workRow({ rowIndex: 12, username: "Lucy", enteredCode: "HLDUP CODE1", ...IN_HLDTL, customerNo: 40 }),
+      workRow({ rowIndex: 13, username: "Lucy", enteredCode: "HLDVC JHH07", ...IN_HLDTL, customerNo: 72 }),
+      workRow({ rowIndex: 14, username: "Lucy", enteredCode: "HLDVC JHH07", ...IN_HLDTL, customerNo: 73 }),
+    ];
+    return classifyWork(set, rows, { toleranceM: 5, fixCodes: true });
+  }
+
+  it("ranges come from correct points only, keyed by building code", async () => {
+    const out = await patternFixture();
+    const ranges = buildCustomerRanges(out);
+    expect(ranges.get(normalizeCode("HLDVC JHH07"))).toEqual({ min: 65, max: 70, count: 2 });
+    expect(ranges.get(normalizeCode("HLDTL JHGZJ"))).toEqual({ min: 20, max: 22, count: 2 });
+    expect(ranges.get(normalizeCode("HLDUP CODE1"))).toBeUndefined();
+  });
+
+  it("classifies all hint outcomes, margin included", async () => {
+    const out = await patternFixture();
+    const ranges = buildCustomerRanges(out);
+    const kind = (i: number) => patternHint(out[i]!, ranges)?.kind;
+    expect(kind(6)).toBe("code-typed-wrong"); // 21 fits HLDTL (actual) only
+    expect(kind(7)).toBe("point-dropped-wrong"); // 68 fits HLDVC (entered) only
+    expect(kind(8)).toBe("fits-both"); // 67 fits HLNA0 and HLDVC
+    expect(kind(9)).toBe("fits-neither"); // 40 fits neither known range
+    expect(kind(10)).toBe("no-data"); // no customer number
+    expect(kind(11)).toBe("code-typed-wrong"); // entered building has no range; fits actual
+    expect(kind(12)).toBe("no-data"); // entered unknown, fits neither known side
+    expect(kind(13)).toBe("point-dropped-wrong"); // 72 = 70 + margin 2, still fits entered
+    expect(kind(14)).toBe("fits-neither"); // 73 is past the margin
+    expect(patternHint(out[0]!, ranges)).toBeNull(); // correct rows get no hint
+    const hint = patternHint(out[6]!, ranges)!;
+    expect(hint.label).toContain("code typed wrong");
+    expect(hint.actualRange).toEqual({ min: 20, max: 22, count: 2 });
+    expect(hint.enteredRange).toEqual({ min: 65, max: 70, count: 2 });
+  });
+
+  it("reference users' correct points feed the ranges; checked-only counts stay clean", async () => {
+    const out = await patternFixture();
+    // Lucy checked; Felix + Benard reference. Ranges still use everyone.
+    const checked = out.filter((r) => r.username === "Lucy");
+    const ranges = buildCustomerRanges(out);
+    const hints = patternHints(checked, ranges);
+    expect(hints.get(6)?.kind).toBe("code-typed-wrong");
+    const summary = summarizeByUsername(checked);
+    expect(summary.map((s) => s.username)).toEqual(["Lucy"]);
+    expect(countVerdicts(checked).total).toBe(9);
+  });
+
+  it("export carries customer_no and the pattern hint", async () => {
+    const out = await patternFixture();
+    const hints = patternHints(out, buildCustomerRanges(out));
+    const errors = out.filter((r) => r.verdict !== "correct");
+    const recs = errorExportRows(errors, hints);
+    const typed = recs.find((r) => r.customer_no === 21)!;
+    expect(typed.pattern_hint).toContain("code typed wrong");
+    const csv = errorsCsv(errors, hints);
+    expect(csv).toContain("customer_no");
+    expect(csv).toContain("pattern_hint");
+    expect(csv).toContain("point dropped in wrong place");
+  });
+});
+
+describe("Building Code Analyzer v19.1 — coverage", () => {
+  it("buildings in the work extent with no work point inside them", async () => {
+    const set = await fixtureSet();
+    const out = classifyWork(set, [
+      workRow({ rowIndex: 0, enteredCode: "HLDVC JHH07", ...IN_HLDVC }),
+      workRow({ rowIndex: 1, enteredCode: "HLNA0 CODE2", ...IN_HLNA0 }),
+    ], { toleranceM: 5, fixCodes: true });
+    const cov = uncoveredBuildings(set, out);
+    expect(cov.inExtent).toBe(5);
+    expect(cov.truncated).toBe(false);
+    expect(cov.indices.sort()).toEqual([1, 2, 3]); // HLDTL + both HLDUP polygons
+    expect(uncoveredBuildings(set, []).indices).toEqual([]);
   });
 });

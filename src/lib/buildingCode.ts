@@ -456,6 +456,8 @@ export type WorkRow = {
   feeder: string;
   time: string;
   customer: string;
+  /** Customer number (customer_no) — flows in a pattern across buildings. */
+  customerNo: number | null;
   raw: AnalyzerRow;
 };
 
@@ -468,6 +470,7 @@ export type DetectedColumns = {
   feeder: string | null;
   time: string | null;
   customer: string | null;
+  customerNo: string | null;
 };
 
 /** Excel serial / Date / string → readable time text. */
@@ -486,7 +489,7 @@ export function formatWorkTime(v: unknown): string {
 export function parseWorkRows(rows: AnalyzerRow[]): { work: WorkRow[]; detected: DetectedColumns; error?: string } {
   const detected: DetectedColumns = {
     username: null, buildingCode: null, lon: null, lat: null,
-    dtId: null, feeder: null, time: null, customer: null,
+    dtId: null, feeder: null, time: null, customer: null, customerNo: null,
   };
   if (!rows.length) return { work: [], detected, error: "That file has no rows." };
   const keys = Object.keys(rows[0]!).map((raw) => ({ raw, n: normHeader(raw) }));
@@ -497,7 +500,13 @@ export function parseWorkRows(rows: AnalyzerRow[]): { work: WorkRow[]; detected:
   detected.dtId = findColumn(keys, "dtid", "dt");
   detected.feeder = findColumn(keys, "feeder");
   detected.time = findColumn(keys, "time", "datetime", "date");
-  detected.customer = findColumn(keys, "customername", "customer");
+  // Customer number first, then the customer NAME from the remaining
+  // columns — otherwise the "customer" fallback would swallow customer_no.
+  detected.customerNo = findColumn(keys, "customerno", "customernumber", "custno");
+  detected.customer = findColumn(
+    keys.filter((k) => k.raw !== detected.customerNo),
+    "customername", "customer",
+  );
   if (!detected.buildingCode || !detected.lon || !detected.lat) {
     const missing = [
       !detected.buildingCode && "building_code",
@@ -511,6 +520,7 @@ export function parseWorkRows(rows: AnalyzerRow[]): { work: WorkRow[]; detected:
     const lon = parseFloat(String(r[detected.lon!] ?? ""));
     const lat = parseFloat(String(r[detected.lat!] ?? ""));
     const ok = isFinite(lon) && isFinite(lat) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && !(lat === 0 && lon === 0);
+    const custNo = detected.customerNo ? parseFloat(String(r[detected.customerNo] ?? "")) : NaN;
     work.push({
       rowIndex: i,
       username: detected.username ? String(r[detected.username] ?? "").trim() || "(no username)" : "(no username)",
@@ -521,6 +531,7 @@ export function parseWorkRows(rows: AnalyzerRow[]): { work: WorkRow[]; detected:
       feeder: detected.feeder ? String(r[detected.feeder] ?? "").trim() : "",
       time: detected.time ? formatWorkTime(r[detected.time]) : "",
       customer: detected.customer ? String(r[detected.customer] ?? "").trim() : "",
+      customerNo: isFinite(custNo) ? custNo : null,
       raw: r,
     });
   });
@@ -630,18 +641,252 @@ export function summarizeByUsername(rows: Classified[]): { username: string; cou
     });
 }
 
+/* ---------- arrows (v19.1) ---------- */
+
+/**
+ * Which way correction arrows point. "building-to-point" (v19 behaviour)
+ * draws from the entered building to the misplaced point;
+ * "point-to-building" draws from each misplaced point back to the
+ * building code it was entered as — the way back for correction.
+ */
+export type ArrowDirection = "building-to-point" | "point-to-building";
+
+/** Arrow tail/head for one error row, or null when it has no arrow. */
+export function arrowEndpoints(
+  row: Classified, direction: ArrowDirection,
+): { from: [number, number]; to: [number, number] } | null {
+  if (!row.nearest || row.lat === null || row.lon === null || row.verdict === "correct") return null;
+  const building: [number, number] = [row.nearest.lat, row.nearest.lon];
+  const point: [number, number] = [row.lat, row.lon];
+  return direction === "building-to-point"
+    ? { from: building, to: point }
+    : { from: point, to: building };
+}
+
+/* ---------- click a building: errors that fell into it (v19.1) ---------- */
+
+/**
+ * Wrong-building errors whose point fell inside the given building code
+ * (any of its polygons). This is the click-a-building isolation set:
+ * "show me the error points that landed in THIS building, and point each
+ * one to the building code it should go to."
+ */
+export function errorsFellInto(rows: Classified[], buildingCode: string): Classified[] {
+  const key = normalizeCode(buildingCode);
+  return rows.filter(
+    (r) => r.verdict === "wrong" && r.actualCodes.some((c) => normalizeCode(c) === key),
+  );
+}
+
+/** The codes a set of error points claimed, most-claimed first. */
+export function claimedCodes(rows: Classified[]): { code: string; count: number }[] {
+  const by = new Map<string, number>();
+  for (const r of rows) {
+    const code = r.canonicalCode ?? (r.enteredCode || "(blank)");
+    by.set(code, (by.get(code) ?? 0) + 1);
+  }
+  return [...by.entries()]
+    .map(([code, count]) => ({ code, count }))
+    .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
+}
+
+/* ---------- grouped errors (v19.1) ---------- */
+
+export type ErrorGroup = {
+  /** Stable key for isolation (normalised code, or a sentinel). */
+  key: string;
+  /** Display code (shapefile spelling when known). */
+  code: string;
+  rows: Classified[];
+  usernames: string[];
+  minDistanceM: number | null;
+  maxDistanceM: number | null;
+};
+
+/**
+ * Group error rows by building code so a whole copied-code cluster can be
+ * isolated for correction in one click. "entered" groups by the code that
+ * was typed (the correction unit); "actual" groups by the building the
+ * points fell into. Biggest group first; rows farthest-first inside.
+ */
+export function groupErrors(rows: Classified[], by: "entered" | "actual"): ErrorGroup[] {
+  const groups = new Map<string, ErrorGroup>();
+  for (const r of rows) {
+    let key: string, code: string;
+    if (by === "entered") {
+      code = r.canonicalCode ?? (r.enteredCode || "(blank)");
+      key = r.canonicalCode ? normalizeCode(r.canonicalCode) : `typed:${normalizeCode(r.enteredCode) || "(blank)"}`;
+    } else if (r.actualCodes.length) {
+      code = r.actualCodes[0]!;
+      key = normalizeCode(code);
+    } else {
+      code = "no building";
+      key = "no-building";
+    }
+    let g = groups.get(key);
+    if (!g) {
+      g = { key, code, rows: [], usernames: [], minDistanceM: null, maxDistanceM: null };
+      groups.set(key, g);
+    }
+    g.rows.push(r);
+  }
+  for (const g of groups.values()) {
+    g.rows.sort((a, b) => (b.distanceM ?? -1) - (a.distanceM ?? -1));
+    g.usernames = [...new Set(g.rows.map((r) => r.username))].sort();
+    const dists = g.rows.map((r) => r.distanceM).filter((d): d is number => d !== null);
+    g.minDistanceM = dists.length ? Math.min(...dists) : null;
+    g.maxDistanceM = dists.length ? Math.max(...dists) : null;
+  }
+  return [...groups.values()].sort(
+    (a, b) => b.rows.length - a.rows.length || a.code.localeCompare(b.code),
+  );
+}
+
+/* ---------- customer-number pattern (v19.1) ---------- */
+
+/**
+ * Customer numbers flow in a pattern across the buildings of an area:
+ * correct points' numbers cluster tightly per building. That pattern
+ * hints at WHICH mistake was made when a point sits in the wrong
+ * building — the code typed wrong at capture (the point is in the right
+ * place, its number fits the building it sits in) or the point dropped
+ * in the wrong place (its number fits the entered building).
+ */
+export type CustomerRange = { min: number; max: number; count: number };
+
+/**
+ * Per-building customer-number ranges from CORRECT points only, keyed by
+ * normalised building code. Pass ALL users' rows (checked + reference) —
+ * the more users uploaded for the area, the stronger the pattern.
+ */
+export function buildCustomerRanges(rows: Classified[]): Map<string, CustomerRange> {
+  const ranges = new Map<string, CustomerRange>();
+  for (const r of rows) {
+    if (r.verdict !== "correct" || r.customerNo === null) continue;
+    const code = r.canonicalCode ?? r.actualCodes[0];
+    if (!code) continue;
+    const key = normalizeCode(code);
+    const prev = ranges.get(key);
+    if (prev) {
+      prev.min = Math.min(prev.min, r.customerNo);
+      prev.max = Math.max(prev.max, r.customerNo);
+      prev.count++;
+    } else {
+      ranges.set(key, { min: r.customerNo, max: r.customerNo, count: 1 });
+    }
+  }
+  return ranges;
+}
+
+export type PatternKind =
+  | "code-typed-wrong"
+  | "point-dropped-wrong"
+  | "fits-both"
+  | "fits-neither"
+  | "no-data";
+
+export type PatternHint = {
+  kind: PatternKind;
+  label: string;
+  /** Range of the building the point sits in, when known. */
+  actualRange: CustomerRange | null;
+  /** Range of the entered building, when known. */
+  enteredRange: CustomerRange | null;
+};
+
+export const PATTERN_LABELS: Record<PatternKind, string> = {
+  "code-typed-wrong": "Likely code typed wrong — number fits the building it sits in",
+  "point-dropped-wrong": "Likely point dropped in wrong place — number fits the entered building",
+  "fits-both": "Fits both — no clear pattern",
+  "fits-neither": "Fits neither — no clear pattern",
+  "no-data": "No pattern data — upload more users in this area",
+};
+
+/**
+ * Pattern hint for one wrong-building error. The number is compared with
+ * the actual building's range and the entered building's range (small
+ * margin either side). A side with no range data cannot rule the number
+ * in or out: fitting the one known range still points that way, fitting
+ * neither known range while the other side is unknown proves nothing.
+ */
+export function patternHint(
+  row: Classified, ranges: Map<string, CustomerRange>, margin = 2,
+): PatternHint | null {
+  if (row.verdict !== "wrong") return null;
+  const actualRange = row.actualCodes.length
+    ? ranges.get(normalizeCode(row.actualCodes[0]!)) ?? null
+    : null;
+  const enteredRange = row.canonicalCode
+    ? ranges.get(normalizeCode(row.canonicalCode)) ?? null
+    : null;
+  const hint = (kind: PatternKind): PatternHint => ({
+    kind, label: PATTERN_LABELS[kind], actualRange, enteredRange,
+  });
+  if (row.customerNo === null) return hint("no-data");
+  const fits = (range: CustomerRange | null) =>
+    range !== null && row.customerNo! >= range.min - margin && row.customerNo! <= range.max + margin;
+  const fitsActual = fits(actualRange);
+  const fitsEntered = fits(enteredRange);
+  if (fitsActual && fitsEntered) return hint("fits-both");
+  if (fitsActual) return hint("code-typed-wrong");
+  if (fitsEntered) return hint("point-dropped-wrong");
+  if (actualRange && enteredRange) return hint("fits-neither");
+  return hint("no-data");
+}
+
+/** Hints for every wrong-building row, keyed by rowIndex. */
+export function patternHints(rows: Classified[], ranges: Map<string, CustomerRange>): Map<number, PatternHint> {
+  const out = new Map<number, PatternHint>();
+  for (const r of rows) {
+    const h = patternHint(r, ranges);
+    if (h) out.set(r.rowIndex, h);
+  }
+  return out;
+}
+
+/* ---------- coverage: buildings nobody captured (v19.1) ---------- */
+
+/**
+ * Buildings inside the work extent (the bounding box of all uploaded
+ * points) that have no work point inside them at all — the buildings the
+ * pattern of work missed. Light version: a count plus the record indices
+ * so the map can outline them. Capped; `truncated` says the extent held
+ * more buildings than the cap.
+ */
+export function uncoveredBuildings(
+  set: BuildingSet, rows: Classified[], cap = 20000,
+): { indices: number[]; truncated: boolean; inExtent: number } {
+  const pts = rows.filter((r) => r.lon !== null && r.lat !== null);
+  if (!pts.length) return { indices: [], truncated: false, inExtent: 0 };
+  const covered = new Set<number>();
+  for (const r of pts) r.actualRecs.forEach((rec) => covered.add(rec));
+  const lons = pts.map((r) => r.lon!), lats = pts.map((r) => r.lat!);
+  const { indices, truncated } = recordsInBbox(
+    set, Math.min(...lons), Math.min(...lats), Math.max(...lons), Math.max(...lats), cap,
+  );
+  return {
+    indices: indices.filter((rec) => !covered.has(rec)),
+    truncated,
+    inExtent: indices.length,
+  };
+}
+
 /* ---------- exports ---------- */
 
 const csvCell = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
 
 /** One flat record per classified row — shared by the CSV and Excel exports. */
-export function errorExportRows(rows: Classified[]): Record<string, string | number>[] {
+export function errorExportRows(
+  rows: Classified[], hints?: Map<number, PatternHint>,
+): Record<string, string | number>[] {
   return rows.map((r) => ({
     username: r.username,
     entered_code: r.enteredCode,
     verdict: VERDICT_META[r.verdict].label.replace(/^[✓⚠✗?] /, ""),
     actual_building: r.actualCodes.join("; ") || (r.verdict === "no-building" ? "no building" : ""),
     distance_to_entered_m: r.distanceM === null ? "" : Math.round(r.distanceM * 10) / 10,
+    customer_no: r.customerNo ?? "",
+    pattern_hint: hints?.get(r.rowIndex)?.label ?? "",
     code_fixed: r.codeFixed ? `yes — shapefile code is ${r.canonicalCode}` : "",
     dt_id: r.dtId,
     feeder: r.feeder,
@@ -652,8 +897,8 @@ export function errorExportRows(rows: Classified[]): Record<string, string | num
   }));
 }
 
-export function errorsCsv(rows: Classified[]): string {
-  const recs = errorExportRows(rows);
+export function errorsCsv(rows: Classified[], hints?: Map<number, PatternHint>): string {
+  const recs = errorExportRows(rows, hints);
   if (!recs.length) return "";
   const head = Object.keys(recs[0]!);
   return [head.join(","), ...recs.map((r) => head.map((h) => csvCell(r[h])).join(","))].join("\r\n");
