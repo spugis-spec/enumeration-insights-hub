@@ -28,6 +28,7 @@ export function AppHeader() {
           <Link to="/analytics" className={linkCls} activeProps={active}>Analytics</Link>
           <Link to="/field" className={linkCls} activeProps={active}>Field Manager</Link>
           <Link to="/underground-analyzer" className={linkCls} activeProps={active}>Underground DT Analyzer</Link>
+          <Link to="/building-code-analyzer" className={linkCls} activeProps={active}>Building Code Analyzer</Link>
           <Link to="/projections" className={linkCls} activeProps={active}>Projections</Link>
           <Link to="/weekly-report" className={linkCls} activeProps={active}>Weekly Report</Link>
           <Link to="/devices" className={linkCls} activeProps={active}>Mobile Devices</Link>
