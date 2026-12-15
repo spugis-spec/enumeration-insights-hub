@@ -197,3 +197,45 @@
 }
 .dt-dup-line { animation: dt-dup-line-pulse 1.2s ease-in-out infinite; }
 @keyframes dt-dup-line-pulse { 0%, 100% { stroke-opacity: 0.95; } 50% { stroke-opacity: 0.2; } }
+
+/*
+ * Building Code Analyzer map (v19) — seriously blinking error points (same
+ * CSS trick as the DT Analyzer duplicates, reusing its keyframes), bold
+ * building-code labels that stay readable on satellite imagery, the code
+ * chip at the entered building, and the arrowhead pointing at a misplaced
+ * point.
+ */
+.bc-err-marker { background: transparent; border: 0; }
+.bc-err-marker .bc-err-dot {
+  position: absolute; left: 50%; top: 50%; width: 14px; height: 14px;
+  margin: -7px 0 0 -7px; border-radius: 50%; border: 2px solid #fff;
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.55);
+  animation: dt-dup-blink 0.9s ease-in-out infinite;
+}
+.bc-err-marker .bc-err-pulse {
+  position: absolute; left: 50%; top: 50%; width: 14px; height: 14px;
+  margin: -7px 0 0 -7px; border-radius: 50%; border: 3px solid;
+  animation: dt-dup-pulse 1.3s ease-out infinite;
+}
+.bc-label-wrap { background: transparent; border: 0; pointer-events: none; }
+.bc-label {
+  position: absolute; left: 0; top: 0; transform: translate(-50%, -50%);
+  white-space: nowrap; font-size: 11px; font-weight: 800; letter-spacing: 0.02em;
+  color: #fff; text-shadow: 0 0 3px #000, 0 0 3px #000, 1px 1px 2px #000, -1px -1px 2px #000;
+}
+.bc-chip-wrap { background: transparent; border: 0; pointer-events: none; }
+.bc-code-chip {
+  position: absolute; left: 0; top: 0; transform: translate(-50%, -130%);
+  white-space: nowrap; font-size: 11px; font-weight: 800; color: #fff;
+  background: rgba(185, 28, 28, 0.92); border: 1.5px solid #fff; border-radius: 4px;
+  padding: 1px 5px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
+}
+.bc-arrow-wrap { background: transparent; border: 0; pointer-events: none; }
+.bc-arrow {
+  position: absolute; left: 0; top: 0; width: 0; height: 0;
+  margin: -14px 0 0 -9px;
+  border-left: 9px solid transparent; border-right: 9px solid transparent;
+  border-bottom: 18px solid #dc2626;
+  filter: drop-shadow(0 0 2px #fff) drop-shadow(0 1px 2px rgba(0, 0, 0, 0.7));
+  transform-origin: 50% 78%;
+}

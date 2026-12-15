@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as AnalyticsRouteImport } from './routes/analytics'
+import { Route as BuildingCodeAnalyzerRouteImport } from './routes/building-code-analyzer'
 import { Route as DevicesRouteImport } from './routes/devices'
 import { Route as FieldRouteImport } from './routes/field'
 import { Route as FieldSignInRouteImport } from './routes/field-sign-in'
@@ -27,6 +28,11 @@ const IndexRoute = IndexRouteImport.update({
 const AnalyticsRoute = AnalyticsRouteImport.update({
   id: '/analytics',
   path: '/analytics',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const BuildingCodeAnalyzerRoute = BuildingCodeAnalyzerRouteImport.update({
+  id: '/building-code-analyzer',
+  path: '/building-code-analyzer',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DevicesRoute = DevicesRouteImport.update({
@@ -68,6 +74,7 @@ const WeeklyReportRoute = WeeklyReportRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/analytics': typeof AnalyticsRoute
+  '/building-code-analyzer': typeof BuildingCodeAnalyzerRoute
   '/devices': typeof DevicesRoute
   '/field': typeof FieldRoute
   '/field-sign-in': typeof FieldSignInRoute
@@ -79,6 +86,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/analytics': typeof AnalyticsRoute
+  '/building-code-analyzer': typeof BuildingCodeAnalyzerRoute
   '/devices': typeof DevicesRoute
   '/field': typeof FieldRoute
   '/field-sign-in': typeof FieldSignInRoute
@@ -91,6 +99,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/analytics': typeof AnalyticsRoute
+  '/building-code-analyzer': typeof BuildingCodeAnalyzerRoute
   '/devices': typeof DevicesRoute
   '/field': typeof FieldRoute
   '/field-sign-in': typeof FieldSignInRoute
@@ -104,6 +113,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/analytics'
+    | '/building-code-analyzer'
     | '/devices'
     | '/field'
     | '/field-sign-in'
@@ -115,6 +125,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/analytics'
+    | '/building-code-analyzer'
     | '/devices'
     | '/field'
     | '/field-sign-in'
@@ -126,6 +137,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/analytics'
+    | '/building-code-analyzer'
     | '/devices'
     | '/field'
     | '/field-sign-in'
@@ -138,6 +150,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AnalyticsRoute: typeof AnalyticsRoute
+  BuildingCodeAnalyzerRoute: typeof BuildingCodeAnalyzerRoute
   DevicesRoute: typeof DevicesRoute
   FieldRoute: typeof FieldRoute
   FieldSignInRoute: typeof FieldSignInRoute
@@ -161,6 +174,13 @@ declare module '@tanstack/react-router' {
       path: '/analytics'
       fullPath: '/analytics'
       preLoaderRoute: typeof AnalyticsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/building-code-analyzer': {
+      id: '/building-code-analyzer'
+      path: '/building-code-analyzer'
+      fullPath: '/building-code-analyzer'
+      preLoaderRoute: typeof BuildingCodeAnalyzerRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/devices': {
@@ -218,6 +238,7 @@ declare module '@tanstack/react-router' {
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AnalyticsRoute: AnalyticsRoute,
+  BuildingCodeAnalyzerRoute: BuildingCodeAnalyzerRoute,
   DevicesRoute: DevicesRoute,
   FieldRoute: FieldRoute,
   FieldSignInRoute: FieldSignInRoute,
