@@ -250,14 +250,20 @@
     }
 
     /* ---- Feeder monitoring sets ----
-       Definitions (from existing data only):
-         total       — feeders selected for display in Classic
-                       (default: Ongoing-status feeders)
-         assigned    — selected feeders where work was captured
+       Definitions (from existing data only, v20.5):
+         total       — display feeders: manual selection saved in
+                       Classic, else the Feeder Allocation Summary
+                       feeders for the date (allocationFeeders);
+                       weekly-report completed feeders always join
+         assigned    — display feeders where work was captured
                        on the selected date
-         submissions — selected feeders with customer-enumeration
+         submissions — display feeders with customer-enumeration
                        submissions that date
-         pending     — selected feeders with no work that date
+         completed   — display feeders whose status is Completed
+                       (typed in Classic or weekly-report import)
+         pending     — display feeders NOT completed and with no
+                       work captured that date (a completed feeder
+                       is never counted pending)
 
        Feeder canonicalisation (v20.3): staff typing variants
        (e.g. "Kukwaba L31") must not double-count against the
@@ -345,30 +351,100 @@
         return category === 'enumeration' ? '(enumeration)' : '(Asset)';
     }
 
-    /* DT full name from the DT lookup library (RTDB dtLookup /
-       localStorage eih_dtLookup, keyed by lowercase DT ID) or the
-       names snapshot saved inside the dashboard (ccDt.names,
-       keyed by sanitised lowercase ID). Returns '' when unknown
-       — never invents a name, and a "name" equal to the ID does
-       not count. */
-    function resolveDtName(id, lookup, snapshotNames) {
-        var key = String(id == null ? '' : id).trim();
-        if (!key) return '';
-        var name = '';
-        if (Array.isArray(lookup)) {
-            for (var i = 0; i < lookup.length; i++) {
-                var e = lookup[i];
-                if (e && String(e.id || '').toLowerCase() === key.toLowerCase()) { name = e.name || ''; break; }
+    /* DT full name, merged from every name library the app has
+       (v20.4): the Field Manager saved Feeder & DT lookup
+       (Firestore `dts`: dt_id -> dt_name — where Immanuel's DT
+       names actually live), the legacy DT lookup library (RTDB
+       dtLookup / localStorage eih_dtLookup) and the names
+       snapshot saved inside the dashboard (ccDt.names).
+       Keys are normalised (trim, case, spaces/hyphens/
+       underscores stripped, leading zeros stripped on numeric
+       IDs) so "512102-008201", " 512102008201 " and
+       "0512102008201" all find the same DT, without merging
+       distinct IDs. Returns '' when unknown — never invents a
+       name, and a "name" equal to the ID does not count. */
+    function normDtKey(id) {
+        var k = String(id == null ? '' : id).trim().toLowerCase()
+            .replace(/[\s\-_]+/g, '');
+        if (/^\d+$/.test(k)) k = k.replace(/^0+(?=\d)/, '');
+        return k;
+    }
+    function buildDtNameIndex() {
+        var index = {};
+        var add = function (id, name) {
+            var k = normDtKey(id);
+            name = String(name || '').trim();
+            if (k && name && !index[k] &&
+                name.toLowerCase() !== String(id || '').trim().toLowerCase()) {
+                index[k] = name;
             }
-        } else if (lookup && typeof lookup === 'object') {
-            var entry = lookup[key.toLowerCase()];
-            if (entry) name = entry.name || '';
+        };
+        for (var a = 0; a < arguments.length; a++) {
+            var src = arguments[a];
+            if (!src) continue;
+            if (Array.isArray(src)) {
+                src.forEach(function (e) {
+                    if (!e || typeof e !== 'object') return;
+                    add(e.id || e.dt_id || e.dtId, e.name || e.dt_name || e.dtName);
+                });
+            } else if (typeof src === 'object') {
+                Object.keys(src).forEach(function (key) {
+                    var e = src[key];
+                    if (typeof e === 'string') add(key, e);
+                    else if (e && typeof e === 'object') {
+                        add(e.id || e.dt_id || e.dtId || key,
+                            e.name || e.dt_name || e.dtName);
+                    }
+                });
+            }
         }
-        if (!name && snapshotNames && typeof snapshotNames === 'object') {
-            name = snapshotNames[key.toLowerCase().replace(/[.#$\[\]\/]/g, '_')] || '';
-        }
-        name = String(name || '').trim();
-        return name && name.toLowerCase() !== key.toLowerCase() ? name : '';
+        return index;
+    }
+    function resolveDtName(id, lookup, snapshotNames, extraNames) {
+        if (!normDtKey(id)) return '';
+        var index = buildDtNameIndex(lookup, snapshotNames, extraNames);
+        return index[normDtKey(id)] || '';
+    }
+    /* How many of the DTs on the map carry a real full name —
+       shown in the map note so missing names are visible, not
+       silent (v20.4). */
+    function dtNameCoverage(markers) {
+        var list = markers || [];
+        var named = list.filter(function (m) {
+            return m && m.name &&
+                String(m.name).toLowerCase() !== String(m.dtId || '').toLowerCase();
+        }).length;
+        return { named: named, total: list.length };
+    }
+    /* Map popups (v20.4): DT full name BOLD first when known,
+       then DT ID, feeder and the rest. A capture point keeps
+       its type as a smaller label under the name. */
+    function markerPopupHtml(m) {
+        var src = m.source === 'lookup' ? 'DT lookup coordinates'
+            : m.source === 'csv' ? 'CSV import (fallback)' : 'saved capture coordinates';
+        return '<div style="font:13px/1.45 sans-serif;min-width:180px">' +
+            '<b>' + esc(m.name || m.dtId || 'DT point') + '</b>' +
+            (m.name && m.dtId ? '<br>DT ID: ' + esc(m.dtId) : '') +
+            (m.feeder ? '<br>Feeder: ' + esc(m.feeder) : '') +
+            (m.counts && m.counts.total
+                ? '<br>Captures: <b>' + m.counts.total + '</b> (DT/DSS ' + m.counts.dss +
+                  ' · HT ' + m.counts.ht + ' · LT ' + m.counts.lt + ' · Customers ' + m.counts.cust + ')'
+                : '') +
+            (m.users && m.users.length ? '<br>Enumerators: ' + m.users.map(esc).join(', ') : '') +
+            '<br><span style="color:#64748b">Source: ' + src + '</span></div>';
+    }
+    function pointPopupHtml(pt) {
+        var names = { cust: 'Customer enumeration point', lt: 'LT pole point', ht: 'HT pole point', issues: 'Issue log point' };
+        var typeLabel = names[pt.type] || 'Capture point';
+        var head = pt.dtName
+            ? '<b>' + esc(pt.dtName) + '</b>' +
+              '<br><span style="color:#64748b;font-size:11px">' + esc(typeLabel) + '</span>'
+            : '<b>' + esc(typeLabel) + '</b>';
+        return '<div style="font:13px/1.45 sans-serif;min-width:170px">' + head +
+            (pt.dtId ? '<br>DT ID: ' + esc(pt.dtId) : '<br>No DT ID recorded (no line)') +
+            (pt.feeder ? '<br>Feeder: ' + esc(pt.feeder) : '') +
+            (pt.user ? '<br>Enumerator: ' + esc(pt.user) : '') +
+            (pt.building ? '<br>Building: ' + esc(pt.building) : '') + '</div>';
     }
 
     /* Share link for one date's performance: ?date=YYYY-MM-DD
@@ -403,6 +479,86 @@
             '&view=' + encodeURIComponent(view);
     }
 
+    /* ---- Weekly Feederwise report (v20.5) ----
+       Immanuel's weekly sheet: row 1 group headers, row 2 column
+       headers; column F "New Feeder Name", U "Total Consumer
+       Points Captured till date", V "Consumer/ Customer
+       Enumeration Completion Status". Only COMPLETED rows are
+       imported (his instruction); ONGOING/PENDING rows are
+       counted as skipped in the preview, never imported.
+       parseWeeklyCompletedRows(rows) takes an array-of-arrays
+       (SheetJS header:1, or split CSV) and detects the header
+       row by header names, falling back to row 2 / F,U,V. */
+    function weeklyHeaderKey(v) {
+        return String(v == null ? '' : v).toLowerCase()
+            .replace(/[^a-z0-9]+/g, ' ').trim();
+    }
+    function parseWeeklyCompletedRows(rows) {
+        var list = Array.isArray(rows) ? rows : [];
+        var nameCol = 5, capCol = 20, statusCol = 21, headerRow = 1, detected = false;
+        for (var i = 0; i < Math.min(list.length, 10); i++) {
+            var row = Array.isArray(list[i]) ? list[i] : [];
+            var n = -1, c = -1, st = -1;
+            row.forEach(function (cell, idx) {
+                var k = weeklyHeaderKey(cell);
+                if (k === 'new feeder name') n = idx;
+                else if (k.indexOf('total consumer points captured') !== -1) c = idx;
+                else if (k.indexOf('enumeration completion status') !== -1) st = idx;
+            });
+            if (n !== -1 && c !== -1 && st !== -1) {
+                nameCol = n; capCol = c; statusCol = st;
+                headerRow = i; detected = true; break;
+            }
+        }
+        var feeders = [], seen = {}, skippedOngoing = 0, skippedPending = 0,
+            skippedBlank = 0, totalTillDate = 0;
+        for (var r = headerRow + 1; r < list.length; r++) {
+            var cells = Array.isArray(list[r]) ? list[r] : [];
+            var name = String(cells[nameCol] == null ? '' : cells[nameCol])
+                .replace(/\s+/g, ' ').trim();
+            var status = String(cells[statusCol] == null ? '' : cells[statusCol])
+                .replace(/\s+/g, ' ').trim().toUpperCase();
+            if (!name && !status) continue;
+            if (status === 'ONGOING') { skippedOngoing++; continue; }
+            if (status === 'PENDING') { skippedPending++; continue; }
+            if (status !== 'COMPLETED') { skippedBlank++; continue; }
+            if (!name) { skippedBlank++; continue; }
+            var key = squashKey(name);
+            if (seen[key]) continue;
+            seen[key] = true;
+            var capRaw = cells[capCol];
+            var cap = typeof capRaw === 'number' ? capRaw
+                : Number(String(capRaw == null ? '' : capRaw).replace(/[^0-9.\-]/g, ''));
+            if (!isFinite(cap) || cap < 0) cap = 0;
+            cap = Math.round(cap);
+            feeders.push({ name: name, capturesTillDate: cap });
+            totalTillDate += cap;
+        }
+        return { feeders: feeders, totalTillDate: totalTillDate,
+            skippedOngoing: skippedOngoing, skippedPending: skippedPending,
+            skippedBlank: skippedBlank, headerDetected: detected,
+            headerRow: headerRow + 1,
+            columns: { name: nameCol + 1, captures: capCol + 1, status: statusCol + 1 } };
+    }
+    /* Stored weekly set -> clean {feeders,fileName,uploadedAt}
+       or null when absent/cleared/empty. */
+    function normalizeWeeklyCompleted(v) {
+        if (!v || typeof v !== 'object' || !Array.isArray(v.feeders)) return null;
+        var seen = {}, feeders = [];
+        v.feeders.forEach(function (f) {
+            if (!f) return;
+            var name = String(f.name || '').replace(/\s+/g, ' ').trim();
+            if (!name || seen[squashKey(name)]) return;
+            seen[squashKey(name)] = true;
+            feeders.push({ name: name,
+                capturesTillDate: Math.max(0, Math.round(num(f.capturesTillDate))) });
+        });
+        if (!feeders.length) return null;
+        return { feeders: feeders,
+            fileName: String(v.fileName || ''),
+            uploadedAt: num(v.uploadedAt) || 0 };
+    }
+
     function feederSets(input) {
         input = input || {};
         var rawStatus = input.statusMap || {};
@@ -410,9 +566,18 @@
         var rawWorked = input.worked || {};
         var rawCounted = input.countedByFeeder || {};
         var target = input.target || 30;
+        var weekly = normalizeWeeklyCompleted(
+            Array.isArray(input.weeklyCompleted)
+                ? { feeders: input.weeklyCompleted }
+                : input.weeklyCompleted);
+        var weeklyList = weekly ? weekly.feeders : [];
+        var allocationList = Array.isArray(input.allocationFeeders)
+            ? input.allocationFeeders.filter(Boolean).map(String) : null;
         var allNames = [].concat(Object.keys(rawStatus), input.lookupNames || [],
             Object.keys(rawAssigned), Object.keys(rawWorked), Object.keys(rawCounted),
-            Array.isArray(input.selectedFeeders) ? input.selectedFeeders : []);
+            Array.isArray(input.selectedFeeders) ? input.selectedFeeders : [],
+            allocationList || [],
+            weeklyList.map(function (f) { return f.name; }));
         var canon = input.canonical || canonicaliseFeeders(input.lookupNames || [], allNames);
         var canonOf = function (f) { return canon.map[f] || f; };
         /* Merge every input onto canonical feeder names so typed
@@ -448,22 +613,53 @@
             var c = canonOf(f);
             countedByFeeder[c] = (countedByFeeder[c] || 0) + num(rawCounted[f]);
         });
+        /* Weekly completed feeders, merged onto canonical names
+           (one row even when the same feeder is also in the
+           allocation summary / manual selection). */
+        var weeklyByFeeder = {};
+        weeklyList.forEach(function (f) {
+            var c = canonOf(f.name);
+            if (!weeklyByFeeder[c]) weeklyByFeeder[c] = f.capturesTillDate;
+        });
+        var allocationFeeders = allocationList
+            ? allocationList.map(canonOf).filter(function (f) { return !!f; }) : null;
+        if (allocationFeeders) {
+            var seenAlloc = {};
+            allocationFeeders = allocationFeeders.filter(function (f) {
+                if (seenAlloc[f]) return false; seenAlloc[f] = true; return true;
+            });
+        }
         var known = {};
         Object.keys(statusMap).forEach(function (f) { if (f) known[f] = true; });
         (canon.lookupFeeders || []).forEach(function (f) { known[f] = true; });
         Object.keys(assigned).forEach(function (f) { if (f) known[f] = true; });
         Object.keys(worked).forEach(function (f) { if (f) known[f] = true; });
+        Object.keys(weeklyByFeeder).forEach(function (f) { known[f] = true; });
+        (allocationFeeders || []).forEach(function (f) { known[f] = true; });
         var knownFeeders = Object.keys(known).sort();
-        var selected;
+        var selected, selectionSource;
         if (Array.isArray(input.selectedFeeders)) {
             selected = input.selectedFeeders.map(canonOf).filter(function (f) { return !!f; });
+            selectionSource = 'manual';
+        } else if (allocationFeeders) {
+            /* v20.5 default: what the Feeder Allocation Summary
+               shows for this date, with statuses typed in Classic. */
+            selected = allocationFeeders.slice();
+            selectionSource = 'allocation';
         } else {
             selected = knownFeeders.filter(function (f) { return /ongoing/i.test(statusMap[f] || ''); });
+            selectionSource = 'ongoing';
         }
+        /* Weekly completed feeders always join the display set. */
+        Object.keys(weeklyByFeeder).forEach(function (f) {
+            if (selected.indexOf(f) === -1) selected.push(f);
+        });
         var seenSel = {};
         selected = selected.filter(function (f) { if (seenSel[f]) return false; seenSel[f] = true; return true; });
         var topFeeder = '', topSub = -1, topCap = -1;
         selected.forEach(function (f) {
+            if (weeklyByFeeder[f] !== undefined ||
+                /^complet/i.test(String(statusMap[f] || '').trim())) return;
             var w = worked[f] || {};
             var sub = w.custSubmissions != null ? (w.custSubmissions || 0) : (w.cust || 0);
             var cap = w.captures || 0;
@@ -480,12 +676,17 @@
             var custSubmissions = w.custSubmissions != null ? (w.custSubmissions || 0) : (w.cust || 0);
             var denom = countedEnumerators * target;
             var rawStatus = statusMap[f] || '';
-            var isTop = f === topFeeder;
+            var isWeekly = weeklyByFeeder[f] !== undefined;
+            var isCompleted = isWeekly || /^complet/i.test(String(rawStatus).trim());
+            var isTop = f === topFeeder && !isCompleted;
             return {
-                feeder: f, status: rawStatus,
-                category: canon.category[f] || 'asset',
+                feeder: f, status: isCompleted ? 'Completed' : rawStatus,
+                category: isWeekly ? 'enumeration' : (canon.category[f] || 'asset'),
                 aliases: (canon.aliases[f] || []).slice(),
-                displayStatus: isTop ? 'Ongoing' : (rawStatus || '—'),
+                isCompleted: isCompleted, weeklyCompleted: isWeekly,
+                capturesTillDate: isWeekly ? weeklyByFeeder[f] : null,
+                displayStatus: isCompleted ? 'Completed'
+                    : isTop ? 'Ongoing' : (rawStatus || '—'),
                 isTop: isTop,
                 enumerators: enumerators, countedEnumerators: countedEnumerators,
                 captures: captures, cust: w.cust || 0, custSubmissions: custSubmissions,
@@ -496,27 +697,43 @@
         });
         entries.sort(function (a, b) {
             if (a.isTop !== b.isTop) return a.isTop ? -1 : 1;
-            return (b.captures - a.captures) || a.feeder.localeCompare(b.feeder);
+            return (b.captures - a.captures) ||
+                ((b.capturesTillDate || 0) - (a.capturesTillDate || 0)) ||
+                a.feeder.localeCompare(b.feeder);
         });
         var assignedList = entries.filter(function (e) { return e.hasWork; });
         var submissionsList = entries.filter(function (e) { return e.hasSubmissions; });
-        var pendingList = entries.filter(function (e) { return !e.hasWork; });
+        var completedList = entries.filter(function (e) { return e.isCompleted; });
+        var pendingList = entries.filter(function (e) { return !e.isCompleted && !e.hasWork; });
         return {
             total: entries, assigned: assignedList,
-            submissions: submissionsList, pending: pendingList,
+            submissions: submissionsList, completed: completedList,
+            pending: pendingList,
             counts: { total: entries.length, assigned: assignedList.length,
-                submissions: submissionsList.length, pending: pendingList.length },
+                submissions: submissionsList.length,
+                completed: completedList.length, pending: pendingList.length },
             progressPct: entries.length ? Math.round((submissionsList.length / entries.length) * 100) : 0,
+            completedPct: entries.length ? Math.round((completedList.length / entries.length) * 100) : 0,
+            weeklyCompleted: weekly,
+            weeklyCount: Object.keys(weeklyByFeeder).length,
+            weeklyTillDate: weeklyList.reduce(function (a, f) { return a + f.capturesTillDate; }, 0),
+            allocationFeeders: allocationFeeders || [],
+            selectionSource: selectionSource,
             entries: entries, knownFeeders: knownFeeders,
             selectedFeeders: selected, topFeeder: topFeeder,
             statusByFeeder: statusMap, canonical: canon,
             feederMeta: knownFeeders.reduce(function (acc, f) {
-                acc[f] = { category: canon.category[f] || 'asset',
+                acc[f] = { category: weeklyByFeeder[f] !== undefined
+                        ? 'enumeration' : (canon.category[f] || 'asset'),
                     aliases: (canon.aliases[f] || []).slice(),
-                    status: statusMap[f] || '' };
+                    weeklyCompleted: weeklyByFeeder[f] !== undefined,
+                    capturesTillDate: weeklyByFeeder[f] !== undefined
+                        ? weeklyByFeeder[f] : null,
+                    status: weeklyByFeeder[f] !== undefined
+                        ? 'Completed' : (statusMap[f] || '') };
                 return acc;
             }, {}),
-            selectionIsDefault: !Array.isArray(input.selectedFeeders),
+            selectionIsDefault: selectionSource !== 'manual',
             submissionsBasis: 'customer-enumeration submissions'
         };
     }
@@ -573,7 +790,7 @@
                 var dtId = (p[7] !== undefined && p[7] !== null && p[7] >= 0)
                     ? String(dts[p[7]] || '').trim() : '';
                 if (!dtId) { out.skippedNoDt++; return; }
-                var m = byDt[dtId] || (byDt[dtId] = {
+                var m = byDt[normDtKey(dtId)] || (byDt[normDtKey(dtId)] = {
                     dtId: dtId, lats: [], lngs: [], feeders: {}, users: {},
                     counts: { dss: 0, ht: 0, lt: 0, cust: 0, issues: 0, total: 0 },
                     source: 'captures'
@@ -611,24 +828,27 @@
        with coordinates are eligible). */
     function mergeLookupMarkers(markers, lookupEntries, reportDtIds) {
         var have = {};
-        (markers || []).forEach(function (m) { have[String(m.dtId).toLowerCase()] = 1; });
+        (markers || []).forEach(function (m) { have[normDtKey(m.dtId)] = 1; });
         var wanted = null;
         if (reportDtIds && reportDtIds.length) {
             wanted = {};
-            reportDtIds.forEach(function (id) { wanted[String(id).toLowerCase()] = 1; });
+            reportDtIds.forEach(function (id) { wanted[normDtKey(id)] = 1; });
         }
         var added = [];
         (lookupEntries || []).forEach(function (e) {
             if (!e || !e.id) return;
-            var key = String(e.id).toLowerCase();
-            if (have[key]) return;
+            var key = normDtKey(e.id);
+            if (!key || have[key]) return;
             if (wanted && !wanted[key]) return;
             var lat = Number(e.lat), lng = Number(e.lng);
             if (!isFinite(lat) || !isFinite(lng) || !lat || !lng ||
                 Math.abs(lat) > 90 || Math.abs(lng) > 180) return;
             have[key] = 1;
+            var nm = String(e.name || e.dt_name || '').trim();
             added.push({
-                dtId: String(e.id), name: e.name || '', lat: lat, lng: lng,
+                dtId: String(e.id),
+                name: nm && nm.toLowerCase() !== String(e.id).toLowerCase() ? nm : '',
+                lat: lat, lng: lng,
                 feeder: e.feeder || '',
                 counts: { dss: 0, ht: 0, lt: 0, cust: 0, issues: 0, total: 0 },
                 users: [], source: 'lookup'
@@ -755,12 +975,12 @@
         cap = cap || 5000;
         var byId = {};
         (markers || []).forEach(function (m) {
-            if (m.dtId) byId[String(m.dtId).toLowerCase()] = m;
+            if (m.dtId) byId[normDtKey(m.dtId)] = m;
         });
         var lines = [], total = 0;
         (points || []).forEach(function (p) {
             if (!p.dtId) return;
-            var m = byId[String(p.dtId).toLowerCase()];
+            var m = byId[normDtKey(p.dtId)];
             if (!m) return;
             total++;
             if (lines.length < cap) lines.push({ from: [p.lat, p.lng], to: [m.lat, m.lng], type: p.type, dtId: p.dtId });
@@ -771,7 +991,8 @@
         var q = String(query || '').trim().toLowerCase();
         return (points || []).filter(function (p) {
             if (feeder && p.feeder !== feeder) return false;
-            if (q && (String(p.dtId) + ' ' + String(p.feeder || '') + ' ' +
+            if (q && (String(p.dtId) + ' ' + String(p.dtName || '') + ' ' +
+                String(p.feeder || '') + ' ' +
                 String(p.user || '') + ' ' + String(p.building || ''))
                 .toLowerCase().indexOf(q) === -1) return false;
             return true;
@@ -923,6 +1144,8 @@
         sumRows: sumRows, targetFigures: targetFigures,
         kpiTotals: kpiTotals, groupSummary: groupSummary,
         leaderboard: leaderboard, feederSets: feederSets, adjustCallbackAudit: adjustCallbackAudit, squashKey: squashKey,
+        parseWeeklyCompletedRows: parseWeeklyCompletedRows,
+        normalizeWeeklyCompleted: normalizeWeeklyCompleted,
         median: median, aggregateDtMarkers: aggregateDtMarkers,
         mergeLookupMarkers: mergeLookupMarkers,
         parseCoordCsv: parseCoordCsv, filterMarkers: filterMarkers,
@@ -931,6 +1154,9 @@
         filterMapPoints: filterMapPoints, concentrationBounds: concentrationBounds,
         canonicaliseFeeders: canonicaliseFeeders, feederCodeToken: feederCodeToken,
         feederCategoryLabel: feederCategoryLabel, resolveDtName: resolveDtName,
+        normDtKey: normDtKey, buildDtNameIndex: buildDtNameIndex,
+        dtNameCoverage: dtNameCoverage,
+        markerPopupHtml: markerPopupHtml, pointPopupHtml: pointPopupHtml,
         parseShareLink: parseShareLink, buildShareLink: buildShareLink,
         staticMapSvg: staticMapSvg
     };
@@ -1037,7 +1263,7 @@
         '#liveOpsRoot .lo-mapctl{display:flex;gap:8px;flex-wrap:wrap;margin-top:9px;align-items:center}',
         '#liveOpsRoot .lo-input,#liveOpsRoot select.lo-input{background:var(--lo-input);color:var(--lo-tx);border:1px solid var(--lo-line);border-radius:8px;padding:7px 9px;font-size:12px}',
         '#liveOpsRoot .lo-seg{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}',
-        '#liveOpsRoot .lo-feedcounts{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:10px}',
+        '#liveOpsRoot .lo-feedcounts{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-bottom:10px}',
         '#liveOpsRoot .lo-feedcount{background:var(--lo-panel2);border:1px solid var(--lo-line);border-radius:10px;padding:9px;cursor:pointer;text-align:left;color:var(--lo-tx);font:inherit}',
         '#liveOpsRoot .lo-feedcount.on{border-color:var(--lo-teal);box-shadow:inset 0 0 0 1px var(--lo-teal)}',
         '#liveOpsRoot .lo-feedcount b{display:block;font-size:19px;color:var(--lo-teal2)}',
@@ -1095,7 +1321,7 @@
         '.eih-ops-msg{font-size:12px;font-weight:700;margin-top:8px}',
         '@media(max-width:760px){.eih-ops-grid{grid-template-columns:1fr}}',
         '@media(max-width:1100px){#liveOpsRoot .lo-kpis{grid-template-columns:repeat(4,1fr)}#liveOpsRoot .lo-cols,#liveOpsRoot .lo-cols.equal{grid-template-columns:1fr}}',
-        '@media(max-width:640px){#liveOpsRoot .lo-kpis{grid-template-columns:repeat(2,1fr)}#liveOpsRoot .lo-wrap{padding:9px}#liveOpsRoot .lo-mapbox{height:300px}#liveOpsRoot .lo-feedcounts{grid-template-columns:repeat(2,1fr)}#liveOpsRoot .lo-audit{grid-template-columns:1fr}}'
+        '@media(max-width:640px){#liveOpsRoot .lo-kpis{grid-template-columns:repeat(2,1fr)}#liveOpsRoot .lo-wrap{padding:9px}#liveOpsRoot .lo-mapbox{height:300px}#liveOpsRoot .lo-feedcounts{grid-template-columns:repeat(3,1fr)}#liveOpsRoot .lo-audit{grid-template-columns:1fr}}'
     ].join('\n');
 
     /* ================= Renderers =================
@@ -1273,6 +1499,7 @@
             ['total', 'Total feeders', fs.counts.total],
             ['assigned', 'Assigned feeders', fs.counts.assigned],
             ['submissions', 'With submissions', fs.counts.submissions],
+            ['completed', 'Completed feeders', fs.counts.completed || 0],
             ['pending', 'Pending feeders', fs.counts.pending]
         ];
         var list = fs[set] || [];
@@ -1282,25 +1509,49 @@
             var shownStatus = e.displayStatus || e.status || '—';
             var status = '<span class="lo-pill ' + (/^complet/i.test(shownStatus) ? '' : /^suspend/i.test(shownStatus) ? 'bad' : /^pend/i.test(shownStatus) ? 'warn' : 'info') + '">' +
                 esc(shownStatus) + (e.isTop ? ' ★' : '') + '</span>';
+            var countedN = e.countedEnumerators != null
+                ? e.countedEnumerators : e.enumerators.length;
+            var capturesCell, progressCell;
+            if (e.weeklyCompleted) {
+                capturesCell = '<b>' + fmt(e.capturesTillDate) + '</b>' +
+                    '<span style="display:block;font-size:10px;color:var(--lo-mu)">consumer points till date</span>' +
+                    (e.captures
+                        ? '<span style="display:block;font-size:10px;color:var(--lo-mu)">+' +
+                          fmt(e.captures) + ' on selected date</span>' : '');
+                progressCell = '<span class="lo-muted">Completed — ' +
+                    fmt(e.capturesTillDate) + ' consumer points till date (weekly report)</span>';
+            } else {
+                capturesCell = '<b>' + fmt(e.captures) + '</b>';
+                progressCell = countedN > 0
+                    ? '<div class="lo-bar"><i style="width:' + e.progressPct + '%"></i></div>' +
+                      '<span class="lo-muted">' + e.progressPct +
+                      '% of counted enumerator target (' + countedN + ' counted)</span>'
+                    : '<span class="lo-muted">—</span>';
+            }
             var main = '<tr class="lo-feederrow" onclick="loToggleFeeder(\'' + esc(e.feeder).replace(/'/g, "\\'") + '\')" title="Inspect feeder">' +
                 '<td>' + feederLabel(e.feeder, model, e.category) +
                 ((e.aliases && e.aliases.length)
                     ? '<span style="display:block;font-size:10px;color:var(--lo-mu)">also typed as ' +
                       e.aliases.map(esc).join(', ') + '</span>' : '') + '</td>' +
                 '<td class="lo-num">' + e.enumerators.length + '</td>' +
-                '<td class="lo-num"><b>' + fmt(e.captures) + '</b></td>' +
-                '<td><div class="lo-bar"><i style="width:' + e.progressPct + '%"></i></div>' +
-                 '<span class="lo-muted">' + e.progressPct + '% of counted enumerator target (' + (e.countedEnumerators != null ? e.countedEnumerators : e.enumerators.length) + ' counted)</span></td>' +
+                '<td class="lo-num">' + capturesCell + '</td>' +
+                '<td>' + progressCell + '</td>' +
                 '<td>' + status + '</td></tr>';
             if (!open) return main;
             var dts = (model.markers || []).filter(function (m) { return m.feeder === e.feeder; });
-            var detail = '<tr><td colspan="5" style="background:var(--lo-panel2)">' +
+            var detail = '<tr><td colspan="5" style="background:var(--lo-panel2);word-break:break-word;white-space:normal">' +
                 '<b>' + esc(e.feeder) + '</b> <span class="lo-muted">' + feederCategoryLabel(e.category) + '</span>' +
                 ((e.aliases && e.aliases.length)
                     ? ' <span class="lo-muted">· also typed as ' + e.aliases.map(esc).join(', ') + '</span>' : '') +
-                ' · ' + fmt(e.captures) + ' captures' +
+                ' · ' + fmt(e.captures) + ' captures on the selected date' +
                 ' (DT/DSS ' + e.dss + ' · HT ' + e.ht + ' · Customers ' + e.cust +
                 ' · LT ' + e.lt + ' · Issues ' + e.issues + ')' +
+                (e.weeklyCompleted
+                    ? ' · <b>' + fmt(e.capturesTillDate) +
+                      ' consumer points till date</b> (weekly report' +
+                      (fs.weeklyCompleted && fs.weeklyCompleted.fileName
+                          ? ': ' + esc(fs.weeklyCompleted.fileName) : '') + ')'
+                    : '') +
                 '<div style="margin-top:6px"><span class="lo-muted">Enumerators (' + e.enumerators.length + '):</span> ' +
                 (e.enumerators.length ? e.enumerators.map(esc).join(', ') : 'none assigned') + '</div>' +
                 (dts.length
@@ -1318,18 +1569,31 @@
                 return '<button type="button" class="lo-feedcount' + (set === c[0] ? ' on' : '') +
                     '" onclick="loSetFeederSet(\'' + c[0] + '\')"><b>' + c[2] + '</b><span>' + c[1] + '</span></button>';
             }).join('') + '</div>' +
-            '<div class="lo-muted" style="margin-bottom:8px">Mapping progress: <b>' + fs.progressPct + '%</b> of selected display feeders have ' +
-            esc(fs.submissionsBasis) + ' on the selected date. Click a feeder to inspect its enumerators, captures and DTs.</div>' +
+            '<div class="lo-muted" style="margin-bottom:8px">Mapping progress: <b>' +
+            (fs.completedPct || 0) + '%</b> of display feeders are Completed (' +
+            (fs.counts.completed || 0) + ' of ' + fs.counts.total + ') · <b>' +
+            fs.progressPct + '%</b> have ' + esc(fs.submissionsBasis) +
+            ' on the selected date. Click a feeder to inspect its enumerators, captures and DTs.</div>' +
             '<div class="lo-tablewrap"><table><thead><tr><th>Feeder</th><th class="lo-num">Enumerators</th>' +
             '<th class="lo-num">Captures</th><th>Progress</th><th>Status</th></tr></thead><tbody>' +
             (rowsHtml || '<tr><td colspan="5" class="lo-muted" style="text-align:center;padding:14px">No feeders in this set for this report.</td></tr>') +
             '</tbody></table></div>' +
             showAllButton('feeders', list.length, state) +
-            '<div class="lo-muted" style="margin-top:8px">Total = feeders selected for display in Classic' +
-            (fs.selectionIsDefault ? ' (no selection saved yet, so Ongoing feeders are pre-selected)' : '') +
-            '. Assigned = selected feeders where work was captured on the selected date. ' +
-            'With submissions = selected feeders with customer-enumeration submissions that date. ' +
-            'Pending = selected feeders with no work captured that date. The feeder with the most submissions shows Ongoing with progress against counted enumerators × daily target.</div></div>';
+            '<div class="lo-muted" style="margin-top:8px">Total = display feeders' +
+            (fs.selectionSource === 'manual'
+                ? ' (your saved selection in Classic)'
+                : fs.selectionSource === 'allocation'
+                    ? ' (Feeder Allocation Summary for this date — no manual selection saved)'
+                    : ' (no selection saved yet, so Ongoing feeders are pre-selected)') +
+            (fs.weeklyCount
+                ? ', plus ' + fs.weeklyCount + ' completed feeder(s) from the weekly report (' +
+                  fmt(fs.weeklyTillDate) + ' consumer points till date)'
+                : '') +
+            '. Assigned = display feeders where work was captured on the selected date. ' +
+            'With submissions = display feeders with customer-enumeration submissions that date. ' +
+            'Completed = display feeders with Completed status (typed in Classic or from the weekly report). ' +
+            'Pending = display feeders not completed and with no work captured that date. ' +
+            'The feeder with the most submissions shows Ongoing with progress against counted enumerators × daily target.</div></div>';
     }
 
     function renderLeaderboard(model, state) {
@@ -1623,10 +1887,11 @@
     };
     /* v20.2 operational settings (RTDB settings/* + mirrors) */
     var loOpsSettings = { displayFeeders: null, perfExclusions: [],
-        callbackExemptZero: false, showCallbackAudit: true };
+        callbackExemptZero: false, showCallbackAudit: true,
+        weeklyCompletedFeeders: null };
     var loPanel = { open: false, feederSearch: '', peopleSearch: '',
         pendingFeeders: null, pendingPeople: null, msg: '', saving: false,
-        bulkTicked: {} };
+        bulkTicked: {}, weeklyPreview: null };
     var loViewOn = false;
     var loModel = null;
     var loSignature = '';
@@ -1636,6 +1901,13 @@
     var loSpoolLoading = {};
     var loMap = null, loTileLayers = {}, loMarkerLayer = null, loMarkerByDt = {};
     var loMapView = null;      /* {lat,lng,zoom} preserved across renders */
+    /* v20.4: Field Manager DT name library (Firestore `dts`),
+       loaded when signed in as staff; entries {id,name,feeder,
+       lat,lng}. Names also cached on this device (same treatment
+       as the legacy eih_dtLookup copy) so a signed-out revisit on
+       the same device still names DTs. */
+    var loFmDtEntries = [], loFmDtLoading = false, loFmDtLoaded = false;
+    var loDtNameIndexCache = null;
 
     function loEl(id) { return document.getElementById(id); }
     function loIsAdmin() {
@@ -1651,8 +1923,94 @@
         } catch (e) { return null; }
     }
 
+    /* ---- DT name sources (v20.4) ----
+       Merged, in priority order: Field Manager saved lookup
+       (Firestore `dts`, staff sign-in), legacy DT lookup library
+       (global dtLookup, then the device copy eih_dtLookup),
+       device-cached Field Manager names, saved-dashboard
+       snapshot names. Any source may be absent; resolution
+       degrades honestly to the DT ID. */
+    function loLocalDtLookup() {
+        try {
+            var o = JSON.parse(localStorage.getItem('eih_dtLookup') || '{}');
+            return o && typeof o === 'object' ? o : null;
+        } catch (e) { return null; }
+    }
+    function loCachedFmNames() {
+        try {
+            var o = JSON.parse(localStorage.getItem('eih_fmDtNames') || '{}');
+            return o && typeof o === 'object' ? o : null;
+        } catch (e) { return null; }
+    }
+    function loDtNameIndex(snapshotNames) {
+        var legacy = null;
+        try { legacy = (typeof dtLookup !== 'undefined' && dtLookup) || null; } catch (e) {}
+        if (!snapshotNames) {
+            try {
+                snapshotNames = (typeof reportResults !== 'undefined' && reportResults &&
+                    reportResults.ccDt && reportResults.ccDt.names) || null;
+            } catch (e) {}
+        }
+        return buildDtNameIndex(loFmDtEntries, legacy, loLocalDtLookup(),
+            loCachedFmNames(), snapshotNames);
+    }
+    /* For the legacy page's ccDtName(): names the Command Centre
+       snapshot should carry into saved dashboards, so public /
+       share-link visitors see them too after a save. */
+    global.eihDtNameExtra = function (id) {
+        try {
+            if (!loDtNameIndexCache) loDtNameIndexCache = loDtNameIndex(null);
+            return loDtNameIndexCache[normDtKey(id)] || '';
+        } catch (e) { return ''; }
+    };
+    function loLoadFmDtNames() {
+        if (LO_EXPORT_MODE || loFmDtLoading || loFmDtLoaded) return;
+        try {
+            if (typeof firebase === 'undefined' || !firebase.firestore ||
+                !firebase.auth || !firebase.auth().currentUser) return;
+            loFmDtLoading = true;
+            var db = firebase.firestore();
+            Promise.all([
+                db.collection('dts').get(),
+                db.collection('feeders').get().catch(function () { return null; })
+            ]).then(function (res) {
+                var feederName = {};
+                if (res[1]) res[1].forEach(function (doc) {
+                    var d = doc.data() || {};
+                    if (d.feeder_id) feederName[String(d.feeder_id)] = d.feeder_name || '';
+                });
+                var entries = [], names = {};
+                res[0].forEach(function (doc) {
+                    var d = doc.data() || {};
+                    var id = d.dt_id || doc.id;
+                    if (!id) return;
+                    entries.push({ id: String(id), name: d.dt_name || '',
+                        feeder: feederName[String(d.feeder_id || '')] || '',
+                        lat: d.lat, lng: d.lng });
+                    if (d.dt_name) names[normDtKey(id)] = d.dt_name;
+                });
+                loFmDtEntries = entries;
+                loFmDtLoaded = true;
+                loFmDtLoading = false;
+                loDtNameIndexCache = null;
+                try { localStorage.setItem('eih_fmDtNames', JSON.stringify(names)); } catch (e) {}
+                /* Names may have arrived after the map/model was
+                   built — re-resolve and re-render (v20.4). */
+                loSignature = '';
+                if (loViewOn) loRender(true);
+            }).catch(function (err) {
+                /* Not staff / rules deny / offline: keep other
+                   sources, never block the dashboard. */
+                loFmDtLoading = false;
+                try { console.error('Field Manager DT names load', err); } catch (e) {}
+            });
+        } catch (e) { loFmDtLoading = false; }
+    }
+
     function loNormalizeList(v) {
         if (!v) return null;
+        if (typeof v === 'object' && !Array.isArray(v) &&
+            v.source === 'allocation') return null;
         if (Array.isArray(v)) return v.filter(Boolean).map(String);
         if (typeof v === 'object') {
             if (Array.isArray(v.feeders)) return v.feeders.filter(Boolean).map(String);
@@ -1673,13 +2031,17 @@
             perfExclusions: loOpsSettings.perfExclusions.slice(),
             callbackExemptZero: !!loOpsSettings.callbackExemptZero,
             showCallbackAudit: loOpsSettings.showCallbackAudit !== false,
+            weeklyCompletedFeeders: loOpsSettings.weeklyCompletedFeeders
+                ? JSON.parse(JSON.stringify(loOpsSettings.weeklyCompletedFeeders))
+                : null,
             supervisorKeys: loSupervisorKeys()
         };
     }
     function loAdoptOpsSetting(key, value) {
         loOpsSettings[key] = value;
         var mirrorKey = { displayFeeders: 'eih.displayFeeders', perfExclusions: 'eih.perfExclusions',
-            callbackExemptZero: 'eih.callbackExemptZero', showCallbackAudit: 'eih.showCallbackAudit' }[key];
+            callbackExemptZero: 'eih.callbackExemptZero', showCallbackAudit: 'eih.showCallbackAudit',
+            weeklyCompletedFeeders: 'eih.weeklyCompletedFeeders' }[key];
         if (mirrorKey) loStore(mirrorKey, JSON.stringify(value));
         loSignature = '';
     }
@@ -1693,6 +2055,9 @@
             if (cz) loOpsSettings.callbackExemptZero = JSON.parse(cz) === true;
             var sc = loStore('eih.showCallbackAudit');
             if (sc) loOpsSettings.showCallbackAudit = JSON.parse(sc) !== false;
+            var wk = loStore('eih.weeklyCompletedFeeders');
+            if (wk) loOpsSettings.weeklyCompletedFeeders =
+                normalizeWeeklyCompleted(JSON.parse(wk));
         } catch (e) {}
     }
     function loRefreshOpsSettings() {
@@ -1705,6 +2070,12 @@
                 var changed = false;
                 if (v.displayFeeders !== undefined && v.displayFeeders !== null) {
                     loAdoptOpsSetting('displayFeeders', loNormalizeList(v.displayFeeders)); changed = true;
+                }
+                if (v.weeklyCompletedFeeders !== undefined &&
+                    v.weeklyCompletedFeeders !== null) {
+                    loAdoptOpsSetting('weeklyCompletedFeeders',
+                        normalizeWeeklyCompleted(v.weeklyCompletedFeeders));
+                    changed = true;
                 }
                 if (v.perfExclusions !== undefined && v.perfExclusions !== null) {
                     loAdoptOpsSetting('perfExclusions', loNormalizeList(v.perfExclusions) || []); changed = true;
@@ -1746,8 +2117,12 @@
             return Promise.resolve(false);
         }
         loPanel.saving = true;
-        var storedValue = key === 'displayFeeders' ? { feeders: value } :
-            key === 'perfExclusions' ? { usernames: value } : value;
+        var storedValue = key === 'displayFeeders'
+                ? (Array.isArray(value) ? { feeders: value } : { source: 'allocation' })
+            : key === 'perfExclusions' ? { usernames: value }
+            : key === 'weeklyCompletedFeeders'
+                ? (value || { feeders: [], fileName: '', uploadedAt: Date.now(), cleared: true })
+            : value;
         return database.ref('settings/' + key).set(storedValue).then(function () {
             loPanel.saving = false;
             loAdoptOpsSetting(key, value);
@@ -1891,10 +2266,8 @@
             loRenderClassicPanel(); return;
         }
         var info = loPanelFeederInfo();
-        var current = loPanel.pendingFeeders || (loOpsSettings.displayFeeders || []).slice();
-        if (!loPanel.pendingFeeders && !loOpsSettings.displayFeeders) {
-            current = info.names.filter(function (f) { return /ongoing/i.test(info.statusByFeeder[f] || ''); });
-        }
+        var current = loPanel.pendingFeeders ||
+            (loOpsSettings.displayFeeders || loPanelDefaultFeeders(info)).slice();
         current = current.map(function (f) { return info.canon.map[f] || f; });
         ticked.forEach(function (f) {
             if (on) { if (current.indexOf(f) === -1) current.push(f); }
@@ -2025,9 +2398,11 @@
         var spool = loSpoolCache[s] || null;
         var rawMarkers = spool ? spool.markers.slice() : [];
         var rawPoints = spool ? (spool.mapPoints || []) : [];
+        var weeklySet = loOpsSettings.weeklyCompletedFeeders;
         var canonNames = [].concat(Object.keys(statusMap), lookupNames,
             Object.keys(assigned), Object.keys(worked),
-            Array.isArray(loOpsSettings.displayFeeders) ? loOpsSettings.displayFeeders : []);
+            Array.isArray(loOpsSettings.displayFeeders) ? loOpsSettings.displayFeeders : [],
+            weeklySet ? weeklySet.feeders.map(function (f) { return f.name; }) : []);
         collected.active.concat(collected.nysc).forEach(function (r) {
             if (r.feederAssigned) canonNames.push(r.feederAssigned);
             if (r.feederWorked) canonNames.push(r.feederWorked);
@@ -2047,16 +2422,23 @@
             statusMap: statusMap, lookupNames: lookupNames,
             assigned: assigned, worked: worked, target: daily * days,
             selectedFeeders: loOpsSettings.displayFeeders,
+            /* v20.5 default: the Feeder Allocation Summary feeders
+               for this date (present staff with work, same feeder
+               resolution as Classic's summary table). */
+            allocationFeeders: Object.keys(worked),
+            weeklyCompleted: weeklySet,
             countedByFeeder: countedByFeeder, canonical: canon
         });
-        /* DT full names resolved at model-build time from the DT
-           lookup library, so a lookup that finishes loading
-           after the spool still names the markers. */
-        var dtLookupObj = null, dtSnapshotNames = null;
-        try { dtLookupObj = (typeof dtLookup !== 'undefined' && dtLookup) || null; } catch (err) {}
+        /* DT full names resolved at model-build time from every
+           name library (v20.4: Field Manager Firestore `dts`,
+           legacy DT lookup, device copies, saved snapshot), so a
+           library that finishes loading after the spool still
+           names the markers and points. */
+        var dtSnapshotNames = null;
         try { dtSnapshotNames = (report.ccDt && report.ccDt.names) || null; } catch (err) {}
+        var dtNameIndex = loDtNameIndex(dtSnapshotNames);
         var dtNameOf = function (id, existing) {
-            var resolved = resolveDtName(id, dtLookupObj, dtSnapshotNames);
+            var resolved = dtNameIndex[normDtKey(id)] || '';
             if (resolved) return resolved;
             return existing && String(existing).toLowerCase() !== String(id || '').toLowerCase()
                 ? existing : '';
@@ -2091,6 +2473,14 @@
                 ' · lines to DT: ' + fmt(lineInfo.lines.length) + (lineInfo.capped ? ' of ' + fmt(lineInfo.total) + ' (capped)' : '') +
                 (spool.noDtPoints ? ' · ' + fmt(spool.noDtPoints) + ' points have no DT ID (plotted, no line)' : '') +
                 (spool.hasIssuesCategory === false ? ' · issue-log points are not in older saved spools; they appear after this date is generated/saved again' : '');
+            var nameCov = dtNameCoverage(markers);
+            if (nameCov.total) {
+                mapNote += ' · DT names: ' + nameCov.named + ' of ' + nameCov.total +
+                    ' DTs named from lookup' +
+                    (nameCov.named === 0
+                        ? ' — names not found in lookup; check the DT lookup upload / Field Manager DT names'
+                        : '');
+            }
         }
         if (loState.csvMarkers.length) {
             mapNote += (mapNote ? ' · ' : '') + loState.csvMarkers.length + ' CSV-imported DT points';
@@ -2108,6 +2498,7 @@
             audit: audit,
             unauth: { violations: violations },
             markers: markers, mapPoints: mapPoints,
+            dtNameCoverage: dtNameCoverage(markers),
             mapCounts: { dt: markers.length, points: pointCounts, lines: lineInfo.lines.length },
             mapNote: mapNote,
             callbackExemptZero: !!loOpsSettings.callbackExemptZero,
@@ -2121,6 +2512,8 @@
         return [model.dateKey, model.endDateKey, k.captures, k.staff,
             model.nyscEnabled ? 1 : 0, loIsAdmin() ? 1 : 0,
             model.feeders.counts.total, model.feeders.counts.submissions,
+            model.feeders.counts.completed || 0, model.feeders.counts.pending,
+            model.feeders.selectionSource || '',
             (model.markers || []).length,
             model.audit ? model.audit.flagged.length : -1,
             model.unauth ? model.unauth.violations.length : -1,
@@ -2130,6 +2523,7 @@
             (model.mapPoints || []).length,
             JSON.stringify(loState.mapLayers || {}),
             (model.markers || []).map(function (m) { return m.name || ''; }).join(','),
+            (model.mapPoints || []).map(function (p) { return p.dtName || ''; }).join(','),
             loState.mapExpanded ? 1 : 0].join('|');
     }
 
@@ -2260,10 +2654,20 @@
         });
     }
     function loLookupEntries() {
-        var out = [];
+        var out = [], seen = {};
+        /* Field Manager DTs first (their names are the library
+           Immanuel maintains), then the legacy DT lookup. */
+        loFmDtEntries.forEach(function (e) {
+            var k = normDtKey(e.id);
+            if (k && !seen[k]) { seen[k] = 1; out.push(e); }
+        });
         try {
             if (typeof dtLookup !== 'undefined' && dtLookup) {
-                Object.keys(dtLookup).forEach(function (k) { out.push(dtLookup[k]); });
+                Object.keys(dtLookup).forEach(function (k) {
+                    var e = dtLookup[k];
+                    var nk = normDtKey(e && e.id ? e.id : k);
+                    if (nk && !seen[nk]) { seen[nk] = 1; out.push(e); }
+                });
             }
         } catch (e) {}
         return out;
@@ -2276,16 +2680,9 @@
         } catch (e) { return []; }
     }
     function loSetSpool(dateKey, payload, sourceLabel) {
+        var nameIndex = loDtNameIndex(null);
         var agg = aggregateDtMarkers(payload, {
-            nameOf: function (id) {
-                var lookup = null, names = null;
-                try { lookup = (typeof dtLookup !== 'undefined' && dtLookup) || null; } catch (e) {}
-                try {
-                    names = (typeof reportResults !== 'undefined' && reportResults &&
-                        reportResults.ccDt && reportResults.ccDt.names) || null;
-                } catch (e) {}
-                return resolveDtName(id, lookup, names);
-            }
+            nameOf: function (id) { return nameIndex[normDtKey(id)] || ''; }
         });
         var markers = mergeLookupMarkers(agg.markers, loLookupEntries(), loReportDtIds());
         var lookupCount = markers.length - agg.markers.length;
@@ -2368,20 +2765,7 @@
                 { subdomains: 'abcd', maxZoom: 19, maxNativeZoom: 19, attribution: 'Labels © CARTO' })
         ]);
     }
-    function loMarkerPopup(m) {
-        var src = m.source === 'lookup' ? 'DT lookup coordinates'
-            : m.source === 'csv' ? 'CSV import (fallback)' : 'saved capture coordinates';
-        return '<div style="font:13px/1.45 sans-serif;min-width:180px">' +
-            '<b>' + esc(m.name || m.dtId || 'DT point') + '</b>' +
-            (m.name && m.dtId ? '<br>DT ID: ' + esc(m.dtId) : '') +
-            (m.feeder ? '<br>Feeder: ' + esc(m.feeder) : '') +
-            (m.counts && m.counts.total
-                ? '<br>Captures: <b>' + m.counts.total + '</b> (DT/DSS ' + m.counts.dss +
-                  ' · HT ' + m.counts.ht + ' · LT ' + m.counts.lt + ' · Customers ' + m.counts.cust + ')'
-                : '') +
-            (m.users && m.users.length ? '<br>Enumerators: ' + m.users.map(esc).join(', ') : '') +
-            '<br><span style="color:#64748b">Source: ' + src + '</span></div>';
-    }
+    function loMarkerPopup(m) { return markerPopupHtml(m); }
     var loMapFitKey = '';
     function loMapScopeKey() {
         if (!loModel) return '';
@@ -2391,15 +2775,7 @@
             JSON.stringify(loState.mapLayers || {}),
             (loModel.markers || []).length, (loModel.mapPoints || []).length].join('|');
     }
-    function loPointPopup(pt) {
-        var names = { cust: 'Customer enumeration point', lt: 'LT pole point', ht: 'HT pole point', issues: 'Issue log point' };
-        return '<div style="font:13px/1.45 sans-serif;min-width:170px"><b>' + esc(names[pt.type] || 'Capture point') + '</b>' +
-            (pt.dtName ? '<br>DT: <b>' + esc(pt.dtName) + '</b>' : '') +
-            (pt.dtId ? '<br>DT ID: ' + esc(pt.dtId) : '<br>No DT ID recorded (no line)') +
-            (pt.feeder ? '<br>Feeder: ' + esc(pt.feeder) : '') +
-            (pt.user ? '<br>Enumerator: ' + esc(pt.user) : '') +
-            (pt.building ? '<br>Building: ' + esc(pt.building) : '') + '</div>';
-    }
+    function loPointPopup(pt) { return pointPopupHtml(pt); }
     function loDtIcon() {
         return L.divIcon({
             className: '', iconSize: [24, 24], iconAnchor: [12, 12],
@@ -2444,7 +2820,7 @@
             var marker = L.marker([m.lat, m.lng], { icon: loDtIcon(), title: m.name || m.dtId || 'DT' })
                 .bindPopup(loMarkerPopup(m));
             marker.addTo(loMarkerLayer);
-            if (m.dtId) loMarkerByDt[String(m.dtId).toLowerCase()] = marker;
+            if (m.dtId) loMarkerByDt[normDtKey(m.dtId)] = marker;
             bounds.push([m.lat, m.lng]);
         });
         if (!loMap.hasLayer(loMarkerLayer)) loMarkerLayer.addTo(loMap);
@@ -2612,7 +2988,7 @@
         loState.feederFilter = ''; loState.dtSearch = '';
         loSignature = '';
         loRender(true);
-        var marker = loMarkerByDt[String(dtId).toLowerCase()];
+        var marker = loMarkerByDt[normDtKey(dtId)];
         if (marker && loMap) {
             loMap.setView(marker.getLatLng(), Math.min(19, Math.max(loMap.getZoom(), 17)));
             marker.openPopup();
@@ -2765,6 +3141,11 @@
             });
         }
         (loOpsSettings.displayFeeders || []).forEach(function (f) { raw[f] = true; });
+        var weeklySet = loOpsSettings.weeklyCompletedFeeders;
+        if (weeklySet) weeklySet.feeders.forEach(function (f) { raw[f.name] = true; });
+        if (loModel && loModel.feeders) {
+            (loModel.feeders.allocationFeeders || []).forEach(function (f) { raw[f] = true; });
+        }
         var canon = canonicaliseFeeders(lookupNames, Object.keys(raw));
         var names = [];
         Object.keys(canon.map).forEach(function (f) {
@@ -2778,7 +3159,29 @@
             if (f === c) statusByFeeder[c] = statusMap[f];
             else if (!statusByFeeder[c]) statusByFeeder[c] = statusMap[f];
         });
-        return { names: names, canon: canon, statusByFeeder: statusByFeeder };
+        var weeklyByFeeder = {};
+        if (weeklySet) weeklySet.feeders.forEach(function (f) {
+            var c = canon.map[f.name] || f.name;
+            if (weeklyByFeeder[c] === undefined) weeklyByFeeder[c] = f.capturesTillDate;
+            statusByFeeder[c] = 'Completed';
+        });
+        var allocationFeeders = (loModel && loModel.feeders &&
+            loModel.feeders.allocationFeeders) || [];
+        return { names: names, canon: canon, statusByFeeder: statusByFeeder,
+            weeklyByFeeder: weeklyByFeeder,
+            allocationFeeders: allocationFeeders.slice() };
+    }
+    /* Default display set when no manual selection is saved:
+       the Feeder Allocation Summary feeders for the viewed date
+       (v20.5); Ongoing-status feeders only before any report. */
+    function loPanelDefaultFeeders(info) {
+        if (info.allocationFeeders && info.allocationFeeders.length) {
+            return info.allocationFeeders.slice();
+        }
+        if (loModel && loModel.feeders) return [];
+        return info.names.filter(function (f) {
+            return /ongoing/i.test(info.statusByFeeder[f] || '');
+        });
     }
     function loKnownFeedersForPanel() {
         return loPanelFeederInfo().names;
@@ -2820,10 +3223,25 @@
         var known = info.names;
         var statusMap = info.statusByFeeder;
         var selected = (loPanel.pendingFeeders || loOpsSettings.displayFeeders ||
-            known.filter(function (f) { return /ongoing/i.test(statusMap[f] || ''); }))
+            loPanelDefaultFeeders(info))
             .map(function (f) { return info.canon.map[f] || f; });
         var selectedSet = {};
         selected.forEach(function (f) { selectedSet[f] = true; });
+        /* Weekly completed feeders always display while the
+           import is active, whatever the manual ticks say. */
+        Object.keys(info.weeklyByFeeder).forEach(function (f) {
+            selectedSet[f] = true;
+            if (selected.indexOf(f) === -1) selected.push(f);
+        });
+        var weeklySet = loOpsSettings.weeklyCompletedFeeders;
+        var weeklyTotal = weeklySet
+            ? weeklySet.feeders.reduce(function (a, f) { return a + f.capturesTillDate; }, 0)
+            : 0;
+        var sourceText = loOpsSettings.displayFeeders
+            ? 'Your saved manual selection is in use' +
+              (weeklySet ? ', plus the weekly-report completed feeders below.' : '.')
+            : 'No manual selection saved — the ⚡ Feeder Allocation Summary feeders for this date display by default' +
+              (weeklySet ? ', plus the weekly-report completed feeders below.' : '.');
         var statusValues = ['Ongoing', 'Completed', 'Pending', 'Suspended'];
         Object.values(statusMap).forEach(function (v) {
             if (v && statusValues.indexOf(v) === -1) statusValues.push(v);
@@ -2837,7 +3255,9 @@
                     esc(v || '— no status —') + '</option>';
             }).join('') + '<option value="__custom">Custom status…</option>';
             var aliases = info.canon.aliases[f] || [];
-            var category = info.canon.category[f] || 'asset';
+            var isWeekly = info.weeklyByFeeder[f] !== undefined;
+            var category = isWeekly ? 'enumeration'
+                : (info.canon.category[f] || 'asset');
             var fSearch = (f + ' ' + shortFeeder(f) + ' ' + aliases.join(' ') + ' ' +
                 feederCategoryLabel(category)).toLowerCase();
             return '<div class="eih-ops-row" data-search="' + esc(fSearch) + '"' +
@@ -2852,6 +3272,9 @@
                 ' <span style="color:#64748b">' + feederCategoryLabel(category) + '</span>' +
                 (aliases.length ? '<span style="display:block;font-size:10px;color:#94a3b8">also typed as ' +
                     aliases.map(esc).join(', ') + '</span>' : '') +
+                (isWeekly ? '<span style="display:block;font-size:10px;color:#0f766e;font-weight:700">' +
+                    'weekly report: Completed · ' + fmt(info.weeklyByFeeder[f]) +
+                    ' consumer points till date</span>' : '') +
                 '</span></label>' +
                 '<select data-feeder-status="' + esc(f) + '" onchange="loPanelFeederStatus(this)" ' +
                 (loPanel.saving ? 'disabled' : '') + ' title="Feeder status (saved immediately)">' + opts + '</select></div>';
@@ -2884,6 +3307,59 @@
             '<button type="button" onclick="loPanelBulkDisplay(false)" style="border-radius:8px;padding:8px 10px">Hide ticked</button>' +
             '</div><div class="eih-ops-note">Bulk status saves immediately for every ticked feeder. ' +
             'Display ticked / Hide ticked change the display ticks — press "Save feeder selection" to save them.</div></div>';
+        var weeklyBlock = '<div style="border:1px solid #99f6e4;border-radius:10px;padding:8px;margin:8px 0;background:#f0fdfa">' +
+            '<div style="font-weight:800;font-size:12px;margin-bottom:4px">📋 Weekly report — completed feeders</div>' +
+            '<div class="eih-ops-note">Upload the weekly Feederwise sheet (.xlsx or .csv). ' +
+            'Only rows whose Consumer/Customer Enumeration Completion Status is COMPLETED are imported, ' +
+            'with Total Consumer Points Captured till date; ONGOING/PENDING rows are skipped. ' +
+            'Imported feeders join the display feeders as Completed (enumerators 0) until you clear or replace the import.</div>' +
+            (weeklySet
+                ? '<div style="font-size:12px;margin:6px 0"><b>' + weeklySet.feeders.length +
+                  ' completed feeder(s)</b> imported · ' + fmt(weeklyTotal) +
+                  ' consumer points till date' +
+                  (weeklySet.fileName ? ' · from ' + esc(weeklySet.fileName) : '') +
+                  (weeklySet.uploadedAt
+                      ? ' · ' + esc(new Date(weeklySet.uploadedAt).toLocaleString('en-GB')) : '') +
+                  '</div>'
+                : '<div style="font-size:12px;margin:6px 0;color:#64748b">No weekly import active.</div>') +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
+            '<label style="border:1px solid #0f766e;color:#0f766e;border-radius:8px;padding:7px 10px;font-weight:800;cursor:pointer;background:#fff">' +
+            'Upload weekly sheet<input type="file" id="loWeeklyFile" accept=".xlsx,.xls,.csv" ' +
+            'style="display:none" onchange="loWeeklyFile(this)"></label>' +
+            (weeklySet
+                ? '<button type="button" onclick="loWeeklyClear()" ' +
+                  (loPanel.saving ? 'disabled' : '') +
+                  ' style="border-radius:8px;padding:8px 10px">Clear import</button>'
+                : '') +
+            '</div>';
+        if (loPanel.weeklyPreview) {
+            var pv = loPanel.weeklyPreview;
+            weeklyBlock += '<div style="border:1px dashed #0f766e;border-radius:8px;padding:8px;margin-top:8px;background:#fff">' +
+                '<div style="font-weight:800;font-size:12px">Preview — ' + esc(pv.fileName) + '</div>' +
+                '<div style="font-size:12px;margin:4px 0"><b>' + pv.result.feeders.length +
+                ' completed feeder(s)</b>, ' + fmt(pv.result.totalTillDate) +
+                ' consumer points till date. Skipped: ' + pv.result.skippedOngoing +
+                ' ONGOING, ' + pv.result.skippedPending + ' PENDING' +
+                (pv.result.skippedBlank ? ', ' + pv.result.skippedBlank + ' blank/other' : '') +
+                ' row(s) — only COMPLETED rows import.' +
+                (pv.result.headerDetected
+                    ? ' Columns detected from the header row.'
+                    : ' Header names not found, so columns F / U / V were used.') +
+                '</div>' +
+                '<div style="max-height:150px;overflow:auto;font-size:11px;color:#334155">' +
+                pv.result.feeders.map(function (f) {
+                    return '<div>⚡ ' + esc(shortFeeder(f.name)) +
+                        ' <span style="color:#64748b">(enumeration)</span> — ' +
+                        fmt(f.capturesTillDate) + ' till date</div>';
+                }).join('') + '</div>' +
+                '<div style="display:flex;gap:6px;margin-top:8px">' +
+                '<button type="button" onclick="loWeeklyApply()" ' +
+                (loPanel.saving || !pv.result.feeders.length ? 'disabled' : '') +
+                ' style="background:#0f766e;color:#fff;border:0;border-radius:8px;padding:8px 12px;font-weight:800">Apply import</button>' +
+                '<button type="button" onclick="loWeeklyCancel()" style="border-radius:8px;padding:8px 10px">Cancel</button>' +
+                '</div></div>';
+        }
+        weeklyBlock += '</div>';
         var people = loPeopleForPanel();
         var excluded = loPanel.pendingPeople || loOpsSettings.perfExclusions;
         var excludedSet = {};
@@ -2907,8 +3383,7 @@
             (loPanel.open ? 'open' : '') + ' ontoggle="loPanel.open=this.open">' +
             '<summary>⚙️ Live Operations settings — feeders to display &amp; performance exclusions (admin)</summary>' +
             '<div class="eih-ops-note">Choose which feeders display in the Live Operations Room. ' +
-            (loOpsSettings.displayFeeders ? 'Your saved selection is in use.' :
-                'No selection saved yet — feeders with Ongoing status are pre-selected.') +
+            esc(sourceText) + ' ' +
             'Feeders in your feeder lookup are customer-enumeration feeders; the rest are Asset. ' +
             'Typed variants that clearly match a lookup feeder are merged into it (shown as "also typed as …") so nothing counts twice. ' +
             'Status changes save immediately and show in Classic, Command Centre and Live Ops. ' +
@@ -2916,11 +3391,14 @@
             '<div class="eih-ops-grid"><div><h4 style="margin:4px 0">Feeders to display in Live Operations Room (' +
             selected.length + ' selected)</h4>' +
             '<input class="eih-ops-search" placeholder="🔍 Search feeders…" value="' + esc(loPanel.feederSearch) +
-            '" oninput="loPanelSearch(\'feeder\',this)">' + bulkBar +
+            '" oninput="loPanelSearch(\'feeder\',this)">' + weeklyBlock + bulkBar +
             '<div class="eih-ops-list">' + (feederRows || '<div class="eih-ops-note">No feeders match.</div>') + '</div>' +
             '<div style="display:flex;gap:7px;flex-wrap:wrap;margin-top:8px">' +
             '<button type="button" class="lo-btn" style="background:#0f766e;color:#fff;border:0;border-radius:8px;padding:8px 12px;font-weight:800" onclick="loSaveDisplayFeeders()" ' +
             (loPanel.saving ? 'disabled' : '') + '>Save feeder selection</button>' +
+            '<button type="button" onclick="loUseAllocationSummary()" ' +
+            (loPanel.saving ? 'disabled' : '') +
+            ' style="border-radius:8px;padding:8px 12px">Use Feeder Allocation Summary</button>' +
             '<button type="button" onclick="loPanelSelectOngoing()" style="border-radius:8px;padding:8px 12px">Select Ongoing only</button>' +
             '<button type="button" onclick="loPanelClearFeeders()" style="border-radius:8px;padding:8px 12px">Clear</button></div></div>' +
             '<div><h4 style="margin:4px 0">Exclude from daily performance count</h4>' +
@@ -2957,11 +3435,9 @@
     }
     function loPanelFeederToggle(input) {
         var feeder = input.getAttribute('data-feeder');
-        var current = loPanel.pendingFeeders || (loOpsSettings.displayFeeders || []).slice();
-        if (!loPanel.pendingFeeders && !loOpsSettings.displayFeeders) {
-            var info = loPanelFeederInfo();
-            current = info.names.filter(function (f) { return /ongoing/i.test(info.statusByFeeder[f] || ''); });
-        }
+        var current = loPanel.pendingFeeders ||
+            (loOpsSettings.displayFeeders ||
+                loPanelDefaultFeeders(loPanelFeederInfo())).slice();
         if (input.checked) { if (current.indexOf(feeder) === -1) current.push(feeder); }
         else current = current.filter(function (f) { return f !== feeder; });
         loPanel.pendingFeeders = current;
@@ -3008,6 +3484,86 @@
         var value = (loPanel.pendingPeople || loOpsSettings.perfExclusions).slice();
         loSaveOpsSetting('perfExclusions', value, 'Performance exclusions').then(function (ok) {
             if (ok) loPanel.pendingPeople = null;
+            loRenderClassicPanel();
+        });
+    }
+
+    function loUseAllocationSummary() {
+        loPanel.pendingFeeders = null;
+        loSaveOpsSetting('displayFeeders', null,
+            'Feeder display (Feeder Allocation Summary default)').then(function (ok) {
+            if (ok) loPanel.msg = 'Display feeders now follow the ⚡ Feeder Allocation Summary' +
+                (loOpsSettings.weeklyCompletedFeeders
+                    ? ', plus the weekly-report completed feeders.' : '.');
+            loPanel.open = true;
+            loRenderClassicPanel();
+        });
+    }
+    /* Weekly sheet upload: parse in the browser with the same
+       SheetJS the dashboard already loads; preview first, apply
+       only on his confirmation. Nothing is saved on preview. */
+    function loWeeklyFile(input) {
+        var file = input && input.files && input.files[0];
+        if (!file) return;
+        loPanel.open = true;
+        if (typeof XLSX === 'undefined') {
+            loPanel.msg = 'Excel library (XLSX) has not loaded — check your internet connection, reload, and try the weekly upload again. Nothing was imported.';
+            loRenderClassicPanel();
+            return;
+        }
+        loPanel.msg = 'Reading ' + file.name + '…';
+        loRenderClassicPanel();
+        file.arrayBuffer().then(function (buf) {
+            var wb = XLSX.read(buf, { type: 'array' });
+            var sheet = wb.Sheets[wb.SheetNames[0]];
+            var rows = XLSX.utils.sheet_to_json(sheet,
+                { header: 1, raw: true, defval: '' });
+            var result = parseWeeklyCompletedRows(rows);
+            loPanel.weeklyPreview = { fileName: file.name, result: result };
+            loPanel.msg = result.feeders.length
+                ? 'Preview ready — check it, then Apply import.'
+                : 'No COMPLETED feeder rows found in ' + file.name +
+                  ' — nothing to import. Check the sheet is the weekly Feederwise report.';
+            loPanel.open = true;
+            loRenderClassicPanel();
+        }).catch(function (err) {
+            loPanel.weeklyPreview = null;
+            loPanel.msg = 'Could not read ' + file.name +
+                ' — nothing was imported. ' + (err && err.message ? err.message : '');
+            loPanel.open = true;
+            loRenderClassicPanel();
+        });
+    }
+    function loWeeklyApply() {
+        var pv = loPanel.weeklyPreview;
+        if (!pv || !pv.result.feeders.length) return;
+        var value = { feeders: pv.result.feeders, fileName: pv.fileName,
+            uploadedAt: Date.now() };
+        loSaveOpsSetting('weeklyCompletedFeeders', value,
+            'Weekly completed feeders (' + pv.result.feeders.length + ')')
+            .then(function (ok) {
+                if (ok) {
+                    loPanel.weeklyPreview = null;
+                    loPanel.msg = pv.result.feeders.length +
+                        ' completed feeder(s) imported from ' + pv.fileName +
+                        ' (' + fmt(pv.result.totalTillDate) +
+                        ' consumer points till date). They now display in Live Ops as Completed.';
+                }
+                loPanel.open = true;
+                loRenderClassicPanel();
+            });
+    }
+    function loWeeklyCancel() {
+        loPanel.weeklyPreview = null;
+        loPanel.msg = 'Weekly import cancelled — nothing changed.';
+        loPanel.open = true;
+        loRenderClassicPanel();
+    }
+    function loWeeklyClear() {
+        loSaveOpsSetting('weeklyCompletedFeeders', null,
+            'Weekly completed feeders import').then(function (ok) {
+            if (ok) loPanel.msg = 'Weekly import cleared — completed feeders from the sheet no longer display.';
+            loPanel.open = true;
             loRenderClassicPanel();
         });
     }
@@ -3060,7 +3616,7 @@
                 'setTimeout(function(){if(!loaded)snap();},5000);' +
                 'L.tileLayer("https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png",{subdomains:"abcd",maxZoom:19,attribution:"Labels © CARTO"}).addTo(map);' +
                 'var b=[],by={};(window.LO_EXPORT.markers||[]).forEach(function(m){if(m.dtId)by[String(m.dtId).toLowerCase()]=m;L.circleMarker([m.lat,m.lng],{radius:7,color:"#713f12",weight:2,fillColor:"#facc15",fillOpacity:.95}).bindPopup("<b>"+(m.name||m.dtId||"DT")+"</b>"+(m.name&&m.dtId?"<br>DT ID: "+m.dtId:"")+(m.feeder?"<br>Feeder: "+m.feeder:"")+(m.counts&&m.counts.total?"<br>Captures: <b>"+m.counts.total+"</b>":"")).addTo(map);b.push([m.lat,m.lng]);});' +
-                '(window.LO_EXPORT.mapPoints||[]).forEach(function(p){var m=p.dtId&&by[String(p.dtId).toLowerCase()];if(m)L.polyline([[p.lat,p.lng],[m.lat,m.lng]],{color:"#e7eef8",weight:1,opacity:.28}).addTo(map);L.circleMarker([p.lat,p.lng],{radius:3.2,color:"#fff",weight:.7,fillColor:"#22d3ee",fillOpacity:.92}).addTo(map);b.push([p.lat,p.lng]);});' +
+                '(window.LO_EXPORT.mapPoints||[]).forEach(function(p){var m=p.dtId&&by[String(p.dtId).toLowerCase()];if(m)L.polyline([[p.lat,p.lng],[m.lat,m.lng]],{color:"#e7eef8",weight:1,opacity:.28}).addTo(map);L.circleMarker([p.lat,p.lng],{radius:3.2,color:"#fff",weight:.7,fillColor:"#22d3ee",fillOpacity:.92}).bindPopup((p.dtName?"<b>"+p.dtName+"</b><br>":"")+(p.dtId?"DT ID: "+p.dtId+"<br>":"")+(p.feeder?"Feeder: "+p.feeder+"<br>":"")+(p.user?"Enumerator: "+p.user:"")).addTo(map);b.push([p.lat,p.lng]);});' +
                 'function q(a,x){var p=(a.length-1)*x,i=Math.floor(p),r=p-i;return a[i+1]!==undefined?a[i]+r*(a[i+1]-a[i]):a[i];}' +
                 'if(b.length===1)map.setView(b[0],18);else if(b.length){var la=b.map(function(c){return c[0]}).sort(function(x,y){return x-y}),lo=b.map(function(c){return c[1]}).sort(function(x,y){return x-y});var bd=b;if(b.length>=20){var a1=q(la,.25),a3=q(la,.75),o1=q(lo,.25),o3=q(lo,.75);bd=[[Math.max(la[0],a1-1.5*(a3-a1)),Math.max(lo[0],o1-1.5*(o3-o1))],[Math.min(la[la.length-1],a3+1.5*(a3-a1)),Math.min(lo[lo.length-1],o3+1.5*(o3-o1))]];}map.fitBounds(bd,{padding:[18,18],maxZoom:19});}});';
             return head + '<script>' + fallback + '</' + 'script>';
@@ -3085,6 +3641,8 @@
                 loOpsSettings.perfExclusions = global.LO_EXPORT.opsSettings.perfExclusions || [];
                 loOpsSettings.callbackExemptZero = !!global.LO_EXPORT.opsSettings.callbackExemptZero;
                 loOpsSettings.showCallbackAudit = global.LO_EXPORT.opsSettings.showCallbackAudit !== false;
+                loOpsSettings.weeklyCompletedFeeders =
+                    normalizeWeeklyCompleted(global.LO_EXPORT.opsSettings.weeklyCompletedFeeders);
             }
             global.eihNyscEnabled = loNyscEnabled;
             loState.theme = global.LO_EXPORT.theme === 'light' ? 'light' : 'dark';
@@ -3104,6 +3662,7 @@
         loLoadOpsSettingsLocal();
         loRefreshNyscSetting();
         loRefreshOpsSettings();
+        loLoadFmDtNames();
         setTimeout(function () { try { loRenderClassicPanel(); } catch (e) {} }, 350);
 
         /* Fetch own source once so the daily HTML export can embed
@@ -3164,11 +3723,29 @@
                 global.updateDashboard = wrappedUd;
             }
         } catch (e) {}
+        /* Legacy DT lookup finishing its cloud load / upload /
+           clear calls ccRefresh() — re-resolve names then, so a
+           late-arriving lookup names the map without a reload. */
+        try {
+            if (typeof ccRefresh === 'function' && !ccRefresh._loWrapped) {
+                var origCr = ccRefresh;
+                var wrappedCr = function () {
+                    var r = origCr.apply(this, arguments);
+                    loDtNameIndexCache = null;
+                    loSignature = '';
+                    if (loViewOn) loRender(true);
+                    return r;
+                };
+                wrappedCr._loWrapped = true;
+                global.ccRefresh = wrappedCr;
+            }
+        } catch (e) {}
         try {
             if (typeof firebase !== 'undefined' && firebase.auth) {
                 firebase.auth().onAuthStateChanged(function () {
                     loRefreshNyscSetting();
                     loRefreshOpsSettings();
+                    loLoadFmDtNames();
                     try { loRenderClassicPanel(); } catch (e) {}
                     loSignature = '';
                     if (loViewOn) loRender(true);
@@ -3248,6 +3825,11 @@
     global.loPanelClearFeeders = loPanelClearFeeders;
     global.loSaveDisplayFeeders = loSaveDisplayFeeders;
     global.loSavePerfExclusions = loSavePerfExclusions;
+    global.loUseAllocationSummary = loUseAllocationSummary;
+    global.loWeeklyFile = loWeeklyFile;
+    global.loWeeklyApply = loWeeklyApply;
+    global.loWeeklyCancel = loWeeklyCancel;
+    global.loWeeklyClear = loWeeklyClear;
     global.eihOpsSettings = loOpsSettingsCopy;
     global.liveOpsExportScript = liveOpsExportScript;
     global.liveOpsExportPayload = liveOpsExportPayload;
@@ -3259,6 +3841,8 @@
     };
     /* Test seams */
     global.loSeedSpool = function (dateKey, payload, label) { loSetSpool(dateKey, payload, label || 'test fixture'); };
+    global.loLoadFmDtNames = loLoadFmDtNames;
+    global.loMapForTest = function () { return loMap; };
     Object.defineProperty(global, 'eihNyscEnabledState', {
         get: function () { return loNyscEnabled; }, configurable: true
     });
