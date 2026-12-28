@@ -39,11 +39,13 @@
     <script src="giscloud.js"></script>
     <!-- Live Operations Room (v20, 2027 upgrade): second operational
          dashboard inside this page, next to Command Centre / Classic /
-         Clock-In. Leaflet via CDN like the other libraries above —
-         no new npm dependency. Tiles need internet; every figure
-         works without it. -->
-    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+         Clock-In. Leaflet 1.9.4 is vendored same-origin (v20.3) so the
+         daily export can inline it and render fully inside WhatsApp's
+         restricted viewer, which blocks external domains. Tiles still
+         need internet; every figure works without it, and the export
+         carries a static map snapshot for when tiles are blocked. -->
+    <link rel="stylesheet" href="vendor/leaflet.css">
+    <script src="vendor/leaflet.js"></script>
     <script src="live-ops.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
     <style>
@@ -1134,6 +1136,7 @@
                     <button onclick="refreshDashboard()" class="py-2 px-4 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm"><span>🔄</span> Refresh Data</button>
                     <button onclick="exportToHTML()" title="Export only the view currently open (Live Ops, Command Centre or Classic) as mobile-friendly HTML" class="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-2 px-3 rounded-lg shadow-md transition-colors flex items-center gap-1 text-sm"><span>📄</span> Export current view</button>
                     <button onclick="shareHTMLToWhatsApp()" title="Share only the view currently open as mobile-friendly HTML to WhatsApp" class="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-2 px-3 rounded-lg shadow-md transition-colors flex items-center gap-1 text-sm"><span>💬</span> Share current view</button>
+                    <button onclick="copyShareLinkForDate()" title="Copy a link that opens this date's public dashboard in the current view — no sign-in needed for whoever opens it" class="admin-only bg-sky-600 hover:bg-sky-700 text-white font-semibold py-2 px-3 rounded-lg shadow-md transition-colors flex items-center gap-1 text-sm"><span>🔗</span> Copy share link for this date</button>
                     <button onclick="exportToPNG()" class="bg-pink-600 hover:bg-pink-700 text-white font-semibold py-2 px-3 rounded-lg shadow-md transition-colors flex items-center gap-1 text-sm"><span>🖼️</span> Export PNG</button>
                     <button onclick="window.print()" class="py-2 px-4 bg-gray-600 hover:bg-gray-700 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm"><span>🖨️</span> Print</button>
                     <button onclick="exportDashboardToExcel()" class="py-2 px-4 bg-green-600 hover:bg-green-700 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm"><span>📥</span> Export Excel</button>
@@ -2203,6 +2206,11 @@
         renderAllProvisionalPanels();
         setupDragAndDrop();
         loadSavedDashboards();
+        /* Share link (v20.3): go straight to the public view for
+           that date — no sign-in. If an admin/supervisor session
+           restores afterwards, their own flow takes over. */
+        const share = (typeof eihShareParams === 'function') ? eihShareParams() : { date: '', view: '' };
+        if ((share.date || share.view) && !isAdminMode && !isSupervisorMode) enterPublicMode();
     });
 
     // ============================================
@@ -2290,7 +2298,11 @@
         const abh = document.getElementById('accessBadgeHero'); if (abh) abh.innerHTML = '🔑 Admin Mode';
         ['data','mapping','dashboard','monthly'].forEach(t => { document.getElementById(`content-${t}`).classList.add('hidden'); document.getElementById(`content-${t}`).style.display='none'; });
         switchTab('data');
-        Promise.all([loadMappingsFromCloud(), loadPairingsFromCloud(), loadSavedDashboards(), loadFeederLookupFromCloud(), loadLastFidFromCloud(), loadFeederOverridesFromCloud(), loadFeederCompletionStatusFromCloud(), loadProvisionalFromCloud(), loadHistoryLinksFromCloud()]).then(() => { renderSavedDatesList(); mpLoadSavedMonths(); });
+        Promise.all([loadMappingsFromCloud(), loadPairingsFromCloud(), loadSavedDashboards(), loadFeederLookupFromCloud(), loadLastFidFromCloud(), loadFeederOverridesFromCloud(), loadFeederCompletionStatusFromCloud(), loadProvisionalFromCloud(), loadHistoryLinksFromCloud()]).then(async () => {
+            renderSavedDatesList(); mpLoadSavedMonths();
+            const share = (typeof eihShareParams === 'function') ? eihShareParams() : { date: '', view: '' };
+            if (share.date) { switchTab('dashboard'); await loadDashboardByDate(share.date); applyShareView(share.view); }
+        });
         showStatus('Logged in as Admin','success');
         syncTargetInputMode();
         try { if (typeof updateMenuVisibility === 'function') updateMenuVisibility(); } catch (e) {}
@@ -2359,6 +2371,77 @@
         finally { loginBtn.disabled=false; loginBtn.textContent='Sign in'; }
     }
 
+    /* Share link for one date (v20.3): ?date=YYYY-MM-DD&view=
+       liveops|command|classic opens the PUBLIC view on that saved
+       date in that view, no sign-in. Data is the saved cloud
+       dashboard (public-read) — the same figures as the shared
+       HTML, reflecting later edits to that date. The link carries
+       no credentials and bypasses no gating: GISCloud, ghost-work
+       review and admin controls stay hidden for link visitors,
+       supervisors still land on Clock-In, admins keep admin mode. */
+    function eihShareParams() {
+        try {
+            if (typeof EihLiveOps === 'undefined' || !EihLiveOps.parseShareLink) return { date: '', view: '' };
+            let own = EihLiveOps.parseShareLink(window.location.search || '');
+            if (own.date || own.view) return own;
+            try {
+                if (window.parent && window.parent !== window) {
+                    return EihLiveOps.parseShareLink(window.parent.location.search || '');
+                }
+            } catch (e) { /* cross-origin parent: own params only */ }
+            return own;
+        } catch (e) { return { date: '', view: '' }; }
+    }
+    function applyShareView(view) {
+        try {
+            if (view === 'command') { if (typeof ccApplyMode === 'function') ccApplyMode(true); }
+            else if (view === 'classic') { if (typeof loClassicMode === 'function') loClassicMode(); }
+            else if (view === 'liveops') { if (typeof liveOpsApplyMode === 'function') liveOpsApplyMode(true); }
+        } catch (e) { console.error('share view', e); }
+    }
+    async function loadShareDateOrLatest() {
+        const share = eihShareParams();
+        if (share.date) {
+            const ok = await loadDashboardByDate(share.date);
+            applyShareView(share.view);
+            if (!ok) {
+                await loadLatestDashboard();
+                applyShareView(share.view);
+                showStatus(`⚠️ ${formatDateFull(share.date)} has not been saved to the cloud yet, so that date cannot be shown from a share link. Showing the latest saved date instead.`, 'warning');
+            }
+            return;
+        }
+        await loadLatestDashboard();
+        if (share.view) applyShareView(share.view);
+    }
+    async function copyShareLinkForDate() {
+        if (!isAdminMode) { showStatus('Only the admin can copy a share link.', 'error'); return; }
+        const dk = (reportResults && reportResults.dateKey) || '';
+        const date = dk.includes('_to_') ? dk.split('_to_')[0] : dk;
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+            showStatus('Load a saved dashboard date first, then copy its share link.', 'warning');
+            return;
+        }
+        const cap = document.getElementById('dashboardCapture');
+        const view = cap && cap.classList.contains('cc-on') ? 'command'
+            : cap && cap.classList.contains('lo-on') ? 'liveops' : 'classic';
+        let base = window.location.origin + window.location.pathname;
+        try {
+            if (window.parent && window.parent !== window) {
+                base = window.parent.location.origin + window.parent.location.pathname;
+            }
+        } catch (e) { /* keep own base */ }
+        const link = (typeof EihLiveOps !== 'undefined' && EihLiveOps.buildShareLink)
+            ? EihLiveOps.buildShareLink(base, date, view)
+            : base + '?date=' + date + '&view=' + view;
+        try {
+            await navigator.clipboard.writeText(link);
+            showStatus(`🔗 Share link copied for ${formatDateFull(date)} (${view}). Anyone with the link sees that saved date's public dashboard — no sign-in needed.`, 'success');
+        } catch (e) {
+            window.prompt('Copy the share link for ' + formatDateFull(date) + ':', link);
+        }
+    }
+
     function enterPublicMode() {
         isAdminMode=false; document.body.classList.remove('admin-mode');
         document.getElementById('accessModal').classList.add('hidden');
@@ -2368,7 +2451,7 @@
         const abh2 = document.getElementById('accessBadgeHero'); if (abh2) abh2.innerHTML = '👁️ Public View';
         ['data','mapping','dashboard','monthly'].forEach(t => { document.getElementById(`content-${t}`).classList.add('hidden'); document.getElementById(`content-${t}`).style.display='none'; });
         switchTab('dashboard');
-        Promise.all([loadPairingsFromCloud(), loadSavedDashboards(), loadFeederLookupFromCloud(), loadFeederCompletionStatusFromCloud()]).then(() => { loadLatestDashboard(); mpLoadSavedMonths(); });
+        Promise.all([loadPairingsFromCloud(), loadSavedDashboards(), loadFeederLookupFromCloud(), loadFeederCompletionStatusFromCloud()]).then(() => { (typeof loadShareDateOrLatest === 'function' ? loadShareDateOrLatest() : loadLatestDashboard()); mpLoadSavedMonths(); });
         syncTargetInputMode();
         try { if (typeof updateMenuVisibility === 'function') updateMenuVisibility(); } catch (e) {}
         /* v18.4: public viewers never see the GISCloud block. */
@@ -5666,6 +5749,7 @@
         };
     }
     function initCharts() {
+        if (typeof Chart === 'undefined') return; /* charts are decorative; never break the dashboard offline */
         const dateKey = reportResults.dateKey || '';
         const shouldUsePaired = isPairedMode(dateKey) && currentViewMode === 'paired';
         if(shouldUsePaired){initPairedCharts();}else{initLegacyCharts();}
@@ -5712,7 +5796,44 @@
     // Builds the self-contained exported dashboard HTML + its filename.
     // Shared by exportToHTML() (download) and shareHTMLToWhatsApp() (share sheet)
     // so both always produce byte-for-byte the same file and name.
-    function buildDashboardExportHTML() {
+    // v20.3 self-contained export: Leaflet JS+CSS are fetched from the
+    // vendored same-origin copies and inlined, fonts/CDN links are
+    // dropped, and external url()/@import references are stripped from
+    // the carried CSS — the file makes NO external code/style/font
+    // requests, so it renders fully in WhatsApp's restricted viewer.
+    // Map tiles remain external (the world cannot be inlined); the
+    // Live Ops export carries a static map snapshot for that case.
+    let _leafletInlineCache = null;
+    async function fetchLeafletInline() {
+        if (_leafletInlineCache) return _leafletInlineCache;
+        try {
+            const [jsRes, cssRes] = await Promise.all([
+                fetch('vendor/leaflet.js'), fetch('vendor/leaflet.css')
+            ]);
+            if (!jsRes.ok || !cssRes.ok) throw new Error('vendor leaflet fetch failed');
+            const js = await jsRes.text();
+            const css = await cssRes.text();
+            _leafletInlineCache = {
+                js: js.replace(/<\/script/gi, '<\\/script'),
+                // Layer-control/marker image urls are unused (divIcon +
+                // circle markers only); drop them so nothing external
+                // or relative is requested.
+                css: css.replace(/url\((?!data:)[^)]*\)/g, 'none')
+                        .replace(/<\/style/gi, '<\\/style')
+            };
+        } catch (e) {
+            console.error('Leaflet inline fetch', e);
+            _leafletInlineCache = { js: '', css: '', failed: true };
+        }
+        return _leafletInlineCache;
+    }
+    function stripExternalCss(css) {
+        return String(css || '')
+            .replace(/@import[^;]+;/g, '')
+            .replace(/url\(\s*['"]?https?:\/\/[^)]*\)/g, 'none')
+            .replace(/url\(\s*['"]?\/\/[^)]*\)/g, 'none');
+    }
+    async function buildDashboardExportHTML() {
         const hasData = (reportResults.aedc.results||[]).length
                       || (reportResults.bss.results||[]).length
                       || (reportResults.nysc.results||[]).length;
@@ -5762,6 +5883,18 @@
         clone.querySelectorAll('.leaflet-pane, .leaflet-control-container').forEach(el => el.remove());
         const loMapClone = clone.querySelector('#loMap');
         if (loMapClone) { loMapClone.removeAttribute('style'); loMapClone.className = 'lo-map'; loMapClone.innerHTML = ''; }
+        // Self-contained (v20.3): no external images/styles may travel.
+        clone.querySelectorAll('img').forEach(img => {
+            const src = img.getAttribute('src') || '';
+            if (/^(https?:)?\/\//i.test(src)) img.removeAttribute('src');
+        });
+        clone.querySelectorAll('[style]').forEach(el => {
+            const st = el.getAttribute('style') || '';
+            if (/url\(\s*['"]?(https?:)?\/\//i.test(st)) {
+                el.setAttribute('style', st.replace(/url\(\s*['"]?(https?:)?\/\/[^)]*\)/gi, 'none'));
+            }
+        });
+        clone.querySelectorAll('link, script').forEach(el => el.remove());
 
         // ── 3. Strip all admin-only / interactive controls ─────────────────
         // Remove elements with class admin-only, no-print, status-select dropdowns,
@@ -5875,7 +6008,7 @@
         try {
             liveCSS = Array.from(document.head.querySelectorAll('style'))
                 .filter(st => st.id !== 'ccStyle' && st.id !== 'liveOpsStyle' && st.type !== 'text/tailwindcss' && (st.textContent || '').trim())
-                .map(st => st.textContent.replace(/<\/style/gi, '<\\/style')).join('\n');
+                .map(st => stripExternalCss(st.textContent).replace(/<\/style/gi, '<\\/style')).join('\n');
         } catch (e) { liveCSS = ''; }
         const ccExp = clone.classList.contains('cc-on');
         const exportCSS = `
@@ -5962,9 +6095,13 @@
         const bodyClass = activeView === 'liveops'
             ? 'lo-export' + (loExportTheme === 'light' ? ' lo-export-light' : '')
             : activeView === 'cc' ? 'cc-export' : 'classic-export';
-        const leafletHead = activeView === 'liveops'
-            ? '<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">\n  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"><\/script>'
-            : '';
+        let leafletHead = '', leafletInlineFailed = false;
+        if (activeView === 'liveops') {
+            const leaf = await fetchLeafletInline();
+            leafletInlineFailed = !!leaf.failed;
+            leafletHead = leaf.failed ? ''
+                : '<style>' + leaf.css + '</style>\n  <script>' + leaf.js + '<\/script>';
+        }
         const settleScript = activeView === 'liveops'
             ? "(function(){ var cap=document.getElementById('dashboardCapture'); if(cap){ cap.classList.remove('cc-on'); cap.classList.remove('ci-on'); cap.classList.add('lo-on'); cap.setAttribute('data-lo-theme',(window.LO_EXPORT&&LO_EXPORT.theme==='light')?'light':'dark'); } })();"
             : activeView === 'cc'
@@ -5977,7 +6114,6 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>${escapeHtml(pageTitle)}</title>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
   ${leafletHead}
   <style>${liveCSS || fallbackCSS}</style>
   <style>${exportCSS}${activeView === 'cc' && typeof CC_CSS==='string' ? CC_CSS : ''}${loCss}</style>
@@ -6007,11 +6143,11 @@
 </body>
 </html>`;
 
-        return { htmlContent, filename, pageTitleDisplay, activeView, viewLabel };
+        return { htmlContent, filename, pageTitleDisplay, activeView, viewLabel, leafletInlineFailed };
     }
 
-    function exportToHTML() {
-        const built = buildDashboardExportHTML();
+    async function exportToHTML() {
+        const built = await buildDashboardExportHTML();
         if (!built) return;
         const { htmlContent, filename } = built;
 
@@ -6025,14 +6161,15 @@
         a.click();
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
-        showStatus(`✅ ${built.viewLabel || 'Current view'} exported as ${filename}`, 'success');
+        showStatus(`✅ ${built.viewLabel || 'Current view'} exported as ${filename}` +
+            (built.leafletInlineFailed ? ' — note: map library could not be inlined, the static map snapshot will show instead' : ''), 'success');
     }
 
     // Shares the exact same exported HTML file (same filename as Export HTML)
     // straight to WhatsApp via the device/browser share sheet. Available on
     // both the Admin Dashboard and the Public View since they share this button.
     async function shareHTMLToWhatsApp() {
-        const built = buildDashboardExportHTML();
+        const built = await buildDashboardExportHTML();
         if (!built) return;
         const { htmlContent, filename, pageTitleDisplay } = built;
 
@@ -6475,14 +6612,14 @@
     }
 
     async function loadDashboardByDate(dateKey) {
-        if (!firebaseInitialized) { showStatus('Firebase not connected', 'error'); return; }
+        if (!firebaseInitialized) { showStatus('Firebase not connected', 'error'); return false; }
         showStatus(`Loading dashboard for ${formatDateFull(dateKey)}…`, 'info');
         try {
             // Always fetch fresh directly from Firebase — never rely on the cached
             // savedDashboards object which may have incomplete nested arrays
             const snap = await database.ref(`dashboards/${dateKey}`).once('value');
             const raw = snap.val();
-            if (!raw) { showStatus(`No data found for ${formatDateFull(dateKey)}`, 'warning'); return; }
+            if (!raw) { showStatus(`No data found for ${formatDateFull(dateKey)}`, 'warning'); return false; }
 
             // Single-date dashboards must never have isDateRange=true, even if stale
             // saved data has it — this flag controls whether the status dropdown
@@ -6560,9 +6697,11 @@
             populateQuickDateSelect();
             toggleControlsPanel(false);
             showStatus(`✅ Loaded dashboard for ${formatDateFull(dateKey)}`, 'success');
+            return true;
         } catch(e) {
             console.error('loadDashboardByDate error:', e);
             showStatus('Failed to load dashboard: ' + e.message, 'error');
+            return false;
         }
     }
 

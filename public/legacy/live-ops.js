@@ -251,39 +251,212 @@
 
     /* ---- Feeder monitoring sets ----
        Definitions (from existing data only):
-         total       — every feeder the app knows: feeder
-                       completion-status list + feeder lookup +
-                       feeders appearing in this report/overrides
-         assigned    — feeders with at least one enumerator
-                       assigned (admin feeder override or the
-                       feeder on their report row)
-         submissions — feeders with customer-enumeration
-                       captures in the viewed report (any
-                       captures when no customer data at all)
-         pending     — assigned feeders with no submissions
+         total       — feeders selected for display in Classic
+                       (default: Ongoing-status feeders)
+         assigned    — selected feeders where work was captured
+                       on the selected date
+         submissions — selected feeders with customer-enumeration
+                       submissions that date
+         pending     — selected feeders with no work that date
+
+       Feeder canonicalisation (v20.3): staff typing variants
+       (e.g. "Kukwaba L31") must not double-count against the
+       feeder-lookup name ("... FDR L31_PL_PL"). Lookup names are
+       canonical and category "enumeration" (a feeder ID exists
+       in the lookup = customer enumeration); every other feeder
+       is category "asset" (Asset Mapping). A non-lookup name
+       merges into a lookup feeder ONLY when confident:
+         (a) normalised name exactly matches the lookup feeder's
+             full or shortened name, or
+         (b) its feeder-code token (e.g. L31, H5 — the token
+             after "FDR", else the first letter+digit token)
+             matches exactly ONE lookup feeder.
+       Uncertain variants stay separate under Asset — never merge
+       on a guess that could combine two real feeders. Merged
+       variants are recorded as aliases ("also typed as ...").
        input: {
          statusMap: {feeder: statusText},
          lookupNames: [feederName...],
          assigned: {feeder: [fullname...]},
          worked: {feeder: {names:[], captures, cust, dss, ht, lt, issues}},
+         selectedFeeders: [feeder...] | null,
+         countedByFeeder: {feeder: n},
+         canonical: canonicaliseFeeders() result (optional),
          target: per-staff target for progress bars
        } */
+    function feederCodeToken(name) {
+        var tokens = shortFeeder(name).toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean);
+        var isCode = function (t) {
+            return /^[A-Z]{1,3}\d{1,3}[A-Z]?$/.test(t) && t !== '33KV' && t !== '132KV';
+        };
+        var fdr = tokens.indexOf('FDR');
+        var i;
+        if (fdr !== -1) {
+            for (i = fdr + 1; i < tokens.length; i++) if (isCode(tokens[i])) return tokens[i];
+        }
+        for (i = 0; i < tokens.length; i++) if (isCode(tokens[i])) return tokens[i];
+        return '';
+    }
+    function canonicaliseFeeders(lookupNames, names) {
+        var lookup = [];
+        (lookupNames || []).forEach(function (f) {
+            f = String(f || '').trim();
+            if (f && lookup.indexOf(f) === -1) lookup.push(f);
+        });
+        var map = {}, aliases = {}, category = {};
+        lookup.forEach(function (f) { map[f] = f; category[f] = 'enumeration'; aliases[f] = []; });
+        var bySquash = {}, byCode = {};
+        lookup.forEach(function (f) {
+            [f, shortFeeder(f)].forEach(function (n) {
+                var k = squashKey(n);
+                if (!k) return;
+                if (bySquash[k] === undefined) bySquash[k] = f;
+                else if (bySquash[k] !== f) bySquash[k] = null; /* ambiguous */
+            });
+            var code = feederCodeToken(f);
+            if (code) (byCode[code] = byCode[code] || []).push(f);
+        });
+        var assetBySquash = {};
+        (names || []).forEach(function (raw) {
+            var name = String(raw || '').trim();
+            if (!name || map[name]) return;
+            var sq = squashKey(name);
+            var target = (sq && bySquash[sq]) || null;
+            if (!target) {
+                var code = feederCodeToken(name);
+                var cands = code ? byCode[code] : null;
+                if (cands && cands.length === 1) target = cands[0];
+            }
+            if (!target) {
+                if (sq && assetBySquash[sq]) target = assetBySquash[sq];
+                else {
+                    target = name;
+                    if (sq) assetBySquash[sq] = name;
+                    category[name] = 'asset';
+                    aliases[name] = aliases[name] || [];
+                }
+            }
+            map[name] = target;
+            if (target !== name && aliases[target].indexOf(name) === -1) aliases[target].push(name);
+        });
+        return { map: map, aliases: aliases, category: category, lookupFeeders: lookup };
+    }
+    function feederCategoryLabel(category) {
+        return category === 'enumeration' ? '(enumeration)' : '(Asset)';
+    }
+
+    /* DT full name from the DT lookup library (RTDB dtLookup /
+       localStorage eih_dtLookup, keyed by lowercase DT ID) or the
+       names snapshot saved inside the dashboard (ccDt.names,
+       keyed by sanitised lowercase ID). Returns '' when unknown
+       — never invents a name, and a "name" equal to the ID does
+       not count. */
+    function resolveDtName(id, lookup, snapshotNames) {
+        var key = String(id == null ? '' : id).trim();
+        if (!key) return '';
+        var name = '';
+        if (Array.isArray(lookup)) {
+            for (var i = 0; i < lookup.length; i++) {
+                var e = lookup[i];
+                if (e && String(e.id || '').toLowerCase() === key.toLowerCase()) { name = e.name || ''; break; }
+            }
+        } else if (lookup && typeof lookup === 'object') {
+            var entry = lookup[key.toLowerCase()];
+            if (entry) name = entry.name || '';
+        }
+        if (!name && snapshotNames && typeof snapshotNames === 'object') {
+            name = snapshotNames[key.toLowerCase().replace(/[.#$\[\]\/]/g, '_')] || '';
+        }
+        name = String(name || '').trim();
+        return name && name.toLowerCase() !== key.toLowerCase() ? name : '';
+    }
+
+    /* Share link for one date's performance: ?date=YYYY-MM-DD
+       &view=liveops|command|classic. Parsing is strict — a bad
+       date or unknown view is ignored, never guessed. */
+    function parseShareLink(search) {
+        var out = { date: '', view: '' };
+        String(search || '').replace(/^\?/, '').split('&').forEach(function (pair) {
+            var i = pair.indexOf('=');
+            if (i < 0) return;
+            var k, v;
+            try {
+                k = decodeURIComponent(pair.slice(0, i));
+                v = decodeURIComponent(pair.slice(i + 1).replace(/\+/g, ' '));
+            } catch (e) { return; }
+            if (k === 'date') out.date = v;
+            if (k === 'view') out.view = v;
+        });
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(out.date)) out.date = '';
+        else {
+            var d = new Date(out.date + 'T00:00:00Z');
+            if (isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== out.date) out.date = '';
+        }
+        var views = { liveops: 'liveops', 'live-ops': 'liveops', command: 'command',
+            cc: 'command', commandcentre: 'command', 'command-centre': 'command',
+            classic: 'classic' };
+        out.view = views[String(out.view || '').toLowerCase()] || '';
+        return out;
+    }
+    function buildShareLink(base, date, view) {
+        return String(base || '') + '?date=' + encodeURIComponent(date) +
+            '&view=' + encodeURIComponent(view);
+    }
+
     function feederSets(input) {
         input = input || {};
-        var statusMap = input.statusMap || {};
-        var assigned = input.assigned || {};
-        var worked = input.worked || {};
-        var countedByFeeder = input.countedByFeeder || {};
+        var rawStatus = input.statusMap || {};
+        var rawAssigned = input.assigned || {};
+        var rawWorked = input.worked || {};
+        var rawCounted = input.countedByFeeder || {};
         var target = input.target || 30;
+        var allNames = [].concat(Object.keys(rawStatus), input.lookupNames || [],
+            Object.keys(rawAssigned), Object.keys(rawWorked), Object.keys(rawCounted),
+            Array.isArray(input.selectedFeeders) ? input.selectedFeeders : []);
+        var canon = input.canonical || canonicaliseFeeders(input.lookupNames || [], allNames);
+        var canonOf = function (f) { return canon.map[f] || f; };
+        /* Merge every input onto canonical feeder names so typed
+           variants never double-count. A canonical feeder's own
+           status wins; a variant's status only fills a blank. */
+        var statusMap = {}, assigned = {}, worked = {}, countedByFeeder = {};
+        Object.keys(rawStatus).forEach(function (f) {
+            var c = canonOf(f);
+            if (f === c) statusMap[c] = rawStatus[f];
+            else if (!statusMap[c]) statusMap[c] = rawStatus[f];
+        });
+        Object.keys(rawAssigned).forEach(function (f) {
+            var c = canonOf(f);
+            assigned[c] = assigned[c] || [];
+            (rawAssigned[f] || []).forEach(function (n) {
+                if (assigned[c].indexOf(n) === -1) assigned[c].push(n);
+            });
+        });
+        Object.keys(rawWorked).forEach(function (f) {
+            var c = canonOf(f);
+            var src = rawWorked[f] || {};
+            var w = worked[c] || (worked[c] = { names: [], captures: 0, cust: 0,
+                custSubmissions: 0, dss: 0, ht: 0, lt: 0, issues: 0 });
+            (src.names || src.enumerators || []).forEach(function (n) {
+                if (w.names.indexOf(n) === -1) w.names.push(n);
+            });
+            ['captures', 'cust', 'custSubmissions', 'dss', 'ht', 'lt', 'issues'].forEach(function (k) {
+                w[k] += num(src[k]);
+            });
+            if (src.custSubmissions == null) w.custSubmissions += num(src.cust);
+        });
+        Object.keys(rawCounted).forEach(function (f) {
+            var c = canonOf(f);
+            countedByFeeder[c] = (countedByFeeder[c] || 0) + num(rawCounted[f]);
+        });
         var known = {};
         Object.keys(statusMap).forEach(function (f) { if (f) known[f] = true; });
-        (input.lookupNames || []).forEach(function (f) { if (f) known[f] = true; });
+        (canon.lookupFeeders || []).forEach(function (f) { known[f] = true; });
         Object.keys(assigned).forEach(function (f) { if (f) known[f] = true; });
         Object.keys(worked).forEach(function (f) { if (f) known[f] = true; });
         var knownFeeders = Object.keys(known).sort();
         var selected;
         if (Array.isArray(input.selectedFeeders)) {
-            selected = input.selectedFeeders.filter(function (f) { return !!f; });
+            selected = input.selectedFeeders.map(canonOf).filter(function (f) { return !!f; });
         } else {
             selected = knownFeeders.filter(function (f) { return /ongoing/i.test(statusMap[f] || ''); });
         }
@@ -310,6 +483,8 @@
             var isTop = f === topFeeder;
             return {
                 feeder: f, status: rawStatus,
+                category: canon.category[f] || 'asset',
+                aliases: (canon.aliases[f] || []).slice(),
                 displayStatus: isTop ? 'Ongoing' : (rawStatus || '—'),
                 isTop: isTop,
                 enumerators: enumerators, countedEnumerators: countedEnumerators,
@@ -334,6 +509,13 @@
             progressPct: entries.length ? Math.round((submissionsList.length / entries.length) * 100) : 0,
             entries: entries, knownFeeders: knownFeeders,
             selectedFeeders: selected, topFeeder: topFeeder,
+            statusByFeeder: statusMap, canonical: canon,
+            feederMeta: knownFeeders.reduce(function (acc, f) {
+                acc[f] = { category: canon.category[f] || 'asset',
+                    aliases: (canon.aliases[f] || []).slice(),
+                    status: statusMap[f] || '' };
+                return acc;
+            }, {}),
             selectionIsDefault: !Array.isArray(input.selectedFeeders),
             submissionsBasis: 'customer-enumeration submissions'
         };
@@ -641,6 +823,95 @@
         };
     }
 
+    /* Static map snapshot (v20.3): an inline SVG of the same
+       points/lines/DT symbols, rendered at export time. Shown
+       when map tiles are blocked (WhatsApp's restricted viewer)
+       or offline, so the exported file never shows a blank map.
+       Framed on the concentration area like the live map. */
+    var POINT_COLOURS = { cust: '#22d3ee', lt: '#f59e0b', ht: '#a78bfa',
+        issues: '#ef4444', dss: '#facc15' };
+    function staticMapSvg(markers, points, opts) {
+        opts = opts || {};
+        markers = markers || []; points = points || [];
+        var W = 880, H = 520, PAD = 36;
+        var coords = markers.concat(points).filter(function (p) {
+            return isFinite(p.lat) && isFinite(p.lng);
+        });
+        var light = opts.theme === 'light';
+        var bg = light ? '#eef3f9' : '#0e2237';
+        var grid = light ? 'rgba(15,42,67,0.10)' : 'rgba(148,197,255,0.12)';
+        var lineStroke = light ? 'rgba(15,42,67,0.35)' : 'rgba(255,255,255,0.28)';
+        var labelFill = light ? '#0f2a43' : '#e8f2fb';
+        var head = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + W + ' ' + H +
+            '" width="100%" height="100%" preserveAspectRatio="xMidYMid meet" role="img" ' +
+            'aria-label="Static map snapshot of DT and capture points">';
+        var gridSvg = '';
+        for (var gx = PAD; gx < W; gx += 80)
+            gridSvg += '<line x1="' + gx + '" y1="0" x2="' + gx + '" y2="' + H + '" stroke="' + grid + '"/>';
+        for (var gy = PAD; gy < H; gy += 80)
+            gridSvg += '<line x1="0" y1="' + gy + '" x2="' + W + '" y2="' + gy + '" stroke="' + grid + '"/>';
+        if (!coords.length) {
+            return { svg: head + '<rect width="' + W + '" height="' + H + '" fill="' + bg + '"/>' +
+                gridSvg + '<text x="' + (W / 2) + '" y="' + (H / 2) + '" fill="' + labelFill +
+                '" font-size="18" text-anchor="middle">No saved coordinates for this date yet</text></svg>',
+                outside: 0, drawnPoints: 0, totalPoints: 0, drawnDts: 0 };
+        }
+        var conc = concentrationBounds(coords.map(function (p) { return [p.lat, p.lng]; }));
+        var bounds = { minLat: conc.bounds[0][0], minLng: conc.bounds[0][1],
+            maxLat: conc.bounds[1][0], maxLng: conc.bounds[1][1] };
+        var latSpan = Math.max(bounds.maxLat - bounds.minLat, 0.0005);
+        var lngSpan = Math.max(bounds.maxLng - bounds.minLng, 0.0005);
+        var midLat = (bounds.minLat + bounds.maxLat) / 2;
+        var kx = Math.cos(midLat * Math.PI / 180);
+        var scale = Math.min((W - PAD * 2) / (lngSpan * kx), (H - PAD * 2) / latSpan);
+        var x0 = (W - lngSpan * kx * scale) / 2, y0 = (H - latSpan * scale) / 2;
+        function proj(p) {
+            return [x0 + (p.lng - bounds.minLng) * kx * scale,
+                y0 + (bounds.maxLat - p.lat) * scale];
+        }
+        function inside(p) {
+            return p.lat >= bounds.minLat && p.lat <= bounds.maxLat &&
+                p.lng >= bounds.minLng && p.lng <= bounds.maxLng;
+        }
+        var outside = coords.filter(function (p) { return !inside(p); }).length;
+        var lines = buildMapLines(points, markers, 1200).lines.filter(function (l) {
+            return inside({ lat: l.from[0], lng: l.from[1] }) &&
+                inside({ lat: l.to[0], lng: l.to[1] });
+        });
+        var svg = head + '<rect width="' + W + '" height="' + H + '" fill="' + bg + '"/>' + gridSvg;
+        lines.forEach(function (l) {
+            var a = proj({ lat: l.from[0], lng: l.from[1] });
+            var b = proj({ lat: l.to[0], lng: l.to[1] });
+            svg += '<line x1="' + a[0].toFixed(1) + '" y1="' + a[1].toFixed(1) +
+                '" x2="' + b[0].toFixed(1) + '" y2="' + b[1].toFixed(1) +
+                '" stroke="' + lineStroke + '" stroke-width="0.7"/>';
+        });
+        var drawnPoints = 0;
+        points.forEach(function (p) {
+            if (drawnPoints >= 2500 || !inside(p)) return;
+            var xy = proj(p);
+            svg += '<circle cx="' + xy[0].toFixed(1) + '" cy="' + xy[1].toFixed(1) +
+                '" r="2.4" fill="' + (POINT_COLOURS[p.type] || POINT_COLOURS.cust) +
+                '" fill-opacity="0.85"/>';
+            drawnPoints++;
+        });
+        var drawnDts = 0;
+        markers.forEach(function (m) {
+            if (!inside(m)) return;
+            var xy = proj(m);
+            var label = esc(m.name || m.dtId || 'DT');
+            svg += '<g><title>' + label + (m.dtId ? ' (' + esc(m.dtId) + ')' : '') + '</title>' +
+                '<circle cx="' + xy[0].toFixed(1) + '" cy="' + xy[1].toFixed(1) +
+                '" r="10" fill="#facc15" stroke="#713f12" stroke-width="1.6"/>' +
+                '<text x="' + xy[0].toFixed(1) + '" y="' + (xy[1] + 4).toFixed(1) +
+                '" font-size="11" text-anchor="middle">⚡</text></g>';
+            drawnDts++;
+        });
+        svg += '</svg>';
+        return { svg: svg, outside: outside, drawnPoints: drawnPoints,
+            totalPoints: points.length, drawnDts: drawnDts };
+    }
+
     var api = {
         GROUPS: GROUPS, GROUP_NAMES: GROUP_NAMES,
         SHOW_FIRST: SHOW_FIRST,
@@ -657,7 +928,11 @@
         parseCoordCsv: parseCoordCsv, filterMarkers: filterMarkers,
         extractMapPoints: extractMapPoints, ongoingFeederScope: ongoingFeederScope,
         scopeDtMarkers: scopeDtMarkers, buildMapLines: buildMapLines,
-        filterMapPoints: filterMapPoints, concentrationBounds: concentrationBounds
+        filterMapPoints: filterMapPoints, concentrationBounds: concentrationBounds,
+        canonicaliseFeeders: canonicaliseFeeders, feederCodeToken: feederCodeToken,
+        feederCategoryLabel: feederCategoryLabel, resolveDtName: resolveDtName,
+        parseShareLink: parseShareLink, buildShareLink: buildShareLink,
+        staticMapSvg: staticMapSvg
     };
 
     /* ================= Styles =================
@@ -748,6 +1023,12 @@
         '#liveOpsRoot .lo-card h3{font-size:12px;letter-spacing:.7px;text-transform:uppercase;color:var(--lo-mu2);margin:0 0 11px}',
         '#liveOpsRoot .lo-mapbox{height:380px;border-radius:10px;overflow:hidden;border:1px solid var(--lo-line);position:relative;background:#182e3c}',
         '#liveOpsRoot .lo-map{height:100%;width:100%}',
+        '#liveOpsRoot .lo-mapsnapshot{position:absolute;inset:0;display:none;z-index:450}',
+        '#liveOpsRoot .lo-mapsnapshot svg{display:block;width:100%;height:100%}',
+        '#liveOpsRoot .lo-mapsnapshot-note{position:absolute;left:10px;right:10px;bottom:9px;background:rgba(11,29,44,.94);color:#d4e6f6;padding:7px 9px;border-radius:7px;font-size:10.5px}',
+        '#liveOpsRoot .lo-mapbox.tiles-failed .lo-mapsnapshot{display:block}',
+        '#liveOpsRoot .lo-mapbox.tiles-failed .lo-map{visibility:hidden}',
+        '#liveOpsRoot .lo-mapbox.tiles-failed .lo-mapnote{display:none}',
         '#liveOpsRoot .lo-maptools{position:absolute;z-index:500;top:10px;left:52px;display:flex;gap:6px;flex-wrap:wrap}',
         '#liveOpsRoot .lo-maptools button{background:rgba(16,35,56,.94);border:1px solid #7692a6;color:#fff;padding:6px 9px;border-radius:7px;cursor:pointer;font-size:11px;font-weight:700}',
         '#liveOpsRoot .lo-maptools button.on{background:#0ea5a0;color:#041b25;border-color:#0ea5a0}',
@@ -830,10 +1111,11 @@
        state: {theme, feederSet, showAll:{}, expandedFeeder,
                mapLayer, feederFilter, dtSearch, banner} */
 
-    function feederLabel(name, model) {
+    function feederLabel(name, model, category) {
         if (!name) return '—';
         return '<span title="' + esc(name) + '" data-full-feeder="' + esc(name) + '">⚡ ' +
-            esc(shortFeeder(name, model && model.exportMode)) + '</span>';
+            esc(shortFeeder(name, model && model.exportMode)) + '</span>' +
+            (category ? ' <span class="lo-muted">' + feederCategoryLabel(category) + '</span>' : '');
     }
 
     function statusPill(r, target) {
@@ -952,6 +1234,13 @@
                 ' <b>(' + fmt(it[2]) + ')</b></label>';
         }).join('') + '</div>';
         var empty = !(model.markers || []).length && !(model.mapPoints || []).length;
+        /* Static snapshot baked into the HTML: shown when map
+           tiles are blocked (WhatsApp viewer) or offline. */
+        var snapshot = empty ? '' :
+            '<div class="lo-mapsnapshot" id="loMapSnapshot">' +
+            staticMapSvg(model.markers || [], model.mapPoints || [], { theme: model.theme }).svg +
+            '<div class="lo-mapsnapshot-note">Static map snapshot — satellite tiles could not load here. ' +
+            'Open this file in a browser, or use the share link, for the live satellite map.</div></div>';
         return '<div class="lo-card' + (state.mapExpanded ? ' lo-mapcard-expanded' : '') + '" id="loMapCard"><h3>Satellite / hybrid DT intelligence map</h3>' +
             '<div class="lo-muted" style="margin:-5px 0 9px">DTs are from the ongoing/displayed feeder(s); individual points are the selected date\'s real captures, with thin lines to their DT. No invented markers.</div>' +
             '<div class="lo-mapbox"><div class="lo-maptools">' + baseLayers +
@@ -959,7 +1248,7 @@
             '<button type="button" onclick="loShowAllPoints()" title="Frame every plotted point, including far outliers">Show all points</button>' +
             '<button type="button" onclick="loToggleMapExpand()" title="Expand or close the enlarged map">' +
             (state.mapExpanded ? '✕ Close enlarged map' : '⛶ Expand map') + '</button></div>' +
-            '<div id="loMap" class="lo-map"></div>' +
+            '<div id="loMap" class="lo-map"></div>' + snapshot +
             (empty
                 ? '<div class="lo-mapempty"><div><b>No saved DT or capture-point coordinates for this report date yet.</b><br>' +
                   'Points appear here after this date\'s report is generated and saved (Save to Cloud), ' +
@@ -994,7 +1283,10 @@
             var status = '<span class="lo-pill ' + (/^complet/i.test(shownStatus) ? '' : /^suspend/i.test(shownStatus) ? 'bad' : /^pend/i.test(shownStatus) ? 'warn' : 'info') + '">' +
                 esc(shownStatus) + (e.isTop ? ' ★' : '') + '</span>';
             var main = '<tr class="lo-feederrow" onclick="loToggleFeeder(\'' + esc(e.feeder).replace(/'/g, "\\'") + '\')" title="Inspect feeder">' +
-                '<td>' + feederLabel(e.feeder, model) + '</td>' +
+                '<td>' + feederLabel(e.feeder, model, e.category) +
+                ((e.aliases && e.aliases.length)
+                    ? '<span style="display:block;font-size:10px;color:var(--lo-mu)">also typed as ' +
+                      e.aliases.map(esc).join(', ') + '</span>' : '') + '</td>' +
                 '<td class="lo-num">' + e.enumerators.length + '</td>' +
                 '<td class="lo-num"><b>' + fmt(e.captures) + '</b></td>' +
                 '<td><div class="lo-bar"><i style="width:' + e.progressPct + '%"></i></div>' +
@@ -1003,7 +1295,10 @@
             if (!open) return main;
             var dts = (model.markers || []).filter(function (m) { return m.feeder === e.feeder; });
             var detail = '<tr><td colspan="5" style="background:var(--lo-panel2)">' +
-                '<b>' + esc(e.feeder) + '</b> · ' + fmt(e.captures) + ' captures' +
+                '<b>' + esc(e.feeder) + '</b> <span class="lo-muted">' + feederCategoryLabel(e.category) + '</span>' +
+                ((e.aliases && e.aliases.length)
+                    ? ' <span class="lo-muted">· also typed as ' + e.aliases.map(esc).join(', ') + '</span>' : '') +
+                ' · ' + fmt(e.captures) + ' captures' +
                 ' (DT/DSS ' + e.dss + ' · HT ' + e.ht + ' · Customers ' + e.cust +
                 ' · LT ' + e.lt + ' · Issues ' + e.issues + ')' +
                 '<div style="margin-top:6px"><span class="lo-muted">Enumerators (' + e.enumerators.length + '):</span> ' +
@@ -1330,7 +1625,8 @@
     var loOpsSettings = { displayFeeders: null, perfExclusions: [],
         callbackExemptZero: false, showCallbackAudit: true };
     var loPanel = { open: false, feederSearch: '', peopleSearch: '',
-        pendingFeeders: null, pendingPeople: null, msg: '', saving: false };
+        pendingFeeders: null, pendingPeople: null, msg: '', saving: false,
+        bulkTicked: {} };
     var loViewOn = false;
     var loModel = null;
     var loSignature = '';
@@ -1474,6 +1770,35 @@
         loSaveOpsSetting(key, !!checked,
             key === 'callbackExemptZero' ? 'Zero callback exemption' : 'Call-back audit visibility');
     }
+    /* One feeder-status write; resolves true only after the
+       database confirms. Shared by single + bulk updates. */
+    function loWriteFeederStatus(feeder, status) {
+        var key = String(feeder).replace(/[.#$/[\]]/g, '_');
+        var ref = database.ref('feederCompletionStatus/' + key);
+        var write = status ? ref.set({ feeder: feeder, status: status }) : ref.remove();
+        return write.then(function () {
+            try {
+                if (typeof feederCompletionStatus !== 'undefined' && feederCompletionStatus) {
+                    if (status) feederCompletionStatus[feeder] = status;
+                    else delete feederCompletionStatus[feeder];
+                }
+            } catch (e) {}
+            return true;
+        }).catch(function (err) {
+            try { console.error('feeder status save', feeder, err); } catch (e) {}
+            return false;
+        });
+    }
+    function loAfterFeederStatusChange() {
+        loSignature = '';
+        if (loViewOn) loRender(true);
+        loRenderClassicPanel();
+        try { if (typeof renderFeederSummary === 'function') renderFeederSummary(); } catch (e) {}
+        try {
+            var cap = loEl('dashboardCapture');
+            if (cap && cap.classList.contains('cc-on') && typeof ccRenderAll === 'function') ccRenderAll();
+        } catch (e) {}
+    }
     function loSetFeederStatus(feeder, status) {
         if (!loIsAdmin()) { loPanel.msg = 'Only the admin can change feeder status.'; loRenderClassicPanel(); return; }
         if (typeof firebaseInitialized === 'undefined' || !firebaseInitialized ||
@@ -1481,35 +1806,104 @@
             loPanel.msg = 'Not connected — feeder status has NOT changed.';
             loRenderClassicPanel(); return;
         }
-        var key = String(feeder).replace(/[.#$/[\]]/g, '_');
-        var ref = database.ref('feederCompletionStatus/' + key);
-        var write = status ? ref.set({ feeder: feeder, status: status }) : ref.remove();
         loPanel.saving = true; loRenderClassicPanel();
-        write.then(function () {
+        loWriteFeederStatus(feeder, status).then(function (ok) {
             loPanel.saving = false;
-            try {
-                if (typeof feederCompletionStatus !== 'undefined' && feederCompletionStatus) {
-                    if (status) feederCompletionStatus[feeder] = status;
-                    else delete feederCompletionStatus[feeder];
-                }
-            } catch (e) {}
-            loPanel.msg = 'Feeder status saved: ' + shortFeeder(feeder) + ' = ' + (status || '(cleared)');
-            loSignature = '';
-            if (loViewOn) loRender(true);
-            loRenderClassicPanel();
-            try { if (typeof renderFeederSummary === 'function') renderFeederSummary(); } catch (e) {}
-            try {
-                var cap = loEl('dashboardCapture');
-                if (cap && cap.classList.contains('cc-on') && typeof ccRenderAll === 'function') ccRenderAll();
-            } catch (e) {}
-            loShowStatus('Feeder status saved', 'success');
-        }).catch(function (err) {
-            loPanel.saving = false;
-            loPanel.msg = 'Could not save feeder status — it has NOT changed. Likely cause: database rules not published or this sign-in is not the admin account.';
-            loRenderClassicPanel();
-            loShowStatus('Feeder status not saved', 'error');
-            try { console.error('feeder status save', err); } catch (e) {}
+            if (ok) {
+                loPanel.msg = 'Feeder status saved: ' + shortFeeder(feeder) + ' = ' + (status || '(cleared)');
+                loAfterFeederStatusChange();
+                loShowStatus('Feeder status saved', 'success');
+            } else {
+                loPanel.msg = 'Could not save feeder status — it has NOT changed. Likely cause: database rules not published or this sign-in is not the admin account.';
+                loRenderClassicPanel();
+                loShowStatus('Feeder status not saved', 'error');
+            }
         });
+    }
+    /* Bulk status: ticked feeders, one status, sequential
+       confirm-then-success writes; failures named loudly. */
+    function loPanelBulkApplyStatus() {
+        var ticked = Object.keys(loPanel.bulkTicked).filter(function (f) { return loPanel.bulkTicked[f]; });
+        if (!ticked.length) {
+            loPanel.msg = 'Tick at least one feeder (left-hand tick boxes) before applying a bulk status.';
+            loRenderClassicPanel(); return;
+        }
+        if (!loIsAdmin()) { loPanel.msg = 'Only the admin can change feeder status.'; loRenderClassicPanel(); return; }
+        if (typeof firebaseInitialized === 'undefined' || !firebaseInitialized ||
+            typeof database === 'undefined') {
+            loPanel.msg = 'Not connected — no feeder status has changed.';
+            loRenderClassicPanel(); return;
+        }
+        var sel = loEl('loBulkStatus');
+        var custom = loEl('loBulkCustomStatus');
+        var status = custom && custom.value.trim() ? custom.value.trim()
+            : (sel ? sel.value : '');
+        loPanel.saving = true;
+        loPanel.msg = 'Applying "' + (status || '(cleared)') + '" to ' + ticked.length + ' feeder(s)…';
+        loRenderClassicPanel();
+        var failed = [], done = 0;
+        var chain = Promise.resolve();
+        ticked.forEach(function (feeder) {
+            chain = chain.then(function () {
+                return loWriteFeederStatus(feeder, status).then(function (ok) {
+                    if (ok) done++; else failed.push(shortFeeder(feeder));
+                });
+            });
+        });
+        chain.then(function () {
+            loPanel.saving = false;
+            loPanel.msg = 'Bulk status "' + (status || '(cleared)') + '": saved for ' + done +
+                ' of ' + ticked.length + ' feeder(s).' +
+                (failed.length
+                    ? ' FAILED for: ' + failed.join(', ') +
+                      ' — those have NOT changed. Likely cause: database rules not published or this sign-in is not the admin account.'
+                    : '');
+            if (!failed.length) loPanel.bulkTicked = {};
+            loAfterFeederStatusChange();
+            loShowStatus(failed.length ? 'Bulk status partly failed — see panel' : 'Bulk feeder status saved',
+                failed.length ? 'error' : 'success');
+        });
+    }
+    function loPanelBulkToggle(input) {
+        loPanel.bulkTicked[input.getAttribute('data-bulk-feeder')] = !!input.checked;
+        loPanel.open = true;
+        /* Update the count in place — re-rendering the whole panel
+           on every tick would lose scroll/search position. */
+        var n = Object.keys(loPanel.bulkTicked).filter(function (f) { return loPanel.bulkTicked[f]; }).length;
+        var el = loEl('loBulkCount');
+        if (el) el.textContent = n + ' feeder(s) ticked';
+    }
+    function loPanelBulkTickShown() {
+        document.querySelectorAll('#eihOpsPanel [data-bulk-feeder]').forEach(function (box) {
+            var row = box.closest('[data-search]');
+            if (!row || row.style.display !== 'none') loPanel.bulkTicked[box.getAttribute('data-bulk-feeder')] = true;
+        });
+        loPanel.open = true; loRenderClassicPanel();
+    }
+    function loPanelBulkUntickAll() {
+        loPanel.bulkTicked = {};
+        loPanel.open = true; loRenderClassicPanel();
+    }
+    function loPanelBulkDisplay(on) {
+        var ticked = Object.keys(loPanel.bulkTicked).filter(function (f) { return loPanel.bulkTicked[f]; });
+        if (!ticked.length) {
+            loPanel.msg = 'Tick at least one feeder first.';
+            loRenderClassicPanel(); return;
+        }
+        var info = loPanelFeederInfo();
+        var current = loPanel.pendingFeeders || (loOpsSettings.displayFeeders || []).slice();
+        if (!loPanel.pendingFeeders && !loOpsSettings.displayFeeders) {
+            current = info.names.filter(function (f) { return /ongoing/i.test(info.statusByFeeder[f] || ''); });
+        }
+        current = current.map(function (f) { return info.canon.map[f] || f; });
+        ticked.forEach(function (f) {
+            if (on) { if (current.indexOf(f) === -1) current.push(f); }
+            else current = current.filter(function (x) { return x !== f; });
+        });
+        loPanel.pendingFeeders = current;
+        loPanel.msg = ticked.length + ' feeder(s) ' + (on ? 'ticked for display' : 'unticked from display') +
+            ' — press "Save feeder selection" to save.';
+        loPanel.open = true; loRenderClassicPanel();
     }
 
     /* ---------- Model from the live page ---------- */
@@ -1624,19 +2018,65 @@
             }
         } catch (err) { violations = []; }
 
+        /* Feeder canonicalisation (v20.3): typed variants merge
+           into the feeder-lookup name where confident, so counts
+           never double and the card/picker/map all show one
+           feeder, labelled (enumeration) or (Asset). */
+        var spool = loSpoolCache[s] || null;
+        var rawMarkers = spool ? spool.markers.slice() : [];
+        var rawPoints = spool ? (spool.mapPoints || []) : [];
+        var canonNames = [].concat(Object.keys(statusMap), lookupNames,
+            Object.keys(assigned), Object.keys(worked),
+            Array.isArray(loOpsSettings.displayFeeders) ? loOpsSettings.displayFeeders : []);
+        collected.active.concat(collected.nysc).forEach(function (r) {
+            if (r.feederAssigned) canonNames.push(r.feederAssigned);
+            if (r.feederWorked) canonNames.push(r.feederWorked);
+            if (r.feeder) canonNames.push(r.feeder);
+        });
+        rawMarkers.forEach(function (m) { if (m.feeder) canonNames.push(m.feeder); });
+        rawPoints.forEach(function (pt) { if (pt.feeder) canonNames.push(pt.feeder); });
+        var canon = canonicaliseFeeders(lookupNames, canonNames);
+        var canonOf = function (f) { return f ? (canon.map[f] || f) : f; };
+        collected.active.concat(collected.nysc).forEach(function (r) {
+            r.feederAssigned = canonOf(r.feederAssigned);
+            r.feederWorked = canonOf(r.feederWorked);
+            r.feeder = canonOf(r.feeder);
+        });
+
         var feedersModel = feederSets({
             statusMap: statusMap, lookupNames: lookupNames,
             assigned: assigned, worked: worked, target: daily * days,
             selectedFeeders: loOpsSettings.displayFeeders,
-            countedByFeeder: countedByFeeder
+            countedByFeeder: countedByFeeder, canonical: canon
         });
-        var spool = loSpoolCache[s] || null;
-        var rawMarkers = spool ? spool.markers.slice() : [];
-        var rawPoints = spool ? (spool.mapPoints || []) : [];
+        /* DT full names resolved at model-build time from the DT
+           lookup library, so a lookup that finishes loading
+           after the spool still names the markers. */
+        var dtLookupObj = null, dtSnapshotNames = null;
+        try { dtLookupObj = (typeof dtLookup !== 'undefined' && dtLookup) || null; } catch (err) {}
+        try { dtSnapshotNames = (report.ccDt && report.ccDt.names) || null; } catch (err) {}
+        var dtNameOf = function (id, existing) {
+            var resolved = resolveDtName(id, dtLookupObj, dtSnapshotNames);
+            if (resolved) return resolved;
+            return existing && String(existing).toLowerCase() !== String(id || '').toLowerCase()
+                ? existing : '';
+        };
+        rawMarkers = rawMarkers.map(function (m) {
+            var copy = Object.assign({}, m);
+            copy.feeder = canonOf(copy.feeder);
+            copy.name = dtNameOf(copy.dtId, copy.name);
+            return copy;
+        });
+        rawPoints = rawPoints.map(function (pt) {
+            var copy = Object.assign({}, pt);
+            copy.feeder = canonOf(copy.feeder);
+            copy.dtName = copy.dtId ? dtNameOf(copy.dtId, '') : '';
+            return copy;
+        });
         var selectedSet = {};
         feedersModel.selectedFeeders.forEach(function (f) { selectedSet[f] = true; });
         var mapPoints = rawPoints.filter(function (pt) { return !pt.feeder || selectedSet[pt.feeder]; });
-        var scope = ongoingFeederScope(feedersModel, statusMap);
+        var scope = ongoingFeederScope(feedersModel, feedersModel.statusByFeeder || statusMap);
         var markers = scopeDtMarkers(rawMarkers, scope);
         if (loState.csvMarkers.length) markers = markers.concat(loState.csvMarkers);
         var lineInfo = buildMapLines(mapPoints, markers, 5000);
@@ -1689,6 +2129,7 @@
             JSON.stringify(model.opsSettings || {}),
             (model.mapPoints || []).length,
             JSON.stringify(loState.mapLayers || {}),
+            (model.markers || []).map(function (m) { return m.name || ''; }).join(','),
             loState.mapExpanded ? 1 : 0].join('|');
     }
 
@@ -1837,7 +2278,13 @@
     function loSetSpool(dateKey, payload, sourceLabel) {
         var agg = aggregateDtMarkers(payload, {
             nameOf: function (id) {
-                try { return (typeof ccDtName === 'function') ? ccDtName(id) : ''; } catch (e) { return ''; }
+                var lookup = null, names = null;
+                try { lookup = (typeof dtLookup !== 'undefined' && dtLookup) || null; } catch (e) {}
+                try {
+                    names = (typeof reportResults !== 'undefined' && reportResults &&
+                        reportResults.ccDt && reportResults.ccDt.names) || null;
+                } catch (e) {}
+                return resolveDtName(id, lookup, names);
             }
         });
         var markers = mergeLookupMarkers(agg.markers, loLookupEntries(), loReportDtIds());
@@ -1947,6 +2394,7 @@
     function loPointPopup(pt) {
         var names = { cust: 'Customer enumeration point', lt: 'LT pole point', ht: 'HT pole point', issues: 'Issue log point' };
         return '<div style="font:13px/1.45 sans-serif;min-width:170px"><b>' + esc(names[pt.type] || 'Capture point') + '</b>' +
+            (pt.dtName ? '<br>DT: <b>' + esc(pt.dtName) + '</b>' : '') +
             (pt.dtId ? '<br>DT ID: ' + esc(pt.dtId) : '<br>No DT ID recorded (no line)') +
             (pt.feeder ? '<br>Feeder: ' + esc(pt.feeder) : '') +
             (pt.user ? '<br>Enumerator: ' + esc(pt.user) : '') +
@@ -2089,13 +2537,46 @@
             }
         } catch (e) { /* in-page expanded overlay fallback */ }
     }
+    /* Tiles blocked (WhatsApp viewer) or offline: reveal the
+       baked static snapshot instead of a blank map. */
+    var loTileState = { loaded: 0, errors: 0, timer: null };
+    function loWatchTiles(layer) {
+        loTileState.loaded = 0; loTileState.errors = 0;
+        var box = document.querySelector('#liveOpsRoot .lo-mapbox');
+        if (box) box.classList.remove('tiles-failed');
+        var each = function (l) {
+            if (!l || !l.on) return;
+            if (l.eachLayer) { l.eachLayer(each); return; }
+            l.on('tileload', function () {
+                loTileState.loaded++;
+                var b = document.querySelector('#liveOpsRoot .lo-mapbox');
+                if (b) b.classList.remove('tiles-failed');
+            });
+            l.on('tileerror', function () {
+                loTileState.errors++;
+                if (!loTileState.loaded && loTileState.errors >= 3) loShowSnapshot();
+            });
+        };
+        each(layer);
+        if (loTileState.timer) clearTimeout(loTileState.timer);
+        loTileState.timer = setTimeout(function () {
+            if (!loTileState.loaded) loShowSnapshot();
+        }, 5000);
+    }
+    function loShowSnapshot() {
+        var box = document.querySelector('#liveOpsRoot .lo-mapbox');
+        if (box && box.querySelector('.lo-mapsnapshot')) box.classList.add('tiles-failed');
+    }
     function loInitMap() {
         var el = loEl('loMap');
         if (!el) return;
         if (typeof L === 'undefined') {
-            el.innerHTML = '<div class="lo-mapempty"><div><b>Map library could not load.</b><br>' +
-                'The satellite map needs internet access for the Leaflet library and map tiles. ' +
-                'All figures, registers and feeder monitoring above and below still work.</div></div>';
+            loShowSnapshot();
+            if (!document.querySelector('#liveOpsRoot .lo-mapsnapshot')) {
+                el.innerHTML = '<div class="lo-mapempty"><div><b>Map library could not load.</b><br>' +
+                    'The satellite map needs internet access for map tiles. ' +
+                    'All figures, registers and feeder monitoring above and below still work.</div></div>';
+            }
             return;
         }
         if (loMap) { try { loMap.remove(); } catch (e) {} loMap = null; }
@@ -2104,6 +2585,7 @@
             sat: loTileLayer('sat'), hyb: loTileLayer('hyb'), street: loTileLayer('street')
         };
         loTileLayers[loState.mapLayer || 'hyb'].addTo(loMap);
+        loWatchTiles(loTileLayers[loState.mapLayer || 'hyb']);
         var scopeKey = loMapScopeKey();
         var bounds = loDrawMarkers(scopeKey !== loMapFitKey);
         if (scopeKey === loMapFitKey && loMapView) loMap.setView([loMapView.lat, loMapView.lng], loMapView.zoom);
@@ -2117,6 +2599,7 @@
                 try { loMap.removeLayer(loTileLayers[k]); } catch (e) {}
             });
             loTileLayers[kind].addTo(loMap);
+            loWatchTiles(loTileLayers[kind]);
             if (loMarkerLayer) loMarkerLayer.bringToFront && loMarkerLayer.bringToFront();
         }
         var tools = document.querySelectorAll('#liveOpsRoot .lo-maptools button');
@@ -2256,23 +2739,49 @@
 
 
     /* ---------- Classic admin settings panel ---------- */
-    function loKnownFeedersForPanel() {
-        var known = {};
+    /* Canonical feeder list for the picker: lookup names are
+       canonical (enumeration); typed variants merge into them
+       where confident and show as "also typed as ..."; the rest
+       are Asset feeders. */
+    function loPanelFeederInfo() {
+        var raw = {}, lookupNames = [], statusMap = {};
         try {
             if (typeof feederCompletionStatus !== 'undefined' && feederCompletionStatus) {
-                Object.keys(feederCompletionStatus).forEach(function (f) { known[f] = true; });
+                statusMap = feederCompletionStatus;
+                Object.keys(statusMap).forEach(function (f) { raw[f] = true; });
             }
         } catch (e) {}
         try {
             if (typeof feederLookup !== 'undefined' && feederLookup) {
-                Object.values(feederLookup).forEach(function (f) { if (f) known[f] = true; });
+                lookupNames = Object.values(feederLookup).filter(Boolean);
+                lookupNames.forEach(function (f) { raw[f] = true; });
             }
         } catch (e) {}
         if (loModel && loModel.feeders) {
-            (loModel.feeders.knownFeeders || []).forEach(function (f) { known[f] = true; });
+            (loModel.feeders.knownFeeders || []).forEach(function (f) { raw[f] = true; });
+            var meta = loModel.feeders.feederMeta || {};
+            Object.keys(meta).forEach(function (f) {
+                (meta[f].aliases || []).forEach(function (a) { raw[a] = true; });
+            });
         }
-        (loOpsSettings.displayFeeders || []).forEach(function (f) { known[f] = true; });
-        return Object.keys(known).sort();
+        (loOpsSettings.displayFeeders || []).forEach(function (f) { raw[f] = true; });
+        var canon = canonicaliseFeeders(lookupNames, Object.keys(raw));
+        var names = [];
+        Object.keys(canon.map).forEach(function (f) {
+            var c = canon.map[f];
+            if (names.indexOf(c) === -1) names.push(c);
+        });
+        names.sort();
+        var statusByFeeder = {};
+        Object.keys(statusMap).forEach(function (f) {
+            var c = canon.map[f] || f;
+            if (f === c) statusByFeeder[c] = statusMap[f];
+            else if (!statusByFeeder[c]) statusByFeeder[c] = statusMap[f];
+        });
+        return { names: names, canon: canon, statusByFeeder: statusByFeeder };
+    }
+    function loKnownFeedersForPanel() {
+        return loPanelFeederInfo().names;
     }
     function loPeopleForPanel() {
         var people = {}, out = [];
@@ -2307,11 +2816,12 @@
         var old = loEl('eihOpsPanel');
         if (!loIsAdmin()) { if (old) old.remove(); return; }
         if (!loModel) { try { loModel = loBuildModel(); } catch (e) {} }
-        var known = loKnownFeedersForPanel();
-        var statusMap = {};
-        try { statusMap = (typeof feederCompletionStatus !== 'undefined' && feederCompletionStatus) || {}; } catch (e) {}
-        var selected = loPanel.pendingFeeders || loOpsSettings.displayFeeders ||
-            known.filter(function (f) { return /ongoing/i.test(statusMap[f] || ''); });
+        var info = loPanelFeederInfo();
+        var known = info.names;
+        var statusMap = info.statusByFeeder;
+        var selected = (loPanel.pendingFeeders || loOpsSettings.displayFeeders ||
+            known.filter(function (f) { return /ongoing/i.test(statusMap[f] || ''); }))
+            .map(function (f) { return info.canon.map[f] || f; });
         var selectedSet = {};
         selected.forEach(function (f) { selectedSet[f] = true; });
         var statusValues = ['Ongoing', 'Completed', 'Pending', 'Suspended'];
@@ -2319,21 +2829,61 @@
             if (v && statusValues.indexOf(v) === -1) statusValues.push(v);
         });
         var fq = loPanel.feederSearch.toLowerCase();
-        var feederRows = known.map(function (f) {
+        var bulkCount = Object.keys(loPanel.bulkTicked).filter(function (f) { return loPanel.bulkTicked[f]; }).length;
+        var feederRow = function (f) {
             var cur = statusMap[f] || '';
             var opts = [''].concat(statusValues).map(function (v) {
                 return '<option value="' + esc(v) + '"' + (v === cur ? ' selected' : '') + '>' +
                     esc(v || '— no status —') + '</option>';
-            }).join('');
-            var fSearch = (f + ' ' + shortFeeder(f)).toLowerCase();
+            }).join('') + '<option value="__custom">Custom status…</option>';
+            var aliases = info.canon.aliases[f] || [];
+            var category = info.canon.category[f] || 'asset';
+            var fSearch = (f + ' ' + shortFeeder(f) + ' ' + aliases.join(' ') + ' ' +
+                feederCategoryLabel(category)).toLowerCase();
             return '<div class="eih-ops-row" data-search="' + esc(fSearch) + '"' +
                 (fq && fSearch.indexOf(fq) === -1 ? ' style="display:none"' : '') +
-                '><label style="display:flex;gap:7px;align-items:center;min-width:0">' +
+                '><label title="Tick for bulk update" style="display:flex;align-items:center">' +
+                '<input type="checkbox" data-bulk-feeder="' + esc(f) + '" ' +
+                (loPanel.bulkTicked[f] ? 'checked' : '') +
+                ' onchange="loPanelBulkToggle(this)"></label>' +
+                '<label style="display:flex;gap:7px;align-items:center;min-width:0;flex:1">' +
                 '<input type="checkbox" data-feeder="' + esc(f) + '" ' + (selectedSet[f] ? 'checked' : '') +
-                ' onchange="loPanelFeederToggle(this)"> <span title="' + esc(f) + '">⚡ ' + esc(shortFeeder(f)) + '</span></label>' +
+                ' onchange="loPanelFeederToggle(this)"> <span title="' + esc(f) + '">⚡ ' + esc(shortFeeder(f)) +
+                ' <span style="color:#64748b">' + feederCategoryLabel(category) + '</span>' +
+                (aliases.length ? '<span style="display:block;font-size:10px;color:#94a3b8">also typed as ' +
+                    aliases.map(esc).join(', ') + '</span>' : '') +
+                '</span></label>' +
                 '<select data-feeder-status="' + esc(f) + '" onchange="loPanelFeederStatus(this)" ' +
                 (loPanel.saving ? 'disabled' : '') + ' title="Feeder status (saved immediately)">' + opts + '</select></div>';
+        };
+        var enumFeeders = known.filter(function (f) { return info.canon.category[f] === 'enumeration'; });
+        var assetFeeders = known.filter(function (f) { return info.canon.category[f] !== 'enumeration'; });
+        var sectionHead = function (text) {
+            return '<div style="font-weight:800;font-size:11px;letter-spacing:.4px;color:#475569;margin:10px 0 4px">' +
+                esc(text) + '</div>';
+        };
+        var feederRows =
+            (enumFeeders.length ? sectionHead('Enumeration feeders — from feeder lookup (' + enumFeeders.length + ')') +
+                enumFeeders.map(feederRow).join('') : '') +
+            (assetFeeders.length ? sectionHead('Asset feeders — other / Asset Mapping (' + assetFeeders.length + ')') +
+                assetFeeders.map(feederRow).join('') : '');
+        var bulkOpts = ['Ongoing', 'Completed', 'Pending', 'Suspended', ''].map(function (v) {
+            return '<option value="' + esc(v) + '">' + esc(v || '— clear status —') + '</option>';
         }).join('');
+        var bulkBar = '<div style="border:1px solid #cbd5e1;border-radius:10px;padding:8px;margin:8px 0;background:#f8fafc">' +
+            '<div style="font-weight:800;font-size:12px;margin-bottom:6px">Bulk update — <span id="loBulkCount">' + bulkCount + ' feeder(s) ticked</span> ' +
+            '<span style="font-weight:400;color:#64748b">(left-hand tick boxes)</span></div>' +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
+            '<select id="loBulkStatus" title="Status to apply to all ticked feeders">' + bulkOpts + '</select>' +
+            '<input id="loBulkCustomStatus" placeholder="or type custom status" style="max-width:170px;padding:6px 8px;border:1px solid #cbd5e1;border-radius:8px">' +
+            '<button type="button" onclick="loPanelBulkApplyStatus()" ' + (loPanel.saving ? 'disabled' : '') +
+            ' style="background:#0f766e;color:#fff;border:0;border-radius:8px;padding:8px 12px;font-weight:800">Apply status to ticked</button>' +
+            '<button type="button" onclick="loPanelBulkTickShown()" style="border-radius:8px;padding:8px 10px">Tick all shown</button>' +
+            '<button type="button" onclick="loPanelBulkUntickAll()" style="border-radius:8px;padding:8px 10px">Untick all</button>' +
+            '<button type="button" onclick="loPanelBulkDisplay(true)" style="border-radius:8px;padding:8px 10px">Display ticked</button>' +
+            '<button type="button" onclick="loPanelBulkDisplay(false)" style="border-radius:8px;padding:8px 10px">Hide ticked</button>' +
+            '</div><div class="eih-ops-note">Bulk status saves immediately for every ticked feeder. ' +
+            'Display ticked / Hide ticked change the display ticks — press "Save feeder selection" to save them.</div></div>';
         var people = loPeopleForPanel();
         var excluded = loPanel.pendingPeople || loOpsSettings.perfExclusions;
         var excludedSet = {};
@@ -2359,12 +2909,14 @@
             '<div class="eih-ops-note">Choose which feeders display in the Live Operations Room. ' +
             (loOpsSettings.displayFeeders ? 'Your saved selection is in use.' :
                 'No selection saved yet — feeders with Ongoing status are pre-selected.') +
-            ' Status changes save immediately and show in Classic, Command Centre and Live Ops. ' +
+            'Feeders in your feeder lookup are customer-enumeration feeders; the rest are Asset. ' +
+            'Typed variants that clearly match a lookup feeder are merged into it (shown as "also typed as …") so nothing counts twice. ' +
+            'Status changes save immediately and show in Classic, Command Centre and Live Ops. ' +
             'The feeder with the most submissions on the selected date shows as Ongoing there.</div>' +
             '<div class="eih-ops-grid"><div><h4 style="margin:4px 0">Feeders to display in Live Operations Room (' +
             selected.length + ' selected)</h4>' +
             '<input class="eih-ops-search" placeholder="🔍 Search feeders…" value="' + esc(loPanel.feederSearch) +
-            '" oninput="loPanelSearch(\'feeder\',this)">' +
+            '" oninput="loPanelSearch(\'feeder\',this)">' + bulkBar +
             '<div class="eih-ops-list">' + (feederRows || '<div class="eih-ops-note">No feeders match.</div>') + '</div>' +
             '<div style="display:flex;gap:7px;flex-wrap:wrap;margin-top:8px">' +
             '<button type="button" class="lo-btn" style="background:#0f766e;color:#fff;border:0;border-radius:8px;padding:8px 12px;font-weight:800" onclick="loSaveDisplayFeeders()" ' +
@@ -2407,9 +2959,8 @@
         var feeder = input.getAttribute('data-feeder');
         var current = loPanel.pendingFeeders || (loOpsSettings.displayFeeders || []).slice();
         if (!loPanel.pendingFeeders && !loOpsSettings.displayFeeders) {
-            var statusMap = {};
-            try { statusMap = feederCompletionStatus || {}; } catch (e) {}
-            current = loKnownFeedersForPanel().filter(function (f) { return /ongoing/i.test(statusMap[f] || ''); });
+            var info = loPanelFeederInfo();
+            current = info.names.filter(function (f) { return /ongoing/i.test(info.statusByFeeder[f] || ''); });
         }
         if (input.checked) { if (current.indexOf(feeder) === -1) current.push(feeder); }
         else current = current.filter(function (f) { return f !== feeder; });
@@ -2428,12 +2979,21 @@
     }
     function loPanelFeederStatus(select) {
         loPanel.open = true;
-        loSetFeederStatus(select.getAttribute('data-feeder-status'), select.value);
+        var feeder = select.getAttribute('data-feeder-status');
+        if (select.value === '__custom') {
+            var info = loPanelFeederInfo();
+            var typed = window.prompt('Status for ' + shortFeeder(feeder) +
+                ' (type any status text, e.g. Completed, Ongoing, or your own wording):',
+                info.statusByFeeder[feeder] || '');
+            if (typed === null) { loRenderClassicPanel(); return; }
+            loSetFeederStatus(feeder, typed.trim());
+            return;
+        }
+        loSetFeederStatus(feeder, select.value);
     }
     function loPanelSelectOngoing() {
-        var statusMap = {};
-        try { statusMap = feederCompletionStatus || {}; } catch (e) {}
-        loPanel.pendingFeeders = loKnownFeedersForPanel().filter(function (f) { return /ongoing/i.test(statusMap[f] || ''); });
+        var info = loPanelFeederInfo();
+        loPanel.pendingFeeders = info.names.filter(function (f) { return /ongoing/i.test(info.statusByFeeder[f] || ''); });
         loPanel.open = true; loRenderClassicPanel();
     }
     function loPanelClearFeeders() { loPanel.pendingFeeders = []; loPanel.open = true; loRenderClassicPanel(); }
@@ -2491,11 +3051,15 @@
                 'window.loFocusDt=function(){};window.loLoadCoords=function(){};window.loToggleMapLayer=function(){};window.loToggleMapExpand=function(){};window.loFitCoverage=function(){};window.loShowAllPoints=function(){};window.loSetCallbackSetting=function(){};' +
                 'window.loJump=function(id){var e=document.getElementById(id);if(e)e.scrollIntoView({behavior:"smooth"})};' +
                 'document.addEventListener("DOMContentLoaded",function(){' +
-                'var el=document.getElementById("loMap");if(!el||typeof L==="undefined")return;' +
+                'var el=document.getElementById("loMap");if(!el)return;' +
+                'if(typeof L==="undefined"){var box=document.querySelector(".lo-mapbox");if(box&&box.querySelector(".lo-mapsnapshot"))box.classList.add("tiles-failed");return;}' +
                 'var map=L.map(el,{renderer:L.canvas()}).setView([9.08,7.48],11);' +
-                'L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,maxNativeZoom:19,attribution:"Tiles © Esri"}).addTo(map);' +
+                'var tl=L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,maxNativeZoom:19,attribution:"Tiles © Esri"});tl.addTo(map);' +
+                'var loaded=0,errs=0;function snap(){var box=document.querySelector(".lo-mapbox");if(box&&box.querySelector(".lo-mapsnapshot"))box.classList.add("tiles-failed");}' +
+                'tl.on("tileload",function(){loaded++;});tl.on("tileerror",function(){errs++;if(!loaded&&errs>=3)snap();});' +
+                'setTimeout(function(){if(!loaded)snap();},5000);' +
                 'L.tileLayer("https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png",{subdomains:"abcd",maxZoom:19,attribution:"Labels © CARTO"}).addTo(map);' +
-                'var b=[],by={};(window.LO_EXPORT.markers||[]).forEach(function(m){if(m.dtId)by[String(m.dtId).toLowerCase()]=m;L.circleMarker([m.lat,m.lng],{radius:7,color:"#713f12",weight:2,fillColor:"#facc15",fillOpacity:.95}).bindPopup("<b>"+(m.name||m.dtId||"DT")+"</b>"+(m.feeder?"<br>"+m.feeder:"")).addTo(map);b.push([m.lat,m.lng]);});' +
+                'var b=[],by={};(window.LO_EXPORT.markers||[]).forEach(function(m){if(m.dtId)by[String(m.dtId).toLowerCase()]=m;L.circleMarker([m.lat,m.lng],{radius:7,color:"#713f12",weight:2,fillColor:"#facc15",fillOpacity:.95}).bindPopup("<b>"+(m.name||m.dtId||"DT")+"</b>"+(m.name&&m.dtId?"<br>DT ID: "+m.dtId:"")+(m.feeder?"<br>Feeder: "+m.feeder:"")+(m.counts&&m.counts.total?"<br>Captures: <b>"+m.counts.total+"</b>":"")).addTo(map);b.push([m.lat,m.lng]);});' +
                 '(window.LO_EXPORT.mapPoints||[]).forEach(function(p){var m=p.dtId&&by[String(p.dtId).toLowerCase()];if(m)L.polyline([[p.lat,p.lng],[m.lat,m.lng]],{color:"#e7eef8",weight:1,opacity:.28}).addTo(map);L.circleMarker([p.lat,p.lng],{radius:3.2,color:"#fff",weight:.7,fillColor:"#22d3ee",fillOpacity:.92}).addTo(map);b.push([p.lat,p.lng]);});' +
                 'function q(a,x){var p=(a.length-1)*x,i=Math.floor(p),r=p-i;return a[i+1]!==undefined?a[i]+r*(a[i+1]-a[i]):a[i];}' +
                 'if(b.length===1)map.setView(b[0],18);else if(b.length){var la=b.map(function(c){return c[0]}).sort(function(x,y){return x-y}),lo=b.map(function(c){return c[1]}).sort(function(x,y){return x-y});var bd=b;if(b.length>=20){var a1=q(la,.25),a3=q(la,.75),o1=q(lo,.25),o3=q(lo,.75);bd=[[Math.max(la[0],a1-1.5*(a3-a1)),Math.max(lo[0],o1-1.5*(o3-o1))],[Math.min(la[la.length-1],a3+1.5*(a3-a1)),Math.min(lo[lo.length-1],o3+1.5*(o3-o1))]];}map.fitBounds(bd,{padding:[18,18],maxZoom:19});}});';
@@ -2676,6 +3240,11 @@
     global.loPanelPersonToggle = loPanelPersonToggle;
     global.loPanelFeederStatus = loPanelFeederStatus;
     global.loPanelSelectOngoing = loPanelSelectOngoing;
+    global.loPanelBulkToggle = loPanelBulkToggle;
+    global.loPanelBulkApplyStatus = loPanelBulkApplyStatus;
+    global.loPanelBulkTickShown = loPanelBulkTickShown;
+    global.loPanelBulkUntickAll = loPanelBulkUntickAll;
+    global.loPanelBulkDisplay = loPanelBulkDisplay;
     global.loPanelClearFeeders = loPanelClearFeeders;
     global.loSaveDisplayFeeders = loSaveDisplayFeeders;
     global.loSavePerfExclusions = loSavePerfExclusions;

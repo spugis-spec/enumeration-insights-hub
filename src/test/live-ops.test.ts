@@ -355,9 +355,10 @@ describe("Live Operations Room — rendering", () => {
 });
 
 describe("Live Operations Room — page wiring (index.html)", () => {
-  it("loads Leaflet CDN + live-ops.js, adds switcher pills and root", () => {
-    expect(html).toContain("https://unpkg.com/leaflet@1.9.4/dist/leaflet.css");
-    expect(html).toContain("https://unpkg.com/leaflet@1.9.4/dist/leaflet.js");
+  it("loads vendored Leaflet + live-ops.js, adds switcher pills and root", () => {
+    // v20.3: Leaflet vendored same-origin so exports can inline it
+    expect(html).toContain('href="vendor/leaflet.css"');
+    expect(html).toContain('src="vendor/leaflet.js"');
     expect(html).toContain('<script src="live-ops.js"></script>');
     expect(html).toContain('id="liveOpsToggleBtn"');
     expect(html).toContain('id="classicToggleBtn"');
@@ -563,5 +564,134 @@ describe("v20.2 — exclusions, callback zero, map layers, concentration", () =>
     expect(moduleSrc).toContain("outside the framed concentration area");
     expect(moduleSrc).toContain("Show all points");
     expect(moduleSrc).toContain("maxNativeZoom: 19");
+  });
+});
+
+describe("Live Ops v20.3 — DT names, feeder canonicalisation, bulk, self-contained export, share link", () => {
+  it("resolveDtName reads the DT lookup library and saved snapshot, never invents", () => {
+    const lookup = { "512102006301": { id: "512102006301", name: "Kubwa Village DT 3", feeder: "FDR A" } };
+    expect(lo.resolveDtName("512102006301", lookup, null)).toBe("Kubwa Village DT 3");
+    expect(lo.resolveDtName("512102006301", null, { "512102006301": "Snapshot DT Name" })).toBe("Snapshot DT Name");
+    expect(lo.resolveDtName("999999", lookup, null)).toBe("");
+    // a "name" equal to the ID is not a name
+    expect(lo.resolveDtName("DT1", { dt1: { id: "DT1", name: "DT1" } }, null)).toBe("");
+    // array form (Field Manager-style entries)
+    expect(lo.resolveDtName("DT2", [{ id: "DT2", name: "Array DT" }], null)).toBe("Array DT");
+    // popup wiring: bold name first, DT ID below
+    expect(moduleSrc).toContain("'<b>' + esc(m.name || m.dtId || 'DT point') + '</b>'");
+    expect(moduleSrc).toContain("resolveDtName(id, lookup, names)");
+  });
+
+  it("canonicaliseFeeders merges Kukwaba L31 into the lookup feeder, labels categories", () => {
+    const lookup = ["132KV GWAGWALADA TS_33KV FDR L31_PL_PL", "132KV KUBWA TS_33KV DAWAKI FDR_PL_PL"];
+    const canon = lo.canonicaliseFeeders(lookup,
+      ["Kukwaba L31", "FDR L31 Pl_PL", "132KV KUBWA TS_33KV DAWAKI FDR_PL_PL", "FDR 8_M2_7A"]);
+    expect(canon.map["Kukwaba L31"]).toBe("132KV GWAGWALADA TS_33KV FDR L31_PL_PL");
+    expect(canon.map["FDR L31 Pl_PL"]).toBe("132KV GWAGWALADA TS_33KV FDR L31_PL_PL");
+    expect(canon.aliases["132KV GWAGWALADA TS_33KV FDR L31_PL_PL"]).toContain("Kukwaba L31");
+    expect(canon.category["132KV GWAGWALADA TS_33KV FDR L31_PL_PL"]).toBe("enumeration");
+    expect(canon.category["132KV KUBWA TS_33KV DAWAKI FDR_PL_PL"]).toBe("enumeration");
+    expect(canon.category["FDR 8_M2_7A"]).toBe("asset");
+    expect(lo.feederCategoryLabel("enumeration")).toBe("(enumeration)");
+    expect(lo.feederCategoryLabel("asset")).toBe("(Asset)");
+    expect(lo.feederCodeToken("Kukwaba L31")).toBe("L31");
+    expect(lo.feederCodeToken("132KV APO TS_33KV FDR H5_R6_2B")).toBe("H5");
+  });
+
+  it("uncertain variants are NOT merged (ambiguous code token stays Asset)", () => {
+    const lookup = ["132KV APO TS_33KV FDR L31_PL_PL", "132KV KUBWA TS_33KV FDR L31_PL_PL"];
+    const canon = lo.canonicaliseFeeders(lookup, ["Kukwaba L31", "Somewhere Else"]);
+    expect(canon.map["Kukwaba L31"]).toBe("Kukwaba L31");
+    expect(canon.category["Kukwaba L31"]).toBe("asset");
+    expect(canon.map["Somewhere Else"]).toBe("Somewhere Else");
+  });
+
+  it("feederSets does not double-count merged variants", () => {
+    const lookup = ["132KV GWAGWALADA TS_33KV FDR L31_PL_PL"];
+    const fs = lo.feederSets({
+      statusMap: { "132KV GWAGWALADA TS_33KV FDR L31_PL_PL": "Ongoing", "Kukwaba L31": "Completed" },
+      lookupNames: lookup,
+      assigned: { "Kukwaba L31": ["Ada A"] },
+      worked: {
+        "132KV GWAGWALADA TS_33KV FDR L31_PL_PL": { names: ["Ada A"], captures: 40, cust: 30, custSubmissions: 30, dss: 0, ht: 0, lt: 10, issues: 0 },
+        "Kukwaba L31": { names: ["Bola B"], captures: 20, cust: 15, custSubmissions: 15, dss: 0, ht: 0, lt: 5, issues: 0 },
+      },
+      selectedFeeders: ["Kukwaba L31"],
+      countedByFeeder: { "Kukwaba L31": 1 },
+      target: 30,
+    });
+    expect(fs.counts).toEqual({ total: 1, assigned: 1, submissions: 1, pending: 0 });
+    expect(fs.entries).toHaveLength(1);
+    expect(fs.entries[0].feeder).toBe("132KV GWAGWALADA TS_33KV FDR L31_PL_PL");
+    expect(fs.entries[0].captures).toBe(60);
+    expect(fs.entries[0].custSubmissions).toBe(45);
+    expect(fs.entries[0].category).toBe("enumeration");
+    expect(fs.entries[0].aliases).toContain("Kukwaba L31");
+    // canonical feeder's own status wins over the variant's
+    expect(fs.entries[0].status).toBe("Ongoing");
+    expect(fs.knownFeeders).toEqual(["132KV GWAGWALADA TS_33KV FDR L31_PL_PL"]);
+  });
+
+  it("bulk feeder update wiring: tick, apply one status, partial failures named", () => {
+    expect(moduleSrc).toContain("data-bulk-feeder");
+    expect(moduleSrc).toContain("Apply status to ticked");
+    expect(moduleSrc).toContain("loPanelBulkApplyStatus");
+    expect(moduleSrc).toContain("FAILED for: ");
+    expect(moduleSrc).toContain("Display ticked");
+    expect(moduleSrc).toContain("Hide ticked");
+    expect(moduleSrc).toContain("Custom status…");
+    expect(moduleSrc).toContain("Enumeration feeders — from feeder lookup");
+    expect(moduleSrc).toContain("Asset feeders — other / Asset Mapping");
+    expect(moduleSrc).toContain("also typed as ");
+  });
+
+  it("static map snapshot SVG draws DT symbols, points and lines", () => {
+    const markers = [{ dtId: "DT1", name: "Alpha DT", lat: 9.1, lng: 7.37 }];
+    const points = [
+      { type: "cust", lat: 9.101, lng: 7.371, dtId: "DT1" },
+      { type: "lt", lat: 9.102, lng: 7.372, dtId: "DT1" },
+    ];
+    const snap = lo.staticMapSvg(markers, points, { theme: "dark" });
+    expect(snap.svg).toContain("<svg");
+    expect(snap.svg).toContain("Alpha DT");
+    expect(snap.svg).toContain("⚡");
+    expect(snap.drawnDts).toBe(1);
+    expect(snap.drawnPoints).toBe(2);
+    expect(moduleSrc).toContain("lo-mapsnapshot");
+    expect(moduleSrc).toContain("Static map snapshot — satellite tiles could not load here");
+    expect(moduleSrc).toContain("tiles-failed");
+  });
+
+  it("self-contained export: Leaflet vendored + inlined, no CDN/fonts in export", () => {
+    // live page loads vendored Leaflet same-origin
+    expect(html).toContain('href="vendor/leaflet.css"');
+    expect(html).toContain('src="vendor/leaflet.js"');
+    expect(html).not.toContain("unpkg.com/leaflet");
+    // export builder inlines it and strips external CSS
+    expect(html).toContain("fetchLeafletInline");
+    expect(html).toContain("stripExternalCss");
+    expect(html).toContain("async function buildDashboardExportHTML()");
+    const exportSection = html.slice(html.indexOf("async function buildDashboardExportHTML()"),
+      html.indexOf("async function exportToHTML()"));
+    expect(exportSection).not.toContain("fonts.googleapis.com");
+    expect(exportSection).not.toContain("unpkg.com");
+    expect(exportSection).not.toContain('<link');
+    expect(exportSection).not.toContain('<script src');
+  });
+
+  it("share link params parse strictly and build cleanly", () => {
+    expect(lo.parseShareLink("?date=2026-12-17&view=liveops")).toEqual({ date: "2026-12-17", view: "liveops" });
+    expect(lo.parseShareLink("?date=2026-12-17&view=command")).toEqual({ date: "2026-12-17", view: "command" });
+    expect(lo.parseShareLink("?date=2026-12-17&view=classic")).toEqual({ date: "2026-12-17", view: "classic" });
+    expect(lo.parseShareLink("?date=2026-13-40&view=liveops")).toEqual({ date: "", view: "liveops" });
+    expect(lo.parseShareLink("?date=17-12-2026&view=admin")).toEqual({ date: "", view: "" });
+    expect(lo.parseShareLink("")).toEqual({ date: "", view: "" });
+    expect(lo.buildShareLink("https://app.example/", "2026-12-17", "liveops"))
+      .toBe("https://app.example/?date=2026-12-17&view=liveops");
+    // wiring: public landing, honest unsaved message, admin copy button
+    expect(html).toContain("loadShareDateOrLatest");
+    expect(html).toContain("has not been saved to the cloud yet");
+    expect(html).toContain("Copy share link for this date");
+    expect(html).toContain("copyShareLinkForDate");
   });
 });

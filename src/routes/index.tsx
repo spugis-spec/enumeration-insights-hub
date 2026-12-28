@@ -9,6 +9,15 @@ export const Route = createFileRoute("/")({
       { property: "og:description", content: "Daily and monthly GIS enumeration performance reporting for AEDC." },
     ],
   }),
+  // Share link for one date (v20.3): ?date=YYYY-MM-DD&view=
+  // liveops|command|classic is passed through to the legacy
+  // dashboard iframe, which opens the public view on that saved
+  // date. Only these two params travel; validation happens in
+  // the legacy page (EihLiveOps.parseShareLink).
+  validateSearch: (s: Record<string, unknown>): { date?: string; view?: string } => ({
+    ...(typeof s["date"] === "string" ? { date: s["date"] } : {}),
+    ...(typeof s["view"] === "string" ? { view: s["view"] } : {}),
+  }),
   component: Index,
 });
 
@@ -23,11 +32,16 @@ export const Route = createFileRoute("/")({
 // already recognises him by his owner UID, so the section is admin-only
 // there without the role-field gate that hid it from him in v18.2.
 function Index() {
+  const search = Route.useSearch();
+  const params = new URLSearchParams();
+  if (search.date) params.set("date", search.date);
+  if (search.view) params.set("view", search.view);
+  const qs = params.toString();
   return (
     <div>
       <iframe
         id="dashboard-iframe"
-        src="/legacy/index.html"
+        src={qs ? `/legacy/index.html?${qs}` : "/legacy/index.html"}
         title="AEDC GIS Enumeration Performance Report Dashboard"
         className="block h-[calc(100vh-3.5rem)] w-full border-0"
       />
