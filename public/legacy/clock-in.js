@@ -1433,7 +1433,7 @@
                     }).catch(function () { clockInSupLoadFailed = true; });
                 } else { clockInSupLoadFailed = true; }
             } catch (e) { clockInSupLoadFailed = true; }
-            return Promise.all([p1, p2]).then(function () { done(); return true; });
+            return Promise.all([p1, p2]).then(function () { done(); try { if (typeof loRender === 'function') loRender(true); } catch (e) {} try { if (typeof ccRenderAll === 'function') ccRenderAll(); } catch (e) {} try { if (typeof renderTargetKpis === 'function') renderTargetKpis(); } catch (e) {} return true; });
         } catch (e) { return Promise.resolve(false); }
     }
     /* v18.8: supervisor NAMES from the Field Manager enumerator
@@ -1456,6 +1456,10 @@
                 } catch (e) {}
                 clockInEnumeratorSupervisors = names;
                 if (clockInViewOn) clockInRender();
+                try { if (typeof loRender === 'function') loRender(true); } catch (e) {}
+                try { if (typeof loRenderClassicPanel === 'function') loRenderClassicPanel(); } catch (e) {}
+                try { if (typeof ccRenderAll === 'function') ccRenderAll(); } catch (e) {}
+                try { if (typeof renderTargetKpis === 'function') renderTargetKpis(); } catch (e) {}
                 return true;
             }).catch(function () { return false; });
         } catch (e) { return Promise.resolve(false); }
@@ -2557,6 +2561,7 @@
     global.clockInLoadDates = clockInLoadDates;
     global.clockInLoadViewDashboards = clockInLoadViewDashboards;
     global.clockInLoadSupervisorNames = clockInLoadSupervisorNames;
+    global.eihSupervisorKeys = clockInSupervisorKeys;
     global.clockInMarkDatesLoaded = clockInMarkDatesLoaded;
     global.clockInDatesLoaded = clockInDatesLoaded;
     global.clockInMappingPeople = clockInMappingPeople;

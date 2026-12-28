@@ -1132,8 +1132,8 @@
                 <!-- Action Buttons -->
                 <div class="flex flex-wrap gap-2 mb-4 no-print">
                     <button onclick="refreshDashboard()" class="py-2 px-4 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm"><span>🔄</span> Refresh Data</button>
-                    <button onclick="exportToHTML()" class="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-2 px-3 rounded-lg shadow-md transition-colors flex items-center gap-1 text-sm"><span>📄</span> Export HTML</button>
-                    <button onclick="shareHTMLToWhatsApp()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-2 px-3 rounded-lg shadow-md transition-colors flex items-center gap-1 text-sm"><span>💬</span> Share to WhatsApp</button>
+                    <button onclick="exportToHTML()" title="Export only the view currently open (Live Ops, Command Centre or Classic) as mobile-friendly HTML" class="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-2 px-3 rounded-lg shadow-md transition-colors flex items-center gap-1 text-sm"><span>📄</span> Export current view</button>
+                    <button onclick="shareHTMLToWhatsApp()" title="Share only the view currently open as mobile-friendly HTML to WhatsApp" class="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-2 px-3 rounded-lg shadow-md transition-colors flex items-center gap-1 text-sm"><span>💬</span> Share current view</button>
                     <button onclick="exportToPNG()" class="bg-pink-600 hover:bg-pink-700 text-white font-semibold py-2 px-3 rounded-lg shadow-md transition-colors flex items-center gap-1 text-sm"><span>🖼️</span> Export PNG</button>
                     <button onclick="window.print()" class="py-2 px-4 bg-gray-600 hover:bg-gray-700 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm"><span>🖨️</span> Print</button>
                     <button onclick="exportDashboardToExcel()" class="py-2 px-4 bg-green-600 hover:bg-green-700 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm"><span>📥</span> Export Excel</button>
@@ -1231,7 +1231,7 @@
                           <button type="button" id="classicToggleBtn" onclick="loClassicMode()" class="hero-pill no-print" title="Classic dashboard tables (complete record, all groups)">🕰️ Classic</button>
                           <button type="button" id="clockInToggleBtn" onclick="clockInApplyMode(true)" class="hero-pill no-print" title="Open the in-house clock-in register">🕐 Clock-In</button>
                           <select id="ccThemeSel" class="hero-pill no-print" onchange="ccSetTheme(this.value)" title="Change the Command Center colour theme (the export keeps what you pick)" style="background:rgba(255,255,255,.16);color:#fff;border:1px solid rgba(255,255,255,.35);cursor:pointer"><option value="christmas" style="color:#111">🎄 Christmas</option><option value="christmas-light" style="color:#111">❄️ Christmas Light</option><option value="dark" style="color:#111">🌙 Dark</option><option value="light" style="color:#111">☀️ Light</option><option value="ocean" style="color:#111">🌊 Ocean</option><option value="sunset" style="color:#111">🌅 Sunset</option></select>
-                          <button type="button" id="heroWhatsAppBtn" onclick="shareHTMLToWhatsApp()" class="hero-pill hero-pill-wa" title="Export this dashboard as HTML and send it straight to WhatsApp">
+                          <button type="button" id="heroWhatsAppBtn" onclick="shareHTMLToWhatsApp()" class="hero-pill hero-pill-wa" title="Export only the view currently open as mobile-friendly HTML and send it straight to WhatsApp">
                             <svg viewBox="0 0 32 32" width="17" height="17" aria-hidden="true" focusable="false"><path fill="#25D366" d="M16 0C7.2 0 0 7.2 0 16c0 2.8.7 5.5 2.1 7.9L0 32l8.3-2.2c2.3 1.3 5 1.9 7.7 1.9 8.8 0 16-7.2 16-16S24.8 0 16 0z"/><path fill="#fff" d="M24.3 20.2c-.4 1-2 1.9-2.8 2-.7.1-1.6.1-2.6-.2-3.9-1.2-6.4-5-6.6-5.3-.2-.3-1.6-2.1-1.6-4s1-2.8 1.4-3.2c.3-.3.8-.4 1-.4h.7c.2 0 .5 0 .8.6.3.7 1 2.5 1.1 2.7.1.2.1.4 0 .7-.1.2-.2.4-.4.6l-.4.5c-.2.2-.3.4-.2.7.2.4.8 1.5 1.8 2.4 1.2 1.2 2.3 1.6 2.6 1.7.3.1.5.1.7-.1.2-.2.8-.9 1-1.2.2-.3.4-.3.7-.2.3.1 2 1 2.4 1.2.3.2.5.2.6.4.1.2.1.9-.2 1.9z"/></svg>
                             <span>Share to WhatsApp</span>
                           </button>
@@ -5394,20 +5394,24 @@
         const val = prompt(`Completion status for:\n⚡ ${feeder}\n\nExamples: Ongoing, Completed, Suspended, Pending\nOr type any custom status:`, current);
         if(val === null) return; // cancelled
         const trimmed = val.trim();
-        if(trimmed){
-            feederCompletionStatus[feeder] = trimmed;
-        } else {
-            delete feederCompletionStatus[feeder];
+        if(!firebaseInitialized || !currentUser){
+            showStatus('Not connected — feeder status has NOT changed. Sign in as admin and try again.', 'error');
+            return;
         }
-        // Persist to Firebase
-        if(firebaseInitialized && currentUser){
-            const key = feeder.replace(/[.#$/[\]]/g,'_');
-            const ref = database.ref(`feederCompletionStatus/${key}`);
-            if(trimmed){ ref.set({feeder, status: trimmed}).catch(e=>console.error(e)); }
-            else { ref.remove().catch(e=>console.error(e)); }
-        }
-        renderFeederSummary();
-        showStatus(trimmed ? `Status set to "${trimmed}"` : 'Status cleared', 'success');
+        const key = feeder.replace(/[.#$/[\]]/g,'_');
+        const ref = database.ref(`feederCompletionStatus/${key}`);
+        const write = trimmed ? ref.set({feeder, status: trimmed}) : ref.remove();
+        write.then(() => {
+            if(trimmed) feederCompletionStatus[feeder] = trimmed;
+            else delete feederCompletionStatus[feeder];
+            renderFeederSummary();
+            try { if (typeof loRender === 'function') loRender(true); } catch(e) {}
+            try { if (typeof loRenderClassicPanel === 'function') loRenderClassicPanel(); } catch(e) {}
+            showStatus(trimmed ? `Status set to "${trimmed}"` : 'Status cleared', 'success');
+        }).catch(e => {
+            console.error(e);
+            showStatus('Could not save feeder status — it has NOT changed. Check admin sign-in / database rules and try again.', 'error');
+        });
     }
 
     async function loadFeederCompletionStatusFromCloud() {
@@ -5714,11 +5718,19 @@
                       || (reportResults.nysc.results||[]).length;
         if (!hasData) { showStatus('No dashboard data to export. Load a dashboard first.', 'error'); return null; }
 
-        // ── 0. Render both dashboards fresh (v20) ──────────────────────────
-        // The exported HTML carries the Command Centre AND the Live
-        // Operations Room with a switcher, whichever view is on screen.
-        try { if (typeof ccRenderAll === 'function') ccRenderAll(); } catch (e) { console.error(e); }
-        try { if (typeof loRender === 'function') loRender(true); } catch (e) { console.error(e); }
+        // ── 0. Per-view export (v20.2) ───────────────────────────────────
+        // Export ONLY the view currently open: Live Ops → Live Ops only,
+        // Command Centre → Command Centre only, Classic → Classic only.
+        // (Clock-In active exports Classic; the register never travels.)
+        const source0 = document.getElementById('dashboardCapture');
+        const activeView = (typeof liveOpsIsOn === 'function' && liveOpsIsOn()) || (source0 && source0.classList.contains('lo-on'))
+            ? 'liveops'
+            : (source0 && source0.classList.contains('cc-on')) ? 'cc' : 'classic';
+        const viewLabel = activeView === 'liveops' ? 'Live Operations Room'
+            : activeView === 'cc' ? 'Command Centre' : 'Classic';
+        if (activeView === 'cc') { try { if (typeof ccRenderAll === 'function') ccRenderAll(); } catch (e) { console.error(e); } }
+        if (activeView === 'liveops') { try { if (typeof loRender === 'function') loRender(true); } catch (e) { console.error(e); } }
+        if (activeView === 'classic') { try { if (typeof buildCallbackFormPanel === 'function') buildCallbackFormPanel(); } catch (e) {} }
 
         // ── 1. Clone the dashboardCapture div ──────────────────────────────
         const source = document.getElementById('dashboardCapture');
@@ -5738,6 +5750,15 @@
         // panes are rebuilt by the export's map init from embedded data.
         const ciRootClone = clone.querySelector('#clockInRoot');
         if (ciRootClone) ciRootClone.remove();
+        clone.querySelectorAll('.gis-hero-actions, .hero-datebar, #eihOpsPanel, input.eih-phone, .lo-callback-controls, #loNyscSwitch').forEach(el => el.remove());
+        if (activeView !== 'liveops') { const el = clone.querySelector('#liveOpsRoot'); if (el) el.remove(); }
+        if (activeView !== 'cc') {
+            ['#ccRoot', '#ccBg', '#ccXmasFw'].forEach(sel => { const el = clone.querySelector(sel); if (el) el.remove(); });
+        }
+        if (activeView !== 'classic') { const el = clone.querySelector('#legacyModeContent'); if (el) el.remove(); }
+        clone.classList.remove('lo-on', 'cc-on', 'ci-on');
+        if (activeView === 'liveops') clone.classList.add('lo-on');
+        if (activeView === 'cc') clone.classList.add('cc-on');
         clone.querySelectorAll('.leaflet-pane, .leaflet-control-container').forEach(el => el.remove());
         const loMapClone = clone.querySelector('#loMap');
         if (loMapClone) { loMapClone.removeAttribute('style'); loMapClone.className = 'lo-map'; loMapClone.innerHTML = ''; }
@@ -5828,7 +5849,7 @@
             const dateLabel = dateKey.includes('_to_')
                 ? `${dateKey.split('_to_')[0]} to ${dateKey.split('_to_')[1]}`
                 : dateKey;
-            pageTitleDisplay = `📊 ${formattedDay} GIS Enumeration & Asset Mapping Performance Dashboard (${dateLabel})`;
+            pageTitleDisplay = `📊 ${formattedDay} ${viewLabel} — GIS Enumeration & Asset Mapping (${dateLabel})`;
             pageTitle = pageTitleDisplay;
         }
         // Filename: e.g. "Friday 22nd May 2026 Teams Performance.html"
@@ -5838,8 +5859,8 @@
             filenameDate = formatDateFull(baseDate);
         }
         const filename = filenameDate
-            ? `${filenameDate} Teams Performance.html`
-            : `dashboard_export.html`;
+            ? `${filenameDate} ${viewLabel}.html`
+            : `${viewLabel} dashboard export.html`;
 
         // Replace the cloned header text with the full title
         const clonedHeader = clone.querySelector('#dashboardDateHeader');
@@ -5874,20 +5895,15 @@
             body.cc-export #dashboardCapture #ccBg .hl { fill:#f59e0b !important; fill-opacity:.18 !important; stroke:#d97706 !important; stroke-opacity:.45 !important; }
             body.cc-export #dashboardCapture #ccBg text { fill:#4338ca !important; fill-opacity:.55 !important; }
             body.cc-export #ccRoot .card { background: var(--p) !important; backdrop-filter: none !important; }
-            /* v20: both dashboards in one export, switcher on top.
-               Live Operations Room is the opening view. */
+            /* v20.2: per-view, mobile-compact export (like the phone site) */
             body.lo-export { background:#081522; }
-            /* v20.1: a light-theme export opens light — hero blended
-               to the light room, page behind it light too. */
             body.lo-export-light { background:#eef3f9; }
-            .lo-export-switch { display:flex; gap:7px; flex-wrap:wrap; margin:0 0 12px; }
-            .lo-export-switch button { border:1px solid #2a4862; background:#102940; color:#cfe0f0; border-radius:9px; padding:9px 13px; cursor:pointer; font-weight:700; font-size:13px; }
-            .lo-export-switch button.on { background:#0ea5a0; color:#041b25; border-color:#0ea5a0; }
-            body:not(.lo-export) .lo-export-switch button { border-color:#cbd5e1; background:#f1f5f9; color:#334155; }
-            body:not(.lo-export) .lo-export-switch button.on { background:#0ea5a0; color:#041b25; border-color:#0ea5a0; }
-            body.lo-export-light .lo-export-switch button { border-color:#cbd5e1; background:#ffffff; color:#334155; }
-            body.lo-export-light .lo-export-switch button.on { background:#0b7c78; color:#ffffff; border-color:#0b7c78; }
-            @media(max-width:768px){ body{ padding:10px; } }
+            #dashboardCapture { max-width:100%; }
+            img, svg, canvas { max-width:100%; }
+            table { max-width:100%; }
+            .tw, .lo-tablewrap { overflow-x:auto; -webkit-overflow-scrolling:touch; }
+            @media(max-width:768px){ body{ padding:8px; } #dashboardCapture{padding:8px!important;border-radius:12px} .gis-hero-inner{padding:16px 12px 18px!important} .gis-hero-title{font-size:1.25rem!important} table{font-size:10px} }
+            @media(max-width:480px){ body{padding:6px} }
         `;
         const fallbackCSS = `
             *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -5931,61 +5947,47 @@
             @media(max-width:768px){ body{ padding:10px; } table{ font-size:10px; } }
         `;
 
-        // v20: the export contains BOTH dashboards. The Command Centre
-        // script keys off the cc-on class, so set it just for that call,
-        // then leave the clone in Live Operations Room state (the
-        // opening view, with a switcher to Command Centre / Classic).
-        clone.classList.remove('ci-on');
-        clone.classList.add('cc-on');
-        const ccScriptHtml = (typeof ccExportScript === 'function') ? ccExportScript(clone) : '';
-        clone.classList.remove('cc-on');
-        clone.classList.add('lo-on');
-        /* v20.1: bake the active Live Ops theme into the clone so
-           the exported hero opens blended with the room below it
-           (dark navy or light) — no purple/pink flash. The NYSC
-           on/off state travels in the LO_EXPORT payload + CC
-           payload, as in v20. */
+        // v20.2: embed only the active view's script/CSS/payload.
         const loExportTheme = (typeof liveOpsCurrentTheme === 'function')
             ? liveOpsCurrentTheme() : 'dark';
-        clone.setAttribute('data-lo-theme', loExportTheme);
-        const loScriptHtml = (typeof liveOpsExportScript === 'function') ? liveOpsExportScript() : '';
-        const loCss = (typeof liveOpsExportCss === 'function') ? liveOpsExportCss() : '';
+        let ccScriptHtml = '', loScriptHtml = '', loCss = '';
+        if (activeView === 'cc') {
+            ccScriptHtml = (typeof ccExportScript === 'function') ? ccExportScript(clone) : '';
+        }
+        if (activeView === 'liveops') {
+            clone.setAttribute('data-lo-theme', loExportTheme);
+            loScriptHtml = (typeof liveOpsExportScript === 'function') ? liveOpsExportScript() : '';
+            loCss = (typeof liveOpsExportCss === 'function') ? liveOpsExportCss() : '';
+        }
+        const bodyClass = activeView === 'liveops'
+            ? 'lo-export' + (loExportTheme === 'light' ? ' lo-export-light' : '')
+            : activeView === 'cc' ? 'cc-export' : 'classic-export';
+        const leafletHead = activeView === 'liveops'
+            ? '<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">\n  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"><\/script>'
+            : '';
+        const settleScript = activeView === 'liveops'
+            ? "(function(){ var cap=document.getElementById('dashboardCapture'); if(cap){ cap.classList.remove('cc-on'); cap.classList.remove('ci-on'); cap.classList.add('lo-on'); cap.setAttribute('data-lo-theme',(window.LO_EXPORT&&LO_EXPORT.theme==='light')?'light':'dark'); } })();"
+            : activeView === 'cc'
+            ? "(function(){ var cap=document.getElementById('dashboardCapture'); if(cap){ cap.classList.remove('lo-on'); cap.classList.remove('ci-on'); cap.classList.add('cc-on'); } })();"
+            : "(function(){ var cap=document.getElementById('dashboardCapture'); if(cap){ cap.classList.remove('lo-on'); cap.classList.remove('cc-on'); cap.classList.remove('ci-on'); } })();";
 
         const htmlContent = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=1280, initial-scale=0.25, minimum-scale=0.1, maximum-scale=5.0, user-scalable=yes">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>${escapeHtml(pageTitle)}</title>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"><\/script>
+  ${leafletHead}
   <style>${liveCSS || fallbackCSS}</style>
-  <style>${exportCSS}${typeof CC_CSS==='string'?CC_CSS:''}${loCss}</style>
+  <style>${exportCSS}${activeView === 'cc' && typeof CC_CSS==='string' ? CC_CSS : ''}${loCss}</style>
 </head>
-<body class="lo-export${loExportTheme === 'light' ? ' lo-export-light' : ''}">
+<body class="${bodyClass}">
   <div style="max-width:1240px;margin:0 auto;">
-    <div class="lo-export-switch" role="navigation" aria-label="Dashboard views">
-      <button type="button" data-view="liveops" class="on" onclick="loExportSwitch('liveops')">📡 Live Operations Room</button>
-      <button type="button" data-view="cc" onclick="loExportSwitch('cc')">🛰️ Command Centre</button>
-      <button type="button" data-view="classic" onclick="loExportSwitch('classic')">🕰️ Classic</button>
-    </div>
     ${clone.outerHTML}
     ${loScriptHtml}
     ${ccScriptHtml}
-    <script>
-    function loExportSwitch(view){
-      var cap=document.getElementById('dashboardCapture');
-      document.querySelectorAll('.lo-export-switch button').forEach(function(b){ b.classList.toggle('on', b.getAttribute('data-view')===view); });
-      if(view==='cc'){ document.body.className='cc-export'; if(typeof ccApplyMode==='function') ccApplyMode(true); }
-      else if(view==='classic'){ document.body.className=''; if(typeof ccApplyMode==='function') ccApplyMode(false); if(typeof loExportClassic==='function') loExportClassic(); if(cap){ cap.classList.remove('lo-on'); cap.classList.remove('cc-on'); } }
-      else { document.body.className='lo-export'+(window.LO_EXPORT&&LO_EXPORT.theme==='light'?' lo-export-light':''); if(typeof ccApplyMode==='function') ccApplyMode(false); if(cap){ cap.classList.add('lo-on'); cap.setAttribute('data-lo-theme',(window.LO_EXPORT&&LO_EXPORT.theme==='light')?'light':'dark'); } }
-    }
-    /* Open on the Live Operations Room: ccInit turns the Command
-       Centre on while parsing; settle into Live Ops immediately,
-       hero blended to the exported theme. */
-    (function(){ var cap=document.getElementById('dashboardCapture'); if(cap){ cap.classList.remove('cc-on'); cap.classList.remove('ci-on'); cap.classList.add('lo-on'); cap.setAttribute('data-lo-theme',(window.LO_EXPORT&&LO_EXPORT.theme==='light')?'light':'dark'); } })();
-    <\/script>
+    <script>${settleScript}<\/script>
     <div style="margin-top:24px;padding-top:14px;border-top:2px dashed #d1d5db;text-align:center;">
       <div style="font-size:11px;color:#9ca3af;">
         📊 GIS Enumeration &amp; Asset Mapping Performance Dashboard &nbsp;·&nbsp; Exported ${new Date().toLocaleString()}
@@ -6005,7 +6007,7 @@
 </body>
 </html>`;
 
-        return { htmlContent, filename, pageTitleDisplay };
+        return { htmlContent, filename, pageTitleDisplay, activeView, viewLabel };
     }
 
     function exportToHTML() {
@@ -6023,7 +6025,7 @@
         a.click();
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
-        showStatus(`✅ HTML exported as ${filename}`, 'success');
+        showStatus(`✅ ${built.viewLabel || 'Current view'} exported as ${filename}`, 'success');
     }
 
     // Shares the exact same exported HTML file (same filename as Export HTML)
@@ -9453,7 +9455,14 @@ function renderTargetKpis() {
     const isDateRange = reportResults.isDateRange || false;
     const days = isDateRange ? perfExpectedDays() : 1;
     const target = perfDailyTarget() * days;
-    let met = 0, below = 0, working = 0, sum = 0, best = null, worst = null, excluded = 0;
+    let met = 0, below = 0, working = 0, sum = 0, best = null, worst = null, excluded = 0, perfExcluded = 0;
+    const opsSettings = (typeof window.eihOpsSettings === 'function') ? window.eihOpsSettings() : {};
+    const perfExclSet = {};
+    (opsSettings.perfExclusions || []).forEach(u => { perfExclSet[String(u).toLowerCase()] = true; });
+    const supKeys = opsSettings.supervisorKeys || {};
+    const squash = v => String(v || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+    const isPerfExcluded = r => !!(perfExclSet[String(r.username || '').toLowerCase()] ||
+        supKeys[squash(r.username)] || supKeys[squash(r.fullname)]);
     // Staff on special duty (supervision, office task, etc.) are flagged by a
     // manually typed custom Status and/or custom Remark. Their low/zero capture
     // count is expected, so they must never be counted as "Below target" nor
@@ -9464,6 +9473,7 @@ function renderTargetKpis() {
     };
     ['aedc', 'bss', 'nysc'].forEach(g => {
         ((reportResults[g] || {}).results || []).forEach(r => {
+            if (isPerfExcluded(r)) { perfExcluded++; return; }
             if (r.status && r.status !== 'present') return;
             if (onSpecialDuty(r)) { excluded++; return; }
             working++; sum += (r.total || 0);
@@ -9481,7 +9491,7 @@ function renderTargetKpis() {
     wrap.innerHTML =
         card('Target / staff', target, days > 1 ? `${perfDailyTarget()} × ${days} working days` : `${perfDailyTarget()} captures for the day`, '#2563eb') +
         card('Met target', met, `${compliance}% of ${working} working staff`, '#16a34a') +
-        card('Below target', below, excluded ? `need improvement · ${excluded} on special duty excluded` : 'need immediate improvement', '#dc2626') +
+        card('Below target', below, (excluded || perfExcluded) ? `need improvement · ${excluded} special duty · ${perfExcluded} supervisor/Feeder Maps/Underground excluded` : 'need immediate improvement', '#dc2626') +
         card('Avg captures / staff', avg, `monthly pace ${avg * PERF_TARGET.workingDays} vs ${PERF_TARGET.monthly}`, '#7c3aed') +
         card('Top today', best ? escapeHtml(best.fullname.split(' ')[0]) : '—', best ? `${best.total} captures` : '', '#0891b2') +
         card('Lowest today', worst ? escapeHtml(worst.fullname.split(' ')[0]) : '—', worst ? `${worst.total} captures` : '', '#b45309');
@@ -10127,8 +10137,26 @@ function cbfSourceSheets() {
    memory, so the table used to come back empty. We therefore store the
    scan result inside dashboards/{date} on save and replay it on load.
    --------------------------------------------------------------- */
+function cbfExemptZero() {
+    try {
+        if (typeof window.eihOpsSettings === 'function') return !!window.eihOpsSettings().callbackExemptZero;
+    } catch (e) {}
+    try { return JSON.parse(localStorage.getItem('eih.callbackExemptZero') || 'false') === true; } catch (e) { return false; }
+}
+function cbfAdjustRows(rows, ok, exemptZero) {
+    let zeroExempt = 0;
+    const kept = (rows || []).filter(r => {
+        if (!exemptZero) return true;
+        const numeric = String(r.rawForm == null ? '' : r.rawForm).replace(/[^0-9]/g, '');
+        if (numeric !== '' && Number(numeric) === 0) { zeroExempt++; return false; }
+        return true;
+    });
+    return { rows: kept, ok: (ok || 0) + zeroExempt, zeroExempt: zeroExempt };
+}
 function cbfBuildSnapshot() {
-    const res = cbfScan();
+    /* Snapshot always stores the FULL scan (zero included), so
+       toggling the exemption later can recompute either way. */
+    const res = cbfScan(false);
     if (!res.hasSource) return null;
     const clean = v => (v === undefined || v === null) ? '' : v;
     return {
@@ -10152,21 +10180,24 @@ function cbfResolveScan() {
     if (res.hasSource) return res;
     const snap = (typeof reportResults !== 'undefined' && reportResults.cbfSnapshot) || null;
     if (!snap) return res;
-    const rows = (typeof toArray === 'function' ? toArray(snap.rows || []) : (snap.rows || []))
+    const rawRows = (typeof toArray === 'function' ? toArray(snap.rows || []) : (snap.rows || []))
         .map(r => ({ ...r, reasons: (typeof toArray === 'function' ? toArray(r.reasons || []) : (r.reasons || [])) }))
         .filter(r => cbfDismissed.indexOf(r.key) === -1);
+    const adjusted = cbfAdjustRows(rawRows, snap.ok || 0, cbfExemptZero());
     return {
-        rows: rows,
+        rows: adjusted.rows,
         noAccessTotal: snap.noAccessTotal || 0,
-        ok: snap.ok || 0,
+        ok: adjusted.ok,
+        zeroExempt: adjusted.zeroExempt,
         hasSource: true,
         fromSnapshot: true,
         allSeen: {}
     };
 }
 
-function cbfScan() {
-    const result = { rows: [], noAccessTotal: 0, ok: 0, hasSource: false, allSeen: {} };
+function cbfScan(exemptOverride) {
+    const exemptZero = exemptOverride === undefined ? cbfExemptZero() : !!exemptOverride;
+    const result = { rows: [], noAccessTotal: 0, ok: 0, zeroExempt: 0, hasSource: false, allSeen: {} };
     const dateKey = (typeof reportResults !== 'undefined' && reportResults.dateKey) || '';
     let startD = null, endD = null;
     if (dateKey) {
@@ -10212,7 +10243,7 @@ function cbfScan() {
             const bldg = (row[bldgCol] || '').toString().trim();
 
             const numeric = rawForm.replace(/[^0-9]/g, '');
-            if (numeric) {
+            if (numeric && !(exemptZero && Number(numeric) === 0)) {
                 if (!seen[numeric]) seen[numeric] = [];
                 seen[numeric].push({ date: rowDate, username: username, cust: custNo });
             }
@@ -10228,6 +10259,9 @@ function cbfScan() {
     result.allSeen = seen;
 
     candidates.forEach(c => {
+        if (exemptZero && c.numeric !== '' && Number(c.numeric) === 0) {
+            result.ok++; result.zeroExempt++; return;
+        }
         const reasons = [];
         const upper = c.rawForm.toUpperCase();
         if (!c.rawForm) reasons.push('BLANK — no call-back form number entered');
@@ -10337,6 +10371,7 @@ function buildCallbackFormPanel() {
         cbfChip('No Access captures', res.noAccessTotal, '#1e40af', '#dbeafe') +
         cbfChip('Correctly pasted', res.ok, '#166534', '#dcfce7') +
         cbfChip('⚠ Flagged', res.rows.length, '#991b1b', '#fee2e2') +
+        (cbfExemptZero() ? cbfChip('Zero exempt', res.zeroExempt || 0, '#92400e', '#fef3c7') : '') +
         cbfChip('🗃️ Registered (all-time)', Object.keys(cbfRegistry).length, '#3730a3', '#e0e7ff');
 
     const regNoteEl = document.getElementById('cbfRegisterNote');
@@ -10365,7 +10400,8 @@ function buildCallbackFormPanel() {
     if (!res.hasSource) {
         alertEl.textContent = 'No call-back form details are on file for this date, and no customer enumeration file is currently loaded. Upload the customer enumeration file (or re-save this date) to run this audit.';
     } else if (!res.rows.length) {
-        alertEl.textContent = '✅ All "No Access" captures carry a valid call-back form number within the issued range (' + cbfConfig.start + '–' + cbfConfig.end + '). Well done.';
+        alertEl.textContent = '✅ All "No Access" captures carry a valid call-back form number within the issued range (' + cbfConfig.start + '–' + cbfConfig.end + ')' +
+            (cbfExemptZero() ? ' — zero callback numbers are currently exempt from flagging (' + (res.zeroExempt || 0) + ' exempt; Classic counts reflect the exemption)' : '') + '. Well done.';
     } else {
         const names = Array.from(new Set(res.rows.map(r => r.fullname)));
         alertEl.textContent =
@@ -10884,8 +10920,8 @@ document.addEventListener('DOMContentLoaded', () => {
     gisDtMap={}; gisDtArr=[];
     var from=(typeof reportResults!=='undefined' && reportResults && reportResults.dateKey) || '';
     var to=(typeof reportResults!=='undefined' && reportResults && reportResults.endDateKey) || from;
-    var p={ dss:compact(uploadedData.dss, from, to), ht:compact(uploadedData.ht, from, to), lt:compact(uploadedData.lt, from, to), cust:compact(uploadedData.cust, from, to) };
-    var n=p.dss.length+p.ht.length+p.lt.length+p.cust.length;
+    var p={ dss:compact(uploadedData.dss, from, to), ht:compact(uploadedData.ht, from, to), lt:compact(uploadedData.lt, from, to), cust:compact(uploadedData.cust, from, to), issues:compact(uploadedData.issues, from, to) };
+    var n=p.dss.length+p.ht.length+p.lt.length+p.cust.length+p.issues.length;
     return n? { points:p, count:n, savedAt:Date.now(), dts:gisDtArr } : null;
   }
   function idb(){ return new Promise(function(res,rej){ var q=indexedDB.open('eih-gis',1); q.onupgradeneeded=function(){ q.result.createObjectStore('points'); }; q.onsuccess=function(){ res(q.result); }; q.onerror=function(){ rej(q.error); }; }); }
@@ -11302,6 +11338,41 @@ function ccNyscOn() {
   try { return localStorage.getItem('eih.nyscEnabled') === '1'; } catch (e) { return false; }
 }
 function ccActiveGroups() { return ccNyscOn() ? CC_GR : CC_GR.filter(g => g !== 'nysc'); }
+/* v20.2 operational settings: performance exclusions + callback
+   visibility. Live page reads live-ops.js state; exported CC
+   reads CC_EXPORT.opsSettings. */
+function ccOpsSettings() {
+  try { if (typeof window !== 'undefined' && window.CC_EXPORT && window.CC_EXPORT.opsSettings) return window.CC_EXPORT.opsSettings; } catch (e) {}
+  try { if (typeof window !== 'undefined' && typeof window.eihOpsSettings === 'function') return window.eihOpsSettings(); } catch (e) {}
+  try {
+    return {
+      perfExclusions: JSON.parse(localStorage.getItem('eih.perfExclusions') || '[]'),
+      callbackExemptZero: JSON.parse(localStorage.getItem('eih.callbackExemptZero') || 'false') === true,
+      showCallbackAudit: JSON.parse(localStorage.getItem('eih.showCallbackAudit') || 'true') !== false,
+      supervisorKeys: {}
+    };
+  } catch (e) { return { perfExclusions: [], showCallbackAudit: true, supervisorKeys: {} }; }
+}
+function ccSquash(v) { return String(v || '').trim().toLowerCase().replace(/[^a-z0-9]/g, ''); }
+function ccPerfExcluded(r) {
+  try {
+    if (r && r.perfExcluded) return true;
+    const st = (typeof ccOpsSettings === 'function') ? ccOpsSettings() : {};
+    const excl = {};
+    (st.perfExclusions || []).forEach(u => { excl[String(u).toLowerCase()] = true; });
+    const sup = st.supervisorKeys || {};
+    return !!(excl[String((r && r.username) || '').toLowerCase()] ||
+      sup[ccSquash(r && r.username)] || sup[ccSquash(r && r.fullname)]);
+  } catch (e) { return false; }
+}
+function ccDutyLabel(r) {
+  try {
+    const st = (typeof ccOpsSettings === 'function') ? ccOpsSettings() : {};
+    const sup = st.supervisorKeys || {};
+    if (sup[ccSquash(r && r.username)] || sup[ccSquash(r && r.fullname)]) return 'Supervisor — excluded from daily performance count';
+  } catch (e) {}
+  return ccPerfExcluded(r) ? 'Feeder Maps / Underground duty — excluded from count' : '';
+}
 /* Display-only feeder-name shortening (v13) — same rule as shortFeederName
    in the main script (part after the LAST "33KV"). Duplicated here, not
    imported, because this whole script is embedded verbatim into exported
@@ -11407,7 +11478,7 @@ function ccStatusOv(r) {
 }
 /* 'off' = absent / excused / sick / supervision, OR present but on a manually-typed special duty.
    Such rows must never be counted as "Below target" / "Met target". */
-function ccRowKey(r, T) { return r.status !== 'present' ? 'off' : ccStatusOv(r) ? 'off' : r.total >= T ? 'met' : 'below'; }
+function ccRowKey(r, T) { return (typeof ccPerfExcluded === 'function' && ccPerfExcluded(r)) ? 'off' : r.status !== 'present' ? 'off' : ccStatusOv(r) ? 'off' : r.total >= T ? 'met' : 'below'; }
 function ccTarget() { try { return (typeof perfDailyTarget === 'function' && perfDailyTarget()) || 30; } catch (e) { return 30; } }
 function ccRange() { const s = reportResults.dateKey || null; return [s, reportResults.endDateKey || s]; }
 function ccFeeder(r) {
@@ -11416,7 +11487,7 @@ function ccFeeder(r) {
 }
 function ccRows() {
   const out = [];
-  ccActiveGroups().forEach(g => ((reportResults[g] && reportResults[g].results) || []).forEach(r => { if (ccG === 'ALL' || CC_GN[g] === ccG) out.push(Object.assign({}, r, { g, f: r.total > 0 && r.status === 'present' ? ccFeeder(r) : '' })); }));
+  ccActiveGroups().forEach(g => ((reportResults[g] && reportResults[g].results) || []).forEach(r => { if (ccG === 'ALL' || CC_GN[g] === ccG) out.push(Object.assign({}, r, { g, f: r.total > 0 && r.status === 'present' ? ccFeeder(r) : '', perfExcluded: (typeof ccPerfExcluded === 'function' ? ccPerfExcluded(r) : false), dutyLabel: (typeof ccDutyLabel === 'function' ? ccDutyLabel(r) : '') })); }));
   return out;
 }
 function ccFeederEntries() {
@@ -11436,7 +11507,7 @@ function ccLb() {
   const T = ccTarget(), v = ccView().filter(r => r.status === 'present' && r.total > 0).sort((a, b) => b.total - a.total).slice(0, 12), el = document.getElementById('ccLb'), tt = document.getElementById('ccLbT');
   if (!el) return; if (tt) tt.textContent = ccSel ? 'Leaderboard · ' + ccSel : 'Leaderboard · top 12';
   const medal = ['🥇', '🥈', '🥉'];
-  el.innerHTML = v.map((r, i) => `<div class="row"><span>${i < 3 ? medal[i] : i + 1}</span><div><span title="${ccE(r.f || '')}" style="color:${CC_COL[Math.max(0, ccFeederEntries().findIndex(x => x[0] === r.f)) % CC_COL.length]}">●</span> ${ccE(r.fullname)} <small style="color:var(--mu)">${CC_GN[r.g]}</small><div class="bar"><i style="width:${Math.min(r.total / T * 100, 100)}%;background:${r.total >= T ? 'linear-gradient(90deg,#34d399,#a3e635)' : r.g === 'aedc' ? 'linear-gradient(90deg,#f472b6,#fb923c)' : 'linear-gradient(90deg,#22d3ee,#818cf8)'}"></i></div></div><em>${r.total}</em></div>`).join('') || '<div class="al">No captures for this view yet.</div>';
+  el.innerHTML = v.map((r, i) => `<div class="row"><span>${i < 3 ? medal[i] : i + 1}</span><div><span title="${ccE(r.f || '')}" style="color:${CC_COL[Math.max(0, ccFeederEntries().findIndex(x => x[0] === r.f)) % CC_COL.length]}">●</span> ${ccE(r.fullname)} <small style="color:var(--mu)">${CC_GN[r.g]}</small>${r.dutyLabel ? `<div style="color:var(--wa);font-size:10px;font-weight:700">${ccE(r.dutyLabel)}</div>` : ''}<div class="bar"><i style="width:${Math.min(r.total / T * 100, 100)}%;background:${r.total >= T ? 'linear-gradient(90deg,#34d399,#a3e635)' : r.g === 'aedc' ? 'linear-gradient(90deg,#f472b6,#fb923c)' : 'linear-gradient(90deg,#22d3ee,#818cf8)'}"></i></div></div><em>${r.total}</em></div>`).join('') || '<div class="al">No captures for this view yet.</div>';
 }
 function ccTxt(id) { const e = document.getElementById(id); return e ? (e.innerText || e.textContent || '').trim() : ''; }
 function ccClone(el) {
@@ -11454,7 +11525,10 @@ function ccAlerts() {
   if (!document.getElementById('ccAl1')) return;
   const a1 = document.getElementById('ccAl1'); if (!a1) return;
   if (window.CC_EXPORT) {
-    a1.innerHTML = CC_EXPORT.al1; const b = document.getElementById('ccAl2'); if (b) b.innerHTML = CC_EXPORT.al2;
+    a1.innerHTML = CC_EXPORT.al1; const b = document.getElementById('ccAl2');
+    const card = document.getElementById('ccCallbackCard');
+    if (ccOpsSettings().showCallbackAudit === false) { if (card) card.style.display = 'none'; if (b) b.innerHTML = ''; }
+    else if (b) b.innerHTML = CC_EXPORT.al2;
     const c = document.getElementById('ccAl3'); if (c) c.innerHTML = CC_EXPORT.al3; const c2 = document.getElementById('ccAl3c'); if (c2) c2.style.display = CC_EXPORT.al3show ? '' : 'none';
     return;
   }
@@ -11467,7 +11541,12 @@ function ccAlerts() {
     a1.innerHTML = `<div class="cc-fig"><div><b>${staff}</b><span>staff flagged</span></div><div><b>${poles}</b><span>poles outside assigned feeder</span></div></div>` + ccMore('ccAl1', inner);
   } else a1.innerHTML = '<div class="al">✅ No unauthorized mapping flagged for this report.</div>';
   const a2 = document.getElementById('ccAl2'), cr = document.getElementById('cbfTableBody'), crows = cr ? [...cr.rows].filter(r => r.cells.length >= 6) : [], sm = document.getElementById('cbfSummary'), ctx = ccTxt('cbfAlertText');
-  if (a2) {
+  const cbCard = document.getElementById('ccCallbackCard');
+  if (ccOpsSettings().showCallbackAudit === false) {
+    if (cbCard) cbCard.style.display = 'none';
+    if (a2) a2.innerHTML = '';
+  } else if (a2) {
+    if (cbCard) cbCard.style.display = '';
     if (sm && (sm.textContent.trim() || ctx)) {
       const inner = ccClone(document.getElementById('cbfAlertText')) + (cr ? '<div style="height:8px"></div>' + ccClone(cr.closest('table')) : '');
       a2.innerHTML = `<div class="cc-fig"><div><b>${crows.length}</b><span>flagged forms</span></div></div><div class="cc-classic" style="background:transparent;padding:0">${ccClone(sm)}</div>` + ccMore('ccAl2', inner);
@@ -11480,7 +11559,7 @@ function ccAttendance() {
   const rows = ccRows(), c = s => rows.filter(r => r.status === s).length, ic = { absent: '🚫', sick: '🤒', excused: '📝', supervision: '🕵️' };
   document.getElementById('ccAttT').textContent = `Attendance · ${c('present')} present · ${c('absent')} absent · ${c('excused')} excused · ${c('sick')} sick · ${c('supervision')} on supervision`;
   const chips = rows.filter(r => r.status !== 'present').map(r => `<span>${ic[r.status] || '•'} ${ccE(r.fullname)}${ccRem(r) ? ' — <b class="cc-manual">' + ccE(ccRem(r)) + '</b>' : (r.status === 'excused' && r.excuseRemark ? ' — ' + ccE(r.excuseRemark) : '')}${ccNcPending(r) ? ' — <b style="color:var(--wa)">⚠️ ' + ccE(ccNcPending(r)) + '</b>' : ''}</span>`)
-    .concat(rows.filter(r => r.status === 'present' && !r.total).map(r => { const cs = ccStatusOv(r); return `<span>🟡 ${ccE(r.fullname)} · ${cs ? ccE(cs) : 'zero entries'}${ccRem(r) ? ' — <b class="cc-manual">' + ccE(ccRem(r)) + '</b>' : ''}${ccNcPending(r) ? ' — <b style="color:var(--wa)">⚠️ ' + ccE(ccNcPending(r)) + '</b>' : ''}</span>`; }));
+    .concat(rows.filter(r => r.status === 'present' && !r.total && !r.perfExcluded).map(r => { const cs = ccStatusOv(r); return `<span>🟡 ${ccE(r.fullname)} · ${cs ? ccE(cs) : 'zero entries'}${ccRem(r) ? ' — <b class="cc-manual">' + ccE(ccRem(r)) + '</b>' : ''}${ccNcPending(r) ? ' — <b style="color:var(--wa)">⚠️ ' + ccE(ccNcPending(r)) + '</b>' : ''}</span>`; }));
   document.getElementById('ccCh').innerHTML = chips.join('') || '<span>🎉 Everyone present with captures</span>';
 }
 function ccTable() {
@@ -11496,14 +11575,15 @@ function ccTable() {
     out += `<div class="gt"><b>${CC_GN[g]} Enumerators</b> <span style="color:var(--mu)">(${r.length})</span></div><div class="tw"><table><thead><tr><th rowspan="2">S/N</th><th rowspan="2">Full Name</th><th rowspan="2">DT/DSS</th><th rowspan="2">HT</th><th colspan="2">Customer</th><th rowspan="2">LT</th><th rowspan="2">Issues</th><th rowspan="2">Total</th><th rowspan="2">Status</th><th rowspan="2">Feeder</th><th rowspan="2">Remark</th></tr><tr><th>Cust</th><th style="font-size:10px;line-height:1.25" title="Not Connected captures — total shown; approved ones count in Cust / Total, pending ones do not">Not<br>Connected</th></tr></thead><tbody>`
       + r.map((x, i) => {
         const p = Math.round((x.total || 0) / T * 100); let st, rm = '—'; const cr = ccRem(x); const cs = ccStatusOv(x);
-        if (x.status !== 'present') { st = `<span class="bd ${x.status === 'supervision' ? 'su' : 'ab'}">${lbl[x.status] || x.status}</span>`; rm = ccE(x.excuseRemark || '') + (x.status === 'excused' && x.excuseApproval ? ` (${ccE(x.excuseApproval)})` : '') || '—'; }
+        if (x.perfExcluded) { st = `<span class="bd no">Excluded from count</span>`; rm = ccE(x.dutyLabel || 'Excluded from daily performance count'); }
+        else if (x.status !== 'present') { st = `<span class="bd ${x.status === 'supervision' ? 'su' : 'ab'}">${lbl[x.status] || x.status}</span>`; rm = ccE(x.excuseRemark || '') + (x.status === 'excused' && x.excuseApproval ? ` (${ccE(x.excuseApproval)})` : '') || '—'; }
         else if (cs) { st = `<span class="bd cs">${ccE(cs)}</span>`; rm = `${p}% of target (${p > 100 ? 'EXCEEDED' : p === 100 ? 'MET' : 'NOT MET'})` + (!x.total && x.zeroRemark ? ' · ' + ccE(x.zeroRemark) : ''); }
         else { st = `<span class="bd ${x.total >= T ? 'ok' : 'no'}">${x.total} ✓ (${p}%)</span>`; rm = `${p}% of target (${p > 100 ? 'EXCEEDED' : p === 100 ? 'MET' : 'NOT MET'})` + (!x.total && x.zeroRemark ? ' · ' + ccE(x.zeroRemark) : ''); }
         if (cr) rm = `<b class="cc-manual">📝 ${ccE(cr)}</b>`;
         const pend = ccNcPending(x);
         if (pend) rm = (rm === '—' ? '' : rm + ' · ') + `<span style="color:var(--wa);font-weight:700;">⚠️ ${ccE(pend)}</span>`;
         const di = ccDirectIndirectLines(x);
-        return `<tr><td class="n">${i + 1}</td><td>${ccE(x.fullname)}</td><td class="n">${z(x.dss)}</td><td class="n">${z(x.ht)}</td><td class="n">${(x.cust || di) ? (x.cust || 0) : '-'}${(x.notConnApproved || 0) > 0 ? ` <span style="color:var(--ok);font-size:10px;">(+${x.notConnApproved})</span>` : ''}${di}</td><td class="n" style="background:rgba(255,255,255,0.08)">${ccNotConnCell(x)}</td><td class="n">${z(x.lt)}</td><td class="n">${z(x.issues)}</td><td class="n"><b>${x.total || 0}</b></td><td>${st}</td><td>${x.f ? `<span title="${ccE(x.f)}" data-full-feeder="${ccE(x.f)}">⚡ ${ccE(shortFeederName(x.f))}</span>` + ccFeederBadge(x.f) : '—'}</td><td>${rm}</td></tr>`;
+        return `<tr><td class="n">${i + 1}</td><td>${ccE(x.fullname)}${x.dutyLabel ? `<span style="display:block;font-size:10px;color:var(--wa);font-weight:700">${ccE(x.dutyLabel)}</span>` : ''}</td><td class="n">${z(x.dss)}</td><td class="n">${z(x.ht)}</td><td class="n">${(x.cust || di) ? (x.cust || 0) : '-'}${(x.notConnApproved || 0) > 0 ? ` <span style="color:var(--ok);font-size:10px;">(+${x.notConnApproved})</span>` : ''}${di}</td><td class="n" style="background:rgba(255,255,255,0.08)">${ccNotConnCell(x)}</td><td class="n">${z(x.lt)}</td><td class="n">${z(x.issues)}</td><td class="n"><b>${x.total || 0}</b></td><td>${st}</td><td>${x.f ? `<span title="${ccE(x.f)}" data-full-feeder="${ccE(x.f)}">⚡ ${ccE(shortFeederName(x.f))}</span>` + ccFeederBadge(x.f) : '—'}</td><td>${rm}</td></tr>`;
       }).join('') + `</tbody><tfoot><tr><td></td><td>TOTAL (${r.length})</td>${keys.map(k => `<td class="n">${k === 'cust' ? ccCustFooterCell(r, t(k)) : k === 'notConn' ? ccNotConnFooterCell(r) : t(k)}</td>`).join('')}<td colspan="3"></td></tr></tfoot></table></div>`;
   });
   if (ccG === 'ALL' && !ccSel && !ccST && !q) { const ncP = Math.max(0, ncGtT - ncGtA), ncBits = []; if (ncGtA > 0) ncBits.push(`✓ ${ncGtA} approved`); if (ncP > 0) ncBits.push(`${ncP} pending`); out += `<div class="gt"><b>Grand Total</b> — DT/DSS ${gt[0]} · HT ${gt[1]} · Customers ${gt[2]} · Not Connected ${ncGtT}${ncBits.length ? ` (${ncBits.join(' · ')})` : ''} · LT ${gt[4]} · Issues ${gt[5]} · <b style="color:var(--ac)">${gt[6]}</b></div>`; }
@@ -11522,7 +11602,7 @@ function ccRenderAll() {
 <div class="cc-grid" id="ccDetail" style="grid-column:1/-1"></div>
 <div class="card" style="grid-column:1/-1;--k:#a3e635"><h2>Staff performance breakdown · target ${ccTarget()}/day</h2><div class="tools"><input id="ccQ" placeholder="🔍 Search staff or feeder…" value="${ccE(ccQv)}" oninput="ccSetQ(this.value)"><span id="ccSf">${[['', 'All'], ['met', 'Met target'], ['below', 'Below'], ['off', 'Absent / Excused / Supervision / Special duty']].map(([k, l]) => `<button class="${k === ccST ? 'on' : ''}" onclick="ccSetST('${k}')">${l}</button>`).join(' ')}</span></div><div id="ccTbl"></div></div>
 <div class="card alert" style="--k:#fb7185"><h2>⚠ Unauthorized mapping</h2><div id="ccAl1"></div></div>
-<div class="card alert" style="border-color:var(--wa);--k:#fbbf24"><h2>📄 Call-back form audit</h2><div id="ccAl2"></div></div>
+<div class="card alert" id="ccCallbackCard" style="border-color:var(--wa);--k:#fbbf24"><h2>📄 Call-back form audit</h2><div id="ccAl2"></div></div>
 <div class="card" style="grid-column:1/-1;--k:#a78bfa"><h2 id="ccAttT">Attendance</h2><div class="chips" id="ccCh"></div></div>
 <div class="card" id="ccAl3c" style="grid-column:1/-1;--k:#fb923c"><h2>📣 Issue log reminder</h2><div id="ccAl3"></div></div>
 </div>`;
@@ -11544,7 +11624,7 @@ function ccExportScript(clone) {
     const rr = { aedc: { results: rows('aedc') }, bss: { results: rows('bss') }, nysc: { results: rows('nysc') }, dateKey: reportResults.dateKey, endDateKey: reportResults.endDateKey, formattedDate: reportResults.formattedDate, ccDt: reportResults.ccDt || null };
     const fcs = (typeof feederCompletionStatus !== 'undefined' && feederCompletionStatus) ? feederCompletionStatus : {};
     const g = id => { const x = document.getElementById(id); return x ? x.innerHTML : ''; }, c3 = document.getElementById('ccAl3c');
-    const payload = { on: true, target: ccTarget(), nyscEnabled: ccNyscOn(), rr, fcs, al1: g('ccAl1'), al2: g('ccAl2'), al3: g('ccAl3'), al3show: !c3 || c3.style.display !== 'none' };
+    const opsSettings = ccOpsSettings(); const payload = { on: true, target: ccTarget(), nyscEnabled: ccNyscOn(), opsSettings, rr, fcs, al1: g('ccAl1'), al2: opsSettings.showCallbackAudit === false ? '' : g('ccAl2'), al3: g('ccAl3'), al3show: !c3 || c3.style.display !== 'none' };
     const stubs = "var reportResults=CC_EXPORT.rr,fvSessionOverrides={},feederLookup={},userFeederData={},firebaseInitialized=false;"
       + "function escapeHtml(s){return String(s==null?'':s).replace(/[&<>\"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]})}"
       + "function perfDailyTarget(){return CC_EXPORT.target}function getTopFeeder(){return ''}function showStatus(){}function updateDashboard(){}async function loadFeederLookupFromCloud(){}";

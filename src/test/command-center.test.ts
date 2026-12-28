@@ -506,7 +506,7 @@ describe("Command Center Christmas themes (v13)", () => {
     expect(ccScript).toContain("const on = ccTheme === 'christmas' || ccTheme === 'christmas-light'");
     // The export embeds the whole ccScript, so the fireworks animate in the exported HTML too.
     expect(html).toContain("document.getElementById('ccScript').textContent");
-    expect(html).toContain("<style>${exportCSS}${typeof CC_CSS==='string'?CC_CSS:''}${loCss}</style>");
+    expect(html).toContain("<style>${exportCSS}${activeView === 'cc' && typeof CC_CSS==='string' ? CC_CSS : '' }${loCss}</style>".replace(" }","}"));
     // The export builder strips chart canvases but keeps both fireworks canvases.
     expect(html).toContain("clone.querySelectorAll('canvas:not(#ccXmasFw):not(#ccNetFw)')");
   });

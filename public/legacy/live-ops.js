@@ -102,8 +102,12 @@
          staffIdOf(username) -> string
          ovOf(username) -> {customStatus, customRemark}
        Rows are copies; reportResults is never mutated. */
+    function squashKey(s) { return String(s || '').trim().toLowerCase().replace(/[^a-z0-9]/g, ''); }
     function collectRows(report, opts) {
         opts = opts || {};
+        var perfExclusions = {};
+        (opts.perfExclusions || []).forEach(function (u) { perfExclusions[String(u || '').toLowerCase()] = true; });
+        var supervisorKeys = opts.supervisorKeys || {};
         var active = [], nysc = [];
         GROUPS.forEach(function (g) {
             var results = (report && report[g] && report[g].results) || [];
@@ -128,12 +132,17 @@
                     feederAssigned: f.assigned || '',
                     feederWorked: f.worked || '',
                     feeder: f.worked || f.assigned || '',
+                    supervisor: !!(supervisorKeys[squashKey(r.username)] || supervisorKeys[squashKey(r.fullname)]),
+                    perfExcluded: false, dutyLabel: '',
                     customStatus: String(r.customStatus || ov.customStatus || '').trim(),
                     customRemark: String(r.customRemark || ov.customRemark || '').trim(),
                     zeroRemark: String(r.zeroRemark || '').trim(),
                     excuseRemark: String(r.excuseRemark || '').trim(),
                     excuseApproval: String(r.excuseApproval || '').trim()
                 };
+                row.perfExcluded = !!(row.supervisor || perfExclusions[String(row.username || '').toLowerCase()]);
+                row.dutyLabel = row.supervisor ? 'Supervisor — excluded from daily performance count'
+                    : (row.perfExcluded ? 'Feeder Maps / Underground duty — excluded from count' : '');
                 if (g === 'nysc' && !opts.nyscEnabled) nysc.push(row);
                 else active.push(row);
             });
@@ -147,6 +156,7 @@
        counted Below target. */
     function isSpecialDuty(r) { return !!(r.customStatus || r.customRemark); }
     function rowKey(r, target) {
+        if (r.perfExcluded) return 'off';
         if (r.status !== 'present') return 'off';
         if (isSpecialDuty(r)) return 'off';
         return r.total >= target ? 'met' : 'below';
@@ -158,12 +168,13 @@
 
     function sumRows(rows) {
         var t = {
-            staff: rows.length, captures: 0, customers: 0, custDirect: 0, custIndirect: 0,
+            staff: 0, totalStaff: rows.length, perfExcluded: 0, captures: 0, customers: 0, custDirect: 0, custIndirect: 0,
             hasSplit: false, dss: 0, ht: 0, lt: 0, issues: 0,
             notConnTotal: 0, notConnApproved: 0, notConnPending: 0,
             present: 0, absent: 0, sick: 0, excused: 0, supervision: 0, zeroPresent: 0
         };
         rows.forEach(function (r) {
+            if (r.perfExcluded) t.perfExcluded++; else t.staff++;
             t.captures += r.total; t.customers += r.cust;
             if (r.custDirect !== null || r.custIndirect !== null) {
                 t.hasSplit = true;
@@ -173,8 +184,8 @@
             t.notConnTotal += r.notConnTotal;
             t.notConnApproved += r.notConnApproved;
             t.notConnPending += r.notConnPending;
-            if (t[r.status] !== undefined) t[r.status]++;
-            if (r.status === 'present' && r.total === 0) t.zeroPresent++;
+            if (!r.perfExcluded && t[r.status] !== undefined) t[r.status]++;
+            if (!r.perfExcluded && r.status === 'present' && r.total === 0) t.zeroPresent++;
         });
         return t;
     }
@@ -182,8 +193,9 @@
     /* Target figures with Classic's exact semantics:
        working = present and not on special duty. */
     function targetFigures(rows, target) {
-        var met = 0, below = 0, working = 0, excluded = 0, sum = 0;
+        var met = 0, below = 0, working = 0, excluded = 0, perfExcluded = 0, sum = 0;
         rows.forEach(function (r) {
+            if (r.perfExcluded) { perfExcluded++; return; }
             if (r.status !== 'present') return;
             if (isSpecialDuty(r)) { excluded++; return; }
             working++; sum += r.total;
@@ -191,7 +203,7 @@
         });
         return {
             target: target, met: met, below: below, working: working,
-            excluded: excluded,
+            excluded: excluded, perfExcluded: perfExcluded,
             compliancePct: working ? Math.round((met / working) * 100) : 0,
             avg: working ? Math.round(sum / working) : 0,
             groupTarget: working * target,
@@ -261,57 +273,91 @@
         var statusMap = input.statusMap || {};
         var assigned = input.assigned || {};
         var worked = input.worked || {};
-        var target = num(input.target) || 30;
-        var names = {};
-        Object.keys(statusMap).forEach(function (f) { if (f) names[f] = 1; });
-        (input.lookupNames || []).forEach(function (f) { if (f) names[f] = 1; });
-        Object.keys(assigned).forEach(function (f) { if (f) names[f] = 1; });
-        Object.keys(worked).forEach(function (f) { if (f) names[f] = 1; });
-
-        var anyCust = Object.keys(worked).some(function (f) { return num(worked[f].cust) > 0; });
-        var entries = Object.keys(names).map(function (f) {
+        var countedByFeeder = input.countedByFeeder || {};
+        var target = input.target || 30;
+        var known = {};
+        Object.keys(statusMap).forEach(function (f) { if (f) known[f] = true; });
+        (input.lookupNames || []).forEach(function (f) { if (f) known[f] = true; });
+        Object.keys(assigned).forEach(function (f) { if (f) known[f] = true; });
+        Object.keys(worked).forEach(function (f) { if (f) known[f] = true; });
+        var knownFeeders = Object.keys(known).sort();
+        var selected;
+        if (Array.isArray(input.selectedFeeders)) {
+            selected = input.selectedFeeders.filter(function (f) { return !!f; });
+        } else {
+            selected = knownFeeders.filter(function (f) { return /ongoing/i.test(statusMap[f] || ''); });
+        }
+        var seenSel = {};
+        selected = selected.filter(function (f) { if (seenSel[f]) return false; seenSel[f] = true; return true; });
+        var topFeeder = '', topSub = -1, topCap = -1;
+        selected.forEach(function (f) {
+            var w = worked[f] || {};
+            var sub = w.custSubmissions != null ? (w.custSubmissions || 0) : (w.cust || 0);
+            var cap = w.captures || 0;
+            if (sub > topSub || (sub === topSub && cap > topCap)) { topFeeder = f; topSub = sub; topCap = cap; }
+        });
+        if (topSub <= 0) topFeeder = '';
+        var entries = selected.map(function (f) {
             var w = worked[f] || {};
             var enumerators = (assigned[f] || []).slice();
-            (w.names || []).forEach(function (n) {
-                if (enumerators.indexOf(n) === -1) enumerators.push(n);
-            });
-            var captures = num(w.captures), cust = num(w.cust);
-            var hasSubmissions = anyCust ? cust > 0 : captures > 0;
-            var denom = enumerators.length * target;
+            (w.names || w.enumerators || []).forEach(function (n) { if (enumerators.indexOf(n) === -1) enumerators.push(n); });
+            enumerators.sort();
+            var countedEnumerators = countedByFeeder[f] != null ? countedByFeeder[f] : enumerators.length;
+            var captures = w.captures || 0;
+            var custSubmissions = w.custSubmissions != null ? (w.custSubmissions || 0) : (w.cust || 0);
+            var denom = countedEnumerators * target;
+            var rawStatus = statusMap[f] || '';
+            var isTop = f === topFeeder;
             return {
-                feeder: f,
-                status: String(statusMap[f] || ''),
-                enumerators: enumerators.sort(),
-                assignedCount: (assigned[f] || []).length,
-                captures: captures, cust: cust,
-                dss: num(w.dss), ht: num(w.ht), lt: num(w.lt), issues: num(w.issues),
-                hasSubmissions: hasSubmissions,
-                isAssigned: (assigned[f] || []).length > 0,
-                progressPct: denom ? Math.min(100, Math.round((captures / denom) * 100)) : 0
+                feeder: f, status: rawStatus,
+                displayStatus: isTop ? 'Ongoing' : (rawStatus || '—'),
+                isTop: isTop,
+                enumerators: enumerators, countedEnumerators: countedEnumerators,
+                captures: captures, cust: w.cust || 0, custSubmissions: custSubmissions,
+                dss: w.dss || 0, ht: w.ht || 0, lt: w.lt || 0, issues: w.issues || 0,
+                hasWork: captures > 0, hasSubmissions: custSubmissions > 0,
+                progressPct: denom > 0 ? Math.min(100, Math.round((captures / denom) * 100)) : 0
             };
         });
-        var byActivity = function (a, b) {
-            if (b.captures !== a.captures) return b.captures - a.captures;
-            return String(a.feeder).localeCompare(String(b.feeder));
-        };
-        var total = entries.slice().sort(byActivity);
-        var assignedList = entries.filter(function (e) { return e.isAssigned; }).sort(byActivity);
-        var submissions = entries.filter(function (e) { return e.hasSubmissions; }).sort(byActivity);
-        var pending = assignedList.filter(function (e) { return !e.hasSubmissions; }).sort(byActivity);
+        entries.sort(function (a, b) {
+            if (a.isTop !== b.isTop) return a.isTop ? -1 : 1;
+            return (b.captures - a.captures) || a.feeder.localeCompare(b.feeder);
+        });
+        var assignedList = entries.filter(function (e) { return e.hasWork; });
+        var submissionsList = entries.filter(function (e) { return e.hasSubmissions; });
+        var pendingList = entries.filter(function (e) { return !e.hasWork; });
         return {
-            total: total, assigned: assignedList,
-            submissions: submissions, pending: pending,
-            counts: {
-                total: total.length, assigned: assignedList.length,
-                submissions: submissions.length, pending: pending.length
-            },
-            progressPct: assignedList.length
-                ? Math.round((submissions.filter(function (e) { return e.isAssigned; }).length / assignedList.length) * 100)
-                : 0,
-            submissionsBasis: anyCust ? 'customer-enumeration captures' : 'captures'
+            total: entries, assigned: assignedList,
+            submissions: submissionsList, pending: pendingList,
+            counts: { total: entries.length, assigned: assignedList.length,
+                submissions: submissionsList.length, pending: pendingList.length },
+            progressPct: entries.length ? Math.round((submissionsList.length / entries.length) * 100) : 0,
+            entries: entries, knownFeeders: knownFeeders,
+            selectedFeeders: selected, topFeeder: topFeeder,
+            selectionIsDefault: !Array.isArray(input.selectedFeeders),
+            submissionsBasis: 'customer-enumeration submissions'
         };
     }
-
+    function adjustCallbackAudit(audit, exemptZero) {
+        var a = audit || {};
+        var rows = (a.rows || []).slice();
+        var ok = a.ok || 0, zeroExempt = 0;
+        if (exemptZero) {
+            rows = rows.filter(function (r) {
+                var raw = String(r.rawForm == null ? '' : r.rawForm).trim();
+                var numeric = raw.replace(/[^0-9]/g, '');
+                if (numeric !== '' && Number(numeric) === 0) { zeroExempt++; return false; }
+                return true;
+            });
+            ok += zeroExempt;
+        }
+        return {
+            noAccessTotal: a.noAccessTotal || 0, ok: ok, rows: rows,
+            flagged: rows.length, zeroExempt: zeroExempt,
+            rangeStart: a.rangeStart, rangeEnd: a.rangeEnd,
+            source: a.source || '', exemptZero: !!exemptZero
+        };
+    }
     /* ---- DT markers from the gisPoints spool ----
        Payload: {points:{dss,ht,lt,cust:[[lat,lng,user,feeder,
        date,fid,building,dtIndex],...]}, dts:[dtId...]}.
@@ -332,7 +378,7 @@
         if (!payload || !payload.points) return out;
         var dts = payload.dts || [];
         var byDt = {};
-        ['dss', 'ht', 'lt', 'cust'].forEach(function (type) {
+        ['dss', 'ht', 'lt', 'cust', 'issues'].forEach(function (type) {
             (payload.points[type] || []).forEach(function (p) {
                 if (!p) return;
                 out.totalPoints++;
@@ -347,7 +393,7 @@
                 if (!dtId) { out.skippedNoDt++; return; }
                 var m = byDt[dtId] || (byDt[dtId] = {
                     dtId: dtId, lats: [], lngs: [], feeders: {}, users: {},
-                    counts: { dss: 0, ht: 0, lt: 0, cust: 0, total: 0 },
+                    counts: { dss: 0, ht: 0, lt: 0, cust: 0, issues: 0, total: 0 },
                     source: 'captures'
                 });
                 m.lats.push(lat); m.lngs.push(lng);
@@ -402,7 +448,7 @@
             added.push({
                 dtId: String(e.id), name: e.name || '', lat: lat, lng: lng,
                 feeder: e.feeder || '',
-                counts: { dss: 0, ht: 0, lt: 0, cust: 0, total: 0 },
+                counts: { dss: 0, ht: 0, lt: 0, cust: 0, issues: 0, total: 0 },
                 users: [], source: 'lookup'
             });
         });
@@ -455,7 +501,7 @@
                 name: nmC >= 0 ? (a[nmC] || '') : '',
                 feeder: feC >= 0 ? (a[feC] || '') : '',
                 lat: lat, lng: lng,
-                counts: { dss: 0, ht: 0, lt: 0, cust: 0, total: 0 },
+                counts: { dss: 0, ht: 0, lt: 0, cust: 0, issues: 0, total: 0 },
                 users: [], source: 'csv'
             });
         });
@@ -473,6 +519,128 @@
         });
     }
 
+    /* Individual capture points for the selected date, by layer.
+       Real spool coordinates only. Points with no DT ID are kept
+       as points (they are real captures) but can have no line. */
+    function extractMapPoints(payload, opts) {
+        opts = opts || {};
+        var selected = null;
+        if (Array.isArray(opts.selectedFeeders)) {
+            selected = {};
+            opts.selectedFeeders.forEach(function (f) { selected[f] = true; });
+        }
+        var out = { points: [], counts: { cust: 0, lt: 0, ht: 0, issues: 0 },
+            noDt: 0, badCoord: 0, outsideSelected: 0, hasIssuesCategory: false };
+        if (!payload || !payload.points) return out;
+        out.hasIssuesCategory = Array.isArray(payload.points.issues);
+        var dts = payload.dts || [];
+        ['cust', 'lt', 'ht', 'issues'].forEach(function (type) {
+            (payload.points[type] || []).forEach(function (p) {
+                if (!p) return;
+                var feeder = String(p[3] || '');
+                if (selected && feeder && !selected[feeder]) { out.outsideSelected++; return; }
+                var lat = Number(p[0]), lng = Number(p[1]);
+                if (!isFinite(lat) || !isFinite(lng) || !lat || !lng ||
+                    Math.abs(lat) > 90 || Math.abs(lng) > 180) { out.badCoord++; return; }
+                var dtId = (p[7] !== undefined && p[7] !== null && p[7] >= 0)
+                    ? String(dts[p[7]] || '').trim() : '';
+                if (!dtId) out.noDt++;
+                out.counts[type]++;
+                out.points.push({ type: type, lat: lat, lng: lng,
+                    user: String(p[2] || ''), feeder: feeder,
+                    fid: p[5] == null ? '' : String(p[5]),
+                    building: String(p[6] || ''), dtId: dtId });
+            });
+        });
+        return out;
+    }
+    /* DT layer scope: displayed feeders whose selected status is
+       Ongoing, plus the top-submissions feeder for the date. */
+    function ongoingFeederScope(feeders, statusMap) {
+        var scope = {};
+        ((feeders && feeders.selectedFeeders) || []).forEach(function (f) {
+            if (/ongoing/i.test((statusMap || {})[f] || '')) scope[f] = true;
+        });
+        if (feeders && feeders.topFeeder) scope[feeders.topFeeder] = true;
+        return scope;
+    }
+    function scopeDtMarkers(markers, scope) {
+        return (markers || []).filter(function (m) {
+            return m.source === 'csv' || !!(scope && scope[m.feeder]);
+        });
+    }
+    function buildMapLines(points, markers, cap) {
+        cap = cap || 5000;
+        var byId = {};
+        (markers || []).forEach(function (m) {
+            if (m.dtId) byId[String(m.dtId).toLowerCase()] = m;
+        });
+        var lines = [], total = 0;
+        (points || []).forEach(function (p) {
+            if (!p.dtId) return;
+            var m = byId[String(p.dtId).toLowerCase()];
+            if (!m) return;
+            total++;
+            if (lines.length < cap) lines.push({ from: [p.lat, p.lng], to: [m.lat, m.lng], type: p.type, dtId: p.dtId });
+        });
+        return { lines: lines, total: total, capped: total > lines.length };
+    }
+    function filterMapPoints(points, feeder, query) {
+        var q = String(query || '').trim().toLowerCase();
+        return (points || []).filter(function (p) {
+            if (feeder && p.feeder !== feeder) return false;
+            if (q && (String(p.dtId) + ' ' + String(p.feeder || '') + ' ' +
+                String(p.user || '') + ' ' + String(p.building || ''))
+                .toLowerCase().indexOf(q) === -1) return false;
+            return true;
+        });
+    }
+
+    /* Robust concentration framing (v20.2): fit where captures
+       are concentrated, not where a few mistaken GPS points flew
+       away to. Method: Tukey IQR fence per axis
+       (Q1 - 1.5*IQR .. Q3 + 1.5*IQR) over plotted coordinates,
+       intersected with the data range. With fewer than 20
+       coordinates everything is framed (no trimming). Outliers
+       stay plotted and viewable by panning / Show all points;
+       only the fitted bounds exclude them. */
+    function quantile(sorted, q) {
+        if (!sorted.length) return 0;
+        var pos = (sorted.length - 1) * q;
+        var base = Math.floor(pos), rest = pos - base;
+        return sorted[base + 1] !== undefined
+            ? sorted[base] + rest * (sorted[base + 1] - sorted[base])
+            : sorted[base];
+    }
+    function concentrationBounds(coords) {
+        var pts = (coords || []).filter(function (c) {
+            return c && isFinite(c[0]) && isFinite(c[1]);
+        });
+        if (!pts.length) return { bounds: null, outside: 0, total: 0, trimmed: false };
+        var lats = pts.map(function (c) { return c[0]; }).sort(function (a, b) { return a - b; });
+        var lngs = pts.map(function (c) { return c[1]; }).sort(function (a, b) { return a - b; });
+        var minLat = lats[0], maxLat = lats[lats.length - 1];
+        var minLng = lngs[0], maxLng = lngs[lngs.length - 1];
+        if (pts.length >= 20) {
+            var latQ1 = quantile(lats, 0.25), latQ3 = quantile(lats, 0.75);
+            var lngQ1 = quantile(lngs, 0.25), lngQ3 = quantile(lngs, 0.75);
+            var latIqr = latQ3 - latQ1, lngIqr = lngQ3 - lngQ1;
+            minLat = Math.max(minLat, latQ1 - 1.5 * latIqr);
+            maxLat = Math.min(maxLat, latQ3 + 1.5 * latIqr);
+            minLng = Math.max(minLng, lngQ1 - 1.5 * lngIqr);
+            maxLng = Math.min(maxLng, lngQ3 + 1.5 * lngIqr);
+        }
+        if (maxLat - minLat < 0.001) { minLat -= 0.0005; maxLat += 0.0005; }
+        if (maxLng - minLng < 0.001) { minLng -= 0.0005; maxLng += 0.0005; }
+        var outside = pts.filter(function (c) {
+            return c[0] < minLat || c[0] > maxLat || c[1] < minLng || c[1] > maxLng;
+        }).length;
+        return {
+            bounds: [[minLat, minLng], [maxLat, maxLng]],
+            outside: outside, total: pts.length, trimmed: outside > 0
+        };
+    }
+
     var api = {
         GROUPS: GROUPS, GROUP_NAMES: GROUP_NAMES,
         SHOW_FIRST: SHOW_FIRST,
@@ -483,10 +651,13 @@
         rowKey: rowKey, achievement: achievement,
         sumRows: sumRows, targetFigures: targetFigures,
         kpiTotals: kpiTotals, groupSummary: groupSummary,
-        leaderboard: leaderboard, feederSets: feederSets,
+        leaderboard: leaderboard, feederSets: feederSets, adjustCallbackAudit: adjustCallbackAudit, squashKey: squashKey,
         median: median, aggregateDtMarkers: aggregateDtMarkers,
         mergeLookupMarkers: mergeLookupMarkers,
-        parseCoordCsv: parseCoordCsv, filterMarkers: filterMarkers
+        parseCoordCsv: parseCoordCsv, filterMarkers: filterMarkers,
+        extractMapPoints: extractMapPoints, ongoingFeederScope: ongoingFeederScope,
+        scopeDtMarkers: scopeDtMarkers, buildMapLines: buildMapLines,
+        filterMapPoints: filterMapPoints, concentrationBounds: concentrationBounds
     };
 
     /* ================= Styles =================
@@ -623,6 +794,25 @@
         '#liveOpsRoot .lo-feederrow{cursor:pointer}',
         '#liveOpsRoot .lo-feederrow:hover td{background:var(--lo-panel2)}',
         '#liveOpsRoot .leaflet-container{background:#172b38;font:inherit}',
+        '#liveOpsRoot .lo-legend{display:flex;gap:7px;flex-wrap:wrap;margin-top:9px}',
+        '#liveOpsRoot .lo-legend label{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--lo-line);background:var(--lo-panel2);border-radius:99px;padding:5px 9px;font-size:11px;cursor:pointer}',
+        '#liveOpsRoot .lo-dot{width:10px;height:10px;border-radius:50%;display:inline-block;border:1px solid rgba(255,255,255,.75)}',
+        '#liveOpsRoot .lo-dticon{background:#facc15;border:2px solid #713f12;border-radius:50%;color:#713f12;display:flex;align-items:center;justify-content:center;font-weight:900;box-shadow:0 1px 5px rgba(0,0,0,.55)}',
+        '#liveOpsRoot .lo-mapcard-expanded{position:fixed!important;inset:10px;z-index:9999;overflow:auto;background:var(--lo-panel)}',
+        '#liveOpsRoot .lo-mapcard-expanded .lo-mapbox{height:calc(100vh - 190px);min-height:420px}',
+        '#liveOpsRoot .lo-duty{display:block;font-size:10px;color:var(--lo-warn);font-weight:700;margin-top:2px}',
+        '#liveOpsRoot .lo-callback-controls{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 10px}',
+        '#liveOpsRoot .lo-callback-controls label{display:inline-flex;gap:6px;align-items:center;border:1px solid var(--lo-line);background:var(--lo-panel2);border-radius:9px;padding:7px 9px;font-size:11px;font-weight:700}',
+        '.eih-ops-panel{border:1px solid #cbd5e1;border-radius:12px;background:#fff;padding:12px;margin:12px 0;color:#1e293b}',
+        '.eih-ops-panel summary{cursor:pointer;font-weight:800;color:#0f766e}',
+        '.eih-ops-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:10px}',
+        '.eih-ops-list{max-height:330px;overflow:auto;border:1px solid #e2e8f0;border-radius:9px;padding:6px}',
+        '.eih-ops-row{display:flex;gap:8px;align-items:center;padding:5px;border-bottom:1px solid #f1f5f9;font-size:12px}',
+        '.eih-ops-row select{margin-left:auto;max-width:150px}',
+        '.eih-ops-search{width:100%;box-sizing:border-box;padding:8px;border:1px solid #cbd5e1;border-radius:8px;margin:7px 0}',
+        '.eih-ops-note{font-size:11.5px;color:#64748b;margin:6px 0}',
+        '.eih-ops-msg{font-size:12px;font-weight:700;margin-top:8px}',
+        '@media(max-width:760px){.eih-ops-grid{grid-template-columns:1fr}}',
         '@media(max-width:1100px){#liveOpsRoot .lo-kpis{grid-template-columns:repeat(4,1fr)}#liveOpsRoot .lo-cols,#liveOpsRoot .lo-cols.equal{grid-template-columns:1fr}}',
         '@media(max-width:640px){#liveOpsRoot .lo-kpis{grid-template-columns:repeat(2,1fr)}#liveOpsRoot .lo-wrap{padding:9px}#liveOpsRoot .lo-mapbox{height:300px}#liveOpsRoot .lo-feedcounts{grid-template-columns:repeat(2,1fr)}#liveOpsRoot .lo-audit{grid-template-columns:1fr}}'
     ].join('\n');
@@ -647,6 +837,7 @@
     }
 
     function statusPill(r, target) {
+        if (r.perfExcluded) return '<span class="lo-pill warn" title="' + esc(r.dutyLabel || '') + '">Excluded from count</span>';
         var lbl = { absent: 'Absent', sick: 'Sick', excused: 'Excused', supervision: 'ON SUPERVISION' };
         if (r.status !== 'present') {
             return '<span class="lo-pill ' + (r.status === 'supervision' ? 'info' : 'bad') + '">' +
@@ -667,6 +858,7 @@
             bits.push(p + '% of target (' + (p > 100 ? 'EXCEEDED' : p === 100 ? 'MET' : 'NOT MET') + ')');
             if (!r.total && r.zeroRemark) bits.push(r.zeroRemark);
         }
+        if (r.dutyLabel) bits.push(r.dutyLabel);
         if (r.customRemark) bits.push(r.customRemark);
         if (r.notConnPending > 0) bits.push('Not Connected pending review and approval by supervisor');
         return bits.join(' · ') || '—';
@@ -707,7 +899,7 @@
     function renderKpis(model, state) {
         var k = kpiTotals(model.rows, model.target);
         var cards = [
-            ['Total captures', fmt(k.captures), k.staff + ' active staff', 'loLeaderCard'],
+            ['Total captures', fmt(k.captures), k.staff + ' counted active staff' + (k.perfExcluded ? ' · ' + k.perfExcluded + ' excluded from count' : ''), 'loLeaderCard'],
             ['Customers enumerated', fmt(k.customers),
                 k.hasSplit ? 'Direct ' + fmt(k.custDirect) + ' · Indirect ' + fmt(k.custIndirect) : '', 'loRegisters'],
             ['DT / DSS poles', fmt(k.dss), '', 'loMapCard'],
@@ -729,31 +921,55 @@
     }
 
     function renderMapCard(model, state) {
+        state = state || {};
+        var layersState = state.mapLayers || { dt: true, cust: true, lt: false, ht: false, issues: false, lines: true };
         var feedersWithMarkers = {};
         (model.markers || []).forEach(function (m) { if (m.feeder) feedersWithMarkers[m.feeder] = 1; });
+        (model.mapPoints || []).forEach(function (pt) { if (pt.feeder) feedersWithMarkers[pt.feeder] = 1; });
+        ((model.feeders && model.feeders.selectedFeeders) || []).forEach(function (f) { feedersWithMarkers[f] = 1; });
         var feederOptions = Object.keys(feedersWithMarkers).sort().map(function (f) {
             return '<option value="' + esc(f) + '"' + (state.feederFilter === f ? ' selected' : '') + '>' +
                 esc(shortFeeder(f, model.exportMode)) + '</option>';
         }).join('');
-        var layers = [['sat', 'Satellite'], ['hyb', 'Hybrid'], ['street', 'Street']].map(function (l) {
+        var baseLayers = [['sat', 'Satellite'], ['hyb', 'Hybrid'], ['street', 'Street']].map(function (l) {
             return '<button type="button" class="' + (state.mapLayer === l[0] ? 'on' : '') +
                 '" onclick="loSetMapLayer(\'' + l[0] + '\')">' + l[1] + '</button>';
         }).join('');
-        var empty = !(model.markers || []).length;
-        return '<div class="lo-card" id="loMapCard"><h3>Satellite / hybrid DT intelligence map</h3>' +
-            '<div class="lo-muted" style="margin:-5px 0 9px">Real DT locations from saved capture coordinates — no invented markers. Click a marker to inspect the DT.</div>' +
-            '<div class="lo-mapbox"><div class="lo-maptools">' + layers + '</div>' +
+        var counts = model.mapCounts || {};
+        var pointCounts = counts.points || {};
+        var legendItems = [
+            ['dt', '⚡ DT (transformer)', counts.dt || (model.markers || []).length, '#facc15'],
+            ['cust', 'Customer points', pointCounts.cust || 0, '#22d3ee'],
+            ['lt', 'LT poles', pointCounts.lt || 0, '#f59e0b'],
+            ['ht', 'HT poles', pointCounts.ht || 0, '#a78bfa'],
+            ['issues', 'Issue log points', pointCounts.issues || 0, '#f87171'],
+            ['lines', 'Lines to DT', counts.lines || 0, '#e7eef8']
+        ];
+        var legend = '<div class="lo-legend" aria-label="Map legend and layers">' + legendItems.map(function (it) {
+            return '<label><input type="checkbox" ' + (layersState[it[0]] ? 'checked' : '') +
+                ' onchange="loToggleMapLayer(\'' + it[0] + '\',this.checked)"> ' +
+                '<span class="lo-dot" style="background:' + it[3] + '"></span>' + esc(it[1]) +
+                ' <b>(' + fmt(it[2]) + ')</b></label>';
+        }).join('') + '</div>';
+        var empty = !(model.markers || []).length && !(model.mapPoints || []).length;
+        return '<div class="lo-card' + (state.mapExpanded ? ' lo-mapcard-expanded' : '') + '" id="loMapCard"><h3>Satellite / hybrid DT intelligence map</h3>' +
+            '<div class="lo-muted" style="margin:-5px 0 9px">DTs are from the ongoing/displayed feeder(s); individual points are the selected date\'s real captures, with thin lines to their DT. No invented markers.</div>' +
+            '<div class="lo-mapbox"><div class="lo-maptools">' + baseLayers +
+            '<button type="button" onclick="loFitCoverage()" title="Frame the map tightly on the plotted DTs and capture points">⌖ Fit coverage</button>' +
+            '<button type="button" onclick="loShowAllPoints()" title="Frame every plotted point, including far outliers">Show all points</button>' +
+            '<button type="button" onclick="loToggleMapExpand()" title="Expand or close the enlarged map">' +
+            (state.mapExpanded ? '✕ Close enlarged map' : '⛶ Expand map') + '</button></div>' +
             '<div id="loMap" class="lo-map"></div>' +
             (empty
-                ? '<div class="lo-mapempty"><div><b>No saved DT coordinates for this report date yet.</b><br>' +
+                ? '<div class="lo-mapempty"><div><b>No saved DT or capture-point coordinates for this report date yet.</b><br>' +
                   'Points appear here after this date\'s report is generated and saved (Save to Cloud), ' +
                   'from the same coordinate spool the GIS Map uses. You can also import a coordinate CSV below as a fallback.</div></div>'
                 : '<div class="lo-mapnote" id="loMapNote">' + esc(model.mapNote || '') + '</div>') +
-            '</div>' +
+            '</div>' + legend +
             '<div class="lo-mapctl">' +
-            '<select class="lo-input" id="loFeederFilter" onchange="loSetFeederFilter(this.value)" title="Filter markers by feeder">' +
-            '<option value="">All feeders</option>' + feederOptions + '</select>' +
-            '<input class="lo-input" id="loDtSearch" placeholder="🔍 Search DT ID or name…" value="' + esc(state.dtSearch || '') +
+            '<select class="lo-input" id="loFeederFilter" onchange="loSetFeederFilter(this.value)" title="Filter map by feeder">' +
+            '<option value="">All displayed feeders</option>' + feederOptions + '</select>' +
+            '<input class="lo-input" id="loDtSearch" placeholder="🔍 Search DT, feeder, user or building…" value="' + esc(state.dtSearch || '') +
             '" oninput="loSetDtSearch(this.value)">' +
             '<label class="lo-muted">Fallback import: <input type="file" accept=".csv" onchange="loLoadCoords(event)" style="max-width:190px;font-size:11px"></label>' +
             '<span class="lo-muted">CSV columns: dt_id, dt_name, feeder, latitude, longitude</span>' +
@@ -774,15 +990,15 @@
         var shown = visibleSlice(list, 'feeders', state);
         var rowsHtml = shown.map(function (e) {
             var open = state.expandedFeeder === e.feeder;
-            var status = e.status
-                ? '<span class="lo-pill ' + (/^complet/i.test(e.status) ? '' : /^suspend/i.test(e.status) ? 'bad' : /^pend/i.test(e.status) ? 'warn' : 'info') + '">' + esc(e.status) + '</span>'
-                : '<span class="lo-muted">—</span>';
+            var shownStatus = e.displayStatus || e.status || '—';
+            var status = '<span class="lo-pill ' + (/^complet/i.test(shownStatus) ? '' : /^suspend/i.test(shownStatus) ? 'bad' : /^pend/i.test(shownStatus) ? 'warn' : 'info') + '">' +
+                esc(shownStatus) + (e.isTop ? ' ★' : '') + '</span>';
             var main = '<tr class="lo-feederrow" onclick="loToggleFeeder(\'' + esc(e.feeder).replace(/'/g, "\\'") + '\')" title="Inspect feeder">' +
                 '<td>' + feederLabel(e.feeder, model) + '</td>' +
                 '<td class="lo-num">' + e.enumerators.length + '</td>' +
                 '<td class="lo-num"><b>' + fmt(e.captures) + '</b></td>' +
                 '<td><div class="lo-bar"><i style="width:' + e.progressPct + '%"></i></div>' +
-                '<span class="lo-muted">' + e.progressPct + '% of enumerator target</span></td>' +
+                 '<span class="lo-muted">' + e.progressPct + '% of counted enumerator target (' + (e.countedEnumerators != null ? e.countedEnumerators : e.enumerators.length) + ' counted)</span></td>' +
                 '<td>' + status + '</td></tr>';
             if (!open) return main;
             var dts = (model.markers || []).filter(function (m) { return m.feeder === e.feeder; });
@@ -807,15 +1023,18 @@
                 return '<button type="button" class="lo-feedcount' + (set === c[0] ? ' on' : '') +
                     '" onclick="loSetFeederSet(\'' + c[0] + '\')"><b>' + c[2] + '</b><span>' + c[1] + '</span></button>';
             }).join('') + '</div>' +
-            '<div class="lo-muted" style="margin-bottom:8px">Mapping progress: <b>' + fs.progressPct + '%</b> of assigned feeders have ' +
-            esc(fs.submissionsBasis) + ' in this report. Click a feeder to inspect its enumerators, captures and DTs.</div>' +
+            '<div class="lo-muted" style="margin-bottom:8px">Mapping progress: <b>' + fs.progressPct + '%</b> of selected display feeders have ' +
+            esc(fs.submissionsBasis) + ' on the selected date. Click a feeder to inspect its enumerators, captures and DTs.</div>' +
             '<div class="lo-tablewrap"><table><thead><tr><th>Feeder</th><th class="lo-num">Enumerators</th>' +
             '<th class="lo-num">Captures</th><th>Progress</th><th>Status</th></tr></thead><tbody>' +
             (rowsHtml || '<tr><td colspan="5" class="lo-muted" style="text-align:center;padding:14px">No feeders in this set for this report.</td></tr>') +
             '</tbody></table></div>' +
             showAllButton('feeders', list.length, state) +
-            '<div class="lo-muted" style="margin-top:8px">Total = feeder status list + feeder lookup + feeders in this report. ' +
-            'Assigned = at least one enumerator assigned. Pending = assigned with no submissions in this report.</div></div>';
+            '<div class="lo-muted" style="margin-top:8px">Total = feeders selected for display in Classic' +
+            (fs.selectionIsDefault ? ' (no selection saved yet, so Ongoing feeders are pre-selected)' : '') +
+            '. Assigned = selected feeders where work was captured on the selected date. ' +
+            'With submissions = selected feeders with customer-enumeration submissions that date. ' +
+            'Pending = selected feeders with no work captured that date. The feeder with the most submissions shows Ongoing with progress against counted enumerators × daily target.</div></div>';
     }
 
     function renderLeaderboard(model, state) {
@@ -825,7 +1044,8 @@
         var rowsHtml = shown.map(function (r, i) {
             return '<tr><td>' + (i < 3 && r.total > 0 ? medal[i] : (i + 1)) + '</td>' +
                 '<td><b>' + esc(r.fullname) + '</b>' +
-                (r.staffId ? '<span style="display:block;font-size:10px;color:var(--lo-mu)">ID ' + esc(r.staffId) + '</span>' : '') + '</td>' +
+                (r.staffId ? '<span style="display:block;font-size:10px;color:var(--lo-mu)">ID ' + esc(r.staffId) + '</span>' : '') +
+                (r.dutyLabel ? '<span class="lo-duty">' + esc(r.dutyLabel) + '</span>' : '') + '</td>' +
                 '<td>' + GROUP_NAMES[r.group] + '</td>' +
                 '<td>' + feederLabel(r.feeder, model) + '</td>' +
                 '<td class="lo-num"><b>' + r.total + '</b></td>' +
@@ -871,6 +1091,7 @@
             (model.targetDays > 1 ? ' over ' + model.targetDays + ' working days' : '') +
             '. ' + k.met + ' of ' + k.working + ' working staff met target (' + k.compliancePct + '% compliance)' +
             (k.excluded ? '; ' + k.excluded + ' on special duty excluded from Below target' : '') +
+            (k.perfExcluded ? '; ' + k.perfExcluded + ' supervisor/Feeder Maps/Underground duty excluded from the daily performance count (their captures still count in capture/customer totals)' : '') +
             '. Keep attendance, excuse, supervision and correction remarks in the registers below.</div></div>';
     }
 
@@ -892,7 +1113,8 @@
                 '<div><b>' + fmt(audit.ok) + '</b><span>Correctly pasted</span></div>' +
                 '<div><b>' + flagged.length + '</b><span>Flagged for review</span></div></div>' +
                 '<div class="lo-alert">Call-back form audit: missing, invalid, duplicated or out-of-range form numbers need follow-up. Issued range: ' +
-                esc(audit.rangeStart) + '–' + esc(audit.rangeEnd) + '.</div>' +
+                esc(audit.rangeStart) + '–' + esc(audit.rangeEnd) + '.' +
+                (model.callbackExemptZero ? ' Zero callback numbers are currently exempt from flagging (' + fmt(audit.zeroExempt || 0) + ' exempt in this view).' : '') + '</div>' +
                 (flagged.length
                     ? '<details class="lo-details"><summary>Open detailed call-back audit (' + flagged.length + ')</summary>' +
                       '<div class="lo-detailbody"><div class="lo-tablewrap"><table><thead><tr><th>#</th><th>Date</th><th>Enumerator</th>' +
@@ -932,7 +1154,7 @@
         var issuePeople = model.rows.filter(function (r) { return r.issues > 0; })
             .sort(function (a, b) { return b.issues - a.issues; });
         var absent = model.rows.filter(function (r) { return r.status === 'absent'; });
-        var zero = model.rows.filter(function (r) { return r.status === 'present' && r.total === 0 && !isSpecialDuty(r); });
+        var zero = model.rows.filter(function (r) { return r.status === 'present' && r.total === 0 && !isSpecialDuty(r) && !r.perfExcluded; });
         var ncPending = model.rows.filter(function (r) { return r.notConnPending > 0; });
         var chips = function (list, label) {
             if (!list.length) return '';
@@ -952,8 +1174,22 @@
             chips(zero, 'Present, zero captures') +
             chips(ncPending, 'Not Connected awaiting approval');
 
+        var callbackControls = '';
+        if (!model.exportMode && model.isAdmin) {
+            callbackControls = '<div class="lo-callback-controls">' +
+                '<label><input type="checkbox" ' + (model.callbackExemptZero ? 'checked' : '') +
+                ' onchange="loSetCallbackSetting(\'callbackExemptZero\',this.checked)"> Exempt zero callback numbers from flagging</label>' +
+                '<label><input type="checkbox" ' + (model.showCallbackAudit !== false ? 'checked' : '') +
+                ' onchange="loSetCallbackSetting(\'showCallbackAudit\',this.checked)"> Show call-back audit in operational views</label></div>';
+        } else if (model.callbackExemptZero) {
+            callbackControls = '<div class="lo-muted" style="margin-bottom:8px">Zero callback numbers are exempt from flagging in this view.</div>';
+        }
+        if (model.showCallbackAudit === false) {
+            return '<section id="loCompliance"><div class="lo-card"><h3>Unauthorized mapping monitor</h3>' + callbackControls + unauthHtml +
+                '<h3 style="margin-top:16px">Operational exceptions</h3>' + exceptions + '</div></section>';
+        }
         return '<section class="lo-cols equal" id="loCompliance">' +
-            '<div class="lo-card"><h3>Performance &amp; compliance — integrated</h3>' + auditHtml + '</div>' +
+            '<div class="lo-card"><h3>Performance &amp; compliance — integrated</h3>' + callbackControls + auditHtml + '</div>' +
             '<div class="lo-card"><h3>Unauthorized mapping monitor</h3>' + unauthHtml +
             '<h3 style="margin-top:16px">Operational exceptions</h3>' + exceptions + '</div></section>';
     }
@@ -965,7 +1201,8 @@
         var body = shown.map(function (r, i) {
             return '<tr><td>' + (i + 1) + '</td>' +
                 '<td><b>' + esc(r.fullname) + '</b>' +
-                (r.staffId ? '<span style="display:block;font-size:10px;color:var(--lo-mu)">ID ' + esc(r.staffId) + '</span>' : '') + '</td>' +
+                (r.staffId ? '<span style="display:block;font-size:10px;color:var(--lo-mu)">ID ' + esc(r.staffId) + '</span>' : '') +
+                (r.dutyLabel ? '<span class="lo-duty">' + esc(r.dutyLabel) + '</span>' : '') + '</td>' +
                 '<td class="lo-num">' + (r.dss || '-') + '</td>' +
                 '<td class="lo-num">' + (r.ht || '-') + '</td>' +
                 '<td class="lo-num">' + custCell(r) + '</td>' +
@@ -1056,7 +1293,7 @@
             renderRegisters(model, state) +
             '<div class="lo-foot">Live Operations Room · same report data and calculations as Classic view and the Command Centre' +
             (model.nyscEnabled ? '.' : ' · NYSC excluded from operational figures while deactivated (Classic remains the complete record).') +
-            ' Feeder names shortened for display; full names on hover' + (model.exportMode ? ' and in this export.' : '.') + '</div></div>';
+            ' Supervisors and selected Feeder Maps / Underground duty staff are excluded from daily performance denominators; their captures still count in capture/customer totals and they remain in registers, marked. Feeder names shortened for display; full names on hover' + (model.exportMode ? ' and in this export.' : '.') + '</div></div>';
     }
 
     api.LO_CSS = LO_CSS;
@@ -1085,8 +1322,15 @@
     var loState = {
         theme: 'dark', feederSet: 'submissions', showAll: {},
         expandedFeeder: '', mapLayer: 'hyb', feederFilter: '',
-        dtSearch: '', banner: null, nyscSaving: false, csvMarkers: []
+        dtSearch: '', banner: null, nyscSaving: false, csvMarkers: [],
+        mapLayers: { dt: true, cust: true, lt: false, ht: false, issues: false, lines: true },
+        mapExpanded: false
     };
+    /* v20.2 operational settings (RTDB settings/* + mirrors) */
+    var loOpsSettings = { displayFeeders: null, perfExclusions: [],
+        callbackExemptZero: false, showCallbackAudit: true };
+    var loPanel = { open: false, feederSearch: '', peopleSearch: '',
+        pendingFeeders: null, pendingPeople: null, msg: '', saving: false };
     var loViewOn = false;
     var loModel = null;
     var loSignature = '';
@@ -1111,6 +1355,163 @@
         } catch (e) { return null; }
     }
 
+    function loNormalizeList(v) {
+        if (!v) return null;
+        if (Array.isArray(v)) return v.filter(Boolean).map(String);
+        if (typeof v === 'object') {
+            if (Array.isArray(v.feeders)) return v.feeders.filter(Boolean).map(String);
+            if (Array.isArray(v.usernames)) return v.usernames.filter(Boolean).map(String);
+            return Object.keys(v).sort().map(function (k) { return v[k]; }).filter(Boolean).map(String);
+        }
+        return null;
+    }
+    function loSupervisorKeys() {
+        try {
+            if (typeof global.eihSupervisorKeys === 'function') return global.eihSupervisorKeys() || {};
+        } catch (e) {}
+        return {};
+    }
+    function loOpsSettingsCopy() {
+        return {
+            displayFeeders: loOpsSettings.displayFeeders ? loOpsSettings.displayFeeders.slice() : null,
+            perfExclusions: loOpsSettings.perfExclusions.slice(),
+            callbackExemptZero: !!loOpsSettings.callbackExemptZero,
+            showCallbackAudit: loOpsSettings.showCallbackAudit !== false,
+            supervisorKeys: loSupervisorKeys()
+        };
+    }
+    function loAdoptOpsSetting(key, value) {
+        loOpsSettings[key] = value;
+        var mirrorKey = { displayFeeders: 'eih.displayFeeders', perfExclusions: 'eih.perfExclusions',
+            callbackExemptZero: 'eih.callbackExemptZero', showCallbackAudit: 'eih.showCallbackAudit' }[key];
+        if (mirrorKey) loStore(mirrorKey, JSON.stringify(value));
+        loSignature = '';
+    }
+    function loLoadOpsSettingsLocal() {
+        try {
+            var df = loStore('eih.displayFeeders');
+            if (df) loOpsSettings.displayFeeders = loNormalizeList(JSON.parse(df));
+            var pe = loStore('eih.perfExclusions');
+            if (pe) loOpsSettings.perfExclusions = loNormalizeList(JSON.parse(pe)) || [];
+            var cz = loStore('eih.callbackExemptZero');
+            if (cz) loOpsSettings.callbackExemptZero = JSON.parse(cz) === true;
+            var sc = loStore('eih.showCallbackAudit');
+            if (sc) loOpsSettings.showCallbackAudit = JSON.parse(sc) !== false;
+        } catch (e) {}
+    }
+    function loRefreshOpsSettings() {
+        if (LO_EXPORT_MODE) return;
+        try {
+            if (typeof firebaseInitialized === 'undefined' || !firebaseInitialized ||
+                typeof database === 'undefined') return;
+            database.ref('settings').once('value').then(function (snap) {
+                var v = snap.val() || {};
+                var changed = false;
+                if (v.displayFeeders !== undefined && v.displayFeeders !== null) {
+                    loAdoptOpsSetting('displayFeeders', loNormalizeList(v.displayFeeders)); changed = true;
+                }
+                if (v.perfExclusions !== undefined && v.perfExclusions !== null) {
+                    loAdoptOpsSetting('perfExclusions', loNormalizeList(v.perfExclusions) || []); changed = true;
+                }
+                if (v.callbackExemptZero !== undefined && v.callbackExemptZero !== null) {
+                    loAdoptOpsSetting('callbackExemptZero', !!v.callbackExemptZero); changed = true;
+                }
+                if (v.showCallbackAudit !== undefined && v.showCallbackAudit !== null) {
+                    loAdoptOpsSetting('showCallbackAudit', !!v.showCallbackAudit); changed = true;
+                }
+                if (changed) loAfterOpsSettingChange();
+            }).catch(function () { /* keep local mirrors/defaults */ });
+        } catch (e) {}
+    }
+    function loAfterOpsSettingChange() {
+        loSignature = '';
+        if (loViewOn) loRender(true);
+        try { loRenderClassicPanel(); } catch (e) {}
+        try {
+            var cap = loEl('dashboardCapture');
+            if (cap && cap.classList.contains('cc-on') && typeof ccRenderAll === 'function') ccRenderAll();
+        } catch (e) {}
+        try { if (typeof buildCallbackFormPanel === 'function') buildCallbackFormPanel(); } catch (e) {}
+        try { if (typeof renderTargetKpis === 'function') renderTargetKpis(); } catch (e) {}
+    }
+    function loSaveOpsSetting(key, value, label) {
+        if (LO_EXPORT_MODE) return Promise.resolve(false);
+        if (!loIsAdmin()) {
+            loState.banner = { kind: 'err', text: 'Only the admin can change ' + label + '.' };
+            loPanel.msg = loState.banner.text;
+            loAfterOpsSettingChange();
+            return Promise.resolve(false);
+        }
+        if (typeof firebaseInitialized === 'undefined' || !firebaseInitialized ||
+            typeof database === 'undefined') {
+            loState.banner = { kind: 'err', text: 'Not connected to the database — ' + label + ' has NOT changed. Sign in as admin and try again.' };
+            loPanel.msg = loState.banner.text;
+            loAfterOpsSettingChange();
+            return Promise.resolve(false);
+        }
+        loPanel.saving = true;
+        var storedValue = key === 'displayFeeders' ? { feeders: value } :
+            key === 'perfExclusions' ? { usernames: value } : value;
+        return database.ref('settings/' + key).set(storedValue).then(function () {
+            loPanel.saving = false;
+            loAdoptOpsSetting(key, value);
+            loState.banner = { kind: 'ok', text: label + ' saved.' };
+            loPanel.msg = label + ' saved.';
+            loAfterOpsSettingChange();
+            loShowStatus(label + ' saved', 'success');
+            return true;
+        }).catch(function (err) {
+            loPanel.saving = false;
+            loState.banner = { kind: 'err', text: 'Could not save ' + label + ' — it has NOT changed. Likely cause: the corrected database rules (settings node) are not published yet, or this sign-in is not the admin account.' };
+            loPanel.msg = loState.banner.text;
+            loAfterOpsSettingChange();
+            loShowStatus(label + ' not saved', 'error');
+            try { console.error('ops setting save', key, err); } catch (e) {}
+            return false;
+        });
+    }
+    function loSetCallbackSetting(key, checked) {
+        loSaveOpsSetting(key, !!checked,
+            key === 'callbackExemptZero' ? 'Zero callback exemption' : 'Call-back audit visibility');
+    }
+    function loSetFeederStatus(feeder, status) {
+        if (!loIsAdmin()) { loPanel.msg = 'Only the admin can change feeder status.'; loRenderClassicPanel(); return; }
+        if (typeof firebaseInitialized === 'undefined' || !firebaseInitialized ||
+            typeof database === 'undefined') {
+            loPanel.msg = 'Not connected — feeder status has NOT changed.';
+            loRenderClassicPanel(); return;
+        }
+        var key = String(feeder).replace(/[.#$/[\]]/g, '_');
+        var ref = database.ref('feederCompletionStatus/' + key);
+        var write = status ? ref.set({ feeder: feeder, status: status }) : ref.remove();
+        loPanel.saving = true; loRenderClassicPanel();
+        write.then(function () {
+            loPanel.saving = false;
+            try {
+                if (typeof feederCompletionStatus !== 'undefined' && feederCompletionStatus) {
+                    if (status) feederCompletionStatus[feeder] = status;
+                    else delete feederCompletionStatus[feeder];
+                }
+            } catch (e) {}
+            loPanel.msg = 'Feeder status saved: ' + shortFeeder(feeder) + ' = ' + (status || '(cleared)');
+            loSignature = '';
+            if (loViewOn) loRender(true);
+            loRenderClassicPanel();
+            try { if (typeof renderFeederSummary === 'function') renderFeederSummary(); } catch (e) {}
+            try {
+                var cap = loEl('dashboardCapture');
+                if (cap && cap.classList.contains('cc-on') && typeof ccRenderAll === 'function') ccRenderAll();
+            } catch (e) {}
+            loShowStatus('Feeder status saved', 'success');
+        }).catch(function (err) {
+            loPanel.saving = false;
+            loPanel.msg = 'Could not save feeder status — it has NOT changed. Likely cause: database rules not published or this sign-in is not the admin account.';
+            loRenderClassicPanel();
+            loShowStatus('Feeder status not saved', 'error');
+            try { console.error('feeder status save', err); } catch (e) {}
+        });
+    }
+
     /* ---------- Model from the live page ---------- */
     function loBuildModel() {
         if (LO_EXPORT_MODE) return global.LO_EXPORT;
@@ -1127,6 +1528,8 @@
 
         var collected = collectRows(report, {
             nyscEnabled: loNyscEnabled,
+            perfExclusions: loOpsSettings.perfExclusions,
+            supervisorKeys: loSupervisorKeys(),
             feederOf: function (r) {
                 var override = '', assignedOverride = '';
                 try { override = (typeof fvSessionOverrides !== 'undefined' && fvSessionOverrides[r.username]) || ''; } catch (err) {}
@@ -1152,16 +1555,20 @@
         });
 
         /* Feeder monitoring input from active rows + existing maps */
-        var assigned = {}, worked = {};
+        var assigned = {}, worked = {}, countedByFeeder = {};
         collected.active.forEach(function (r) {
             if (r.feederAssigned) {
                 (assigned[r.feederAssigned] = assigned[r.feederAssigned] || []).push(r.fullname);
             }
             if (r.feederWorked) {
                 var w = worked[r.feederWorked] || (worked[r.feederWorked] =
-                    { names: [], captures: 0, cust: 0, dss: 0, ht: 0, lt: 0, issues: 0 });
-                if (w.names.indexOf(r.fullname) === -1) w.names.push(r.fullname);
+                    { names: [], captures: 0, cust: 0, custSubmissions: 0, dss: 0, ht: 0, lt: 0, issues: 0 });
+                if (w.names.indexOf(r.fullname) === -1) {
+                    w.names.push(r.fullname);
+                    if (!r.perfExcluded) countedByFeeder[r.feederWorked] = (countedByFeeder[r.feederWorked] || 0) + 1;
+                }
                 w.captures += r.total; w.cust += r.cust;
+                w.custSubmissions += r.cust + (r.notConnTotal || 0);
                 w.dss += r.dss; w.ht += r.ht; w.lt += r.lt; w.issues += r.issues;
             }
         });
@@ -1190,7 +1597,7 @@
                 audit = {
                     hasSource: !!res.hasSource,
                     noAccess: num(res.noAccessTotal), ok: num(res.ok),
-                    flagged: flagged,
+                    flagged: flagged, zeroExempt: num(res.zeroExempt),
                     rangeStart: (typeof cbfConfig !== 'undefined' && cbfConfig.start) || 1,
                     rangeEnd: (typeof cbfConfig !== 'undefined' && cbfConfig.end) || ''
                 };
@@ -1217,12 +1624,36 @@
             }
         } catch (err) { violations = []; }
 
+        var feedersModel = feederSets({
+            statusMap: statusMap, lookupNames: lookupNames,
+            assigned: assigned, worked: worked, target: daily * days,
+            selectedFeeders: loOpsSettings.displayFeeders,
+            countedByFeeder: countedByFeeder
+        });
         var spool = loSpoolCache[s] || null;
-        var markers = spool ? spool.markers.slice() : [];
+        var rawMarkers = spool ? spool.markers.slice() : [];
+        var rawPoints = spool ? (spool.mapPoints || []) : [];
+        var selectedSet = {};
+        feedersModel.selectedFeeders.forEach(function (f) { selectedSet[f] = true; });
+        var mapPoints = rawPoints.filter(function (pt) { return !pt.feeder || selectedSet[pt.feeder]; });
+        var scope = ongoingFeederScope(feedersModel, statusMap);
+        var markers = scopeDtMarkers(rawMarkers, scope);
         if (loState.csvMarkers.length) markers = markers.concat(loState.csvMarkers);
+        var lineInfo = buildMapLines(mapPoints, markers, 5000);
+        var pointCounts = { cust: 0, lt: 0, ht: 0, issues: 0 };
+        mapPoints.forEach(function (pt) { if (pointCounts[pt.type] !== undefined) pointCounts[pt.type]++; });
         var mapNote = spool ? spool.note : (s ? 'Loading saved DT coordinates for ' + s + '…' : '');
+        if (spool) {
+            mapNote += ' · DT layer: ongoing/displayed feeder(s) only (' + markers.length + ' DTs)' +
+                ' · points: ' + fmt(mapPoints.length) + ' selected-date captures' +
+                ' (customers ' + fmt(pointCounts.cust) + ', LT ' + fmt(pointCounts.lt) +
+                ', HT ' + fmt(pointCounts.ht) + ', issues ' + fmt(pointCounts.issues) + ')' +
+                ' · lines to DT: ' + fmt(lineInfo.lines.length) + (lineInfo.capped ? ' of ' + fmt(lineInfo.total) + ' (capped)' : '') +
+                (spool.noDtPoints ? ' · ' + fmt(spool.noDtPoints) + ' points have no DT ID (plotted, no line)' : '') +
+                (spool.hasIssuesCategory === false ? ' · issue-log points are not in older saved spools; they appear after this date is generated/saved again' : '');
+        }
         if (loState.csvMarkers.length) {
-            mapNote += (mapNote ? ' · ' : '') + loState.csvMarkers.length + ' CSV-imported points';
+            mapNote += (mapNote ? ' · ' : '') + loState.csvMarkers.length + ' CSV-imported DT points';
         }
 
         return {
@@ -1233,13 +1664,15 @@
             nyscEnabled: loNyscEnabled,
             isAdmin: loIsAdmin(), exportMode: false,
             rows: collected.active, nyscRows: collected.nysc,
-            feeders: feederSets({
-                statusMap: statusMap, lookupNames: lookupNames,
-                assigned: assigned, worked: worked, target: daily * days
-            }),
+            feeders: feedersModel,
             audit: audit,
             unauth: { violations: violations },
-            markers: markers, mapNote: mapNote
+            markers: markers, mapPoints: mapPoints,
+            mapCounts: { dt: markers.length, points: pointCounts, lines: lineInfo.lines.length },
+            mapNote: mapNote,
+            callbackExemptZero: !!loOpsSettings.callbackExemptZero,
+            showCallbackAudit: loOpsSettings.showCallbackAudit !== false,
+            opsSettings: loOpsSettingsCopy()
         };
     }
 
@@ -1252,7 +1685,11 @@
             model.audit ? model.audit.flagged.length : -1,
             model.unauth ? model.unauth.violations.length : -1,
             loState.theme, loState.banner ? loState.banner.text : '',
-            loState.nyscSaving ? 1 : 0].join('|');
+            loState.nyscSaving ? 1 : 0,
+            JSON.stringify(model.opsSettings || {}),
+            (model.mapPoints || []).length,
+            JSON.stringify(loState.mapLayers || {}),
+            loState.mapExpanded ? 1 : 0].join('|');
     }
 
     /* v20.1: keep the hero header blended with the room below.
@@ -1283,6 +1720,7 @@
                 loMapView = { lat: c.lat, lng: c.lng, zoom: loMap.getZoom() };
             } catch (e) {}
         }
+        if (loMap) { try { loMap.remove(); } catch (e) {} loMap = null; loMarkerLayer = null; }
         root.innerHTML = renderLiveOps(loModel, loState);
         if (loViewOn) loInitMap();
     }
@@ -1404,11 +1842,11 @@
         });
         var markers = mergeLookupMarkers(agg.markers, loLookupEntries(), loReportDtIds());
         var lookupCount = markers.length - agg.markers.length;
-        var note = markers.length + ' DT markers · ' + fmt(agg.totalPoints) +
-            ' saved capture points (' + sourceLabel + ')' +
-            (lookupCount ? ' · ' + lookupCount + ' from DT lookup coordinates' : '') +
-            (agg.skippedNoDt ? ' · ' + fmt(agg.skippedNoDt) + ' points had no DT ID and are not plotted' : '');
-        loSpoolCache[dateKey] = { markers: markers, note: note };
+        var extracted = extractMapPoints(payload, {});
+        var note = fmt(agg.totalPoints) + ' saved capture points (' + sourceLabel + ')' +
+            (lookupCount ? ' · ' + lookupCount + ' DTs from DT lookup coordinates' : '');
+        loSpoolCache[dateKey] = { markers: markers, mapPoints: extracted.points,
+            noDtPoints: extracted.noDt, hasIssuesCategory: extracted.hasIssuesCategory, note: note };
         loSpoolLoading[dateKey] = false;
         loSignature = '';
         if (loViewOn) loRender(true);
@@ -1435,6 +1873,7 @@
             var cloud = function () {
                 loSpoolCache[dk] = {
                     markers: mergeLookupMarkers([], loLookupEntries(), loReportDtIds()),
+                    mapPoints: [], noDtPoints: 0, hasIssuesCategory: false,
                     note: ''
                 };
                 if (loSpoolCache[dk].markers.length) {
@@ -1469,17 +1908,17 @@
     function loTileLayer(kind) {
         if (kind === 'sat') {
             return L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-                { maxZoom: 19, attribution: 'Tiles © Esri' });
+                { maxZoom: 19, maxNativeZoom: 19, attribution: 'Tiles © Esri' });
         }
         if (kind === 'street') {
             return L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-                { maxZoom: 19, attribution: '© OpenStreetMap' });
+                { maxZoom: 19, maxNativeZoom: 19, attribution: '© OpenStreetMap' });
         }
         return L.layerGroup([
             L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-                { maxZoom: 19, attribution: 'Tiles © Esri' }),
+                { maxZoom: 19, maxNativeZoom: 19, attribution: 'Tiles © Esri' }),
             L.tileLayer('https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png',
-                { subdomains: 'abcd', maxZoom: 19, attribution: 'Labels © CARTO' })
+                { subdomains: 'abcd', maxZoom: 19, maxNativeZoom: 19, attribution: 'Labels © CARTO' })
         ]);
     }
     function loMarkerPopup(m) {
@@ -1496,40 +1935,159 @@
             (m.users && m.users.length ? '<br>Enumerators: ' + m.users.map(esc).join(', ') : '') +
             '<br><span style="color:#64748b">Source: ' + src + '</span></div>';
     }
-    function loDrawMarkers(fit) {
-        if (!loMap || typeof L === 'undefined' || !loModel) return;
-        if (loMarkerLayer) { loMap.removeLayer(loMarkerLayer); }
-        loMarkerLayer = L.layerGroup();
+    var loMapFitKey = '';
+    function loMapScopeKey() {
+        if (!loModel) return '';
+        return [loModel.dateKey || '', loState.feederFilter || '', loState.dtSearch || '',
+            ((loModel.feeders && loModel.feeders.selectedFeeders) || []).join(','),
+            (loModel.feeders && loModel.feeders.topFeeder) || '',
+            JSON.stringify(loState.mapLayers || {}),
+            (loModel.markers || []).length, (loModel.mapPoints || []).length].join('|');
+    }
+    function loPointPopup(pt) {
+        var names = { cust: 'Customer enumeration point', lt: 'LT pole point', ht: 'HT pole point', issues: 'Issue log point' };
+        return '<div style="font:13px/1.45 sans-serif;min-width:170px"><b>' + esc(names[pt.type] || 'Capture point') + '</b>' +
+            (pt.dtId ? '<br>DT ID: ' + esc(pt.dtId) : '<br>No DT ID recorded (no line)') +
+            (pt.feeder ? '<br>Feeder: ' + esc(pt.feeder) : '') +
+            (pt.user ? '<br>Enumerator: ' + esc(pt.user) : '') +
+            (pt.building ? '<br>Building: ' + esc(pt.building) : '') + '</div>';
+    }
+    function loDtIcon() {
+        return L.divIcon({
+            className: '', iconSize: [24, 24], iconAnchor: [12, 12],
+            html: '<div class="lo-dticon" style="width:24px;height:24px" title="DT transformer">' +
+                '<svg width="18" height="18" viewBox="0 0 24 24" aria-label="DT transformer symbol">' +
+                '<circle cx="9" cy="12" r="5.5" fill="none" stroke="#713f12" stroke-width="1.8"/>' +
+                '<circle cx="15" cy="12" r="5.5" fill="none" stroke="#713f12" stroke-width="1.8"/>' +
+                '<path d="M12 6 L10.4 12 L12.6 12 L11 18" fill="none" stroke="#713f12" stroke-width="1.6"/></svg></div>'
+        });
+    }
+    function loDrawMarkers(fitMode) {
+        if (!loMap || typeof L === 'undefined' || !loModel) return [];
+        if (loMarkerLayer && loMap.hasLayer(loMarkerLayer)) {
+            try { loMarkerLayer.clearLayers(); } catch (e) { loMarkerLayer = L.layerGroup(); }
+        } else loMarkerLayer = L.layerGroup();
         loMarkerByDt = {};
-        var all = filterMarkers(loModel.markers || [], loState.feederFilter, loState.dtSearch);
-        var shown = all.slice(0, MAP_RENDER_CAP);
+        var layers = loState.mapLayers || {};
+        var allMarkers = filterMarkers(loModel.markers || [], loState.feederFilter, loState.dtSearch);
+        var shownMarkers = layers.dt === false ? [] : allMarkers.slice(0, MAP_RENDER_CAP);
+        var allPoints = filterMapPoints(loModel.mapPoints || [], loState.feederFilter, loState.dtSearch)
+            .filter(function (pt) { return layers[pt.type] !== false && layers[pt.type]; });
+        var pointCap = 10000;
+        var shownPoints = allPoints.slice(0, pointCap);
         var bounds = [];
-        shown.forEach(function (m) {
-            var marker = L.circleMarker([m.lat, m.lng], {
-                radius: Math.min(13, 5 + Math.sqrt((m.counts && m.counts.total) || 0)),
-                color: '#ffffff', weight: 1.2,
-                fillColor: loFeederColour(m.feeder), fillOpacity: 0.92
-            }).bindPopup(loMarkerPopup(m));
+        if (layers.lines) {
+            var lineInfo = buildMapLines(shownPoints, shownMarkers, 5000);
+            lineInfo.lines.forEach(function (ln) {
+                L.polyline([ln.from, ln.to], { color: '#e7eef8', weight: 1, opacity: 0.28 }).addTo(loMarkerLayer);
+            });
+            loModel._linesDrawn = lineInfo.lines.length;
+            loModel._linesTotal = lineInfo.total;
+        }
+        var colours = { cust: '#22d3ee', lt: '#f59e0b', ht: '#a78bfa', issues: '#f87171' };
+        shownPoints.forEach(function (pt) {
+            L.circleMarker([pt.lat, pt.lng], {
+                radius: pt.type === 'cust' ? 3.2 : 4.2, color: '#ffffff', weight: 0.7,
+                fillColor: colours[pt.type] || '#22d3ee', fillOpacity: 0.92
+            }).bindPopup(loPointPopup(pt)).addTo(loMarkerLayer);
+            bounds.push([pt.lat, pt.lng]);
+        });
+        shownMarkers.forEach(function (m) {
+            var marker = L.marker([m.lat, m.lng], { icon: loDtIcon(), title: m.name || m.dtId || 'DT' })
+                .bindPopup(loMarkerPopup(m));
             marker.addTo(loMarkerLayer);
             if (m.dtId) loMarkerByDt[String(m.dtId).toLowerCase()] = marker;
             bounds.push([m.lat, m.lng]);
         });
-        loMarkerLayer.addTo(loMap);
+        if (!loMap.hasLayer(loMarkerLayer)) loMarkerLayer.addTo(loMap);
         var note = loEl('loMapNote');
         if (note) {
             var base = loModel.mapNote || '';
-            var filterNote = (loState.feederFilter || loState.dtSearch)
-                ? 'Showing ' + shown.length + ' of ' + all.length + ' DTs matching the filter'
-                : shown.length + ' DTs on map';
-            if (all.length > MAP_RENDER_CAP) {
-                filterNote += ' (first ' + fmt(MAP_RENDER_CAP) + ' drawn — filter by feeder to see the rest)';
+            var filterNote = 'Showing ' + shownMarkers.length + ' DTs · ' + fmt(shownPoints.length) + ' points' +
+                (loState.feederFilter || loState.dtSearch ? ' matching the filter' : ' in coverage');
+            if (allMarkers.length > MAP_RENDER_CAP && layers.dt !== false) {
+                filterNote += ' (first ' + fmt(MAP_RENDER_CAP) + ' DTs drawn — filter by feeder to see the rest)';
+            }
+            if (allPoints.length > pointCap) filterNote += ' (points capped at ' + fmt(pointCap) + ')';
+            var conc = concentrationBounds(bounds);
+            if (conc.outside) {
+                filterNote += ' · ' + fmt(conc.outside) + ' point' + (conc.outside === 1 ? '' : 's') +
+                    ' outside the framed concentration area — pan or Show all points to view';
             }
             note.textContent = filterNote + (base ? ' · ' + base : '');
         }
-        if (fit && bounds.length) {
-            try { loMap.fitBounds(bounds, { padding: [26, 26], maxZoom: 16 }); } catch (e) {}
+        var scopeKey = loMapScopeKey();
+        var shouldFit = fitMode === true || fitMode === 'all' ||
+            (fitMode !== false && scopeKey !== loMapFitKey);
+        if (shouldFit && bounds.length) {
+            if (fitMode === 'all') loFitBounds(bounds);
+            else {
+                var concFit = concentrationBounds(bounds);
+                if (concFit.bounds) loFitBounds(concFit.bounds);
+            }
+            loMapFitKey = scopeKey;
         }
         return bounds;
+    }
+    function loFitBounds(bounds) {
+        if (!loMap || !bounds || !bounds.length) return;
+        try {
+            if (bounds.length === 1) loMap.setView(bounds[0], 18);
+            else loMap.fitBounds(bounds, { padding: [18, 18], maxZoom: 19 });
+        } catch (e) {}
+    }
+    function loFitCoverage() {
+        if (!loMap || !loModel) return;
+        var layers = loState.mapLayers || {};
+        var bounds = [];
+        if (layers.dt !== false) {
+            filterMarkers(loModel.markers || [], loState.feederFilter, loState.dtSearch)
+                .slice(0, MAP_RENDER_CAP).forEach(function (m) { bounds.push([m.lat, m.lng]); });
+        }
+        filterMapPoints(loModel.mapPoints || [], loState.feederFilter, loState.dtSearch)
+            .filter(function (pt) { return !!layers[pt.type]; })
+            .slice(0, 10000).forEach(function (pt) { bounds.push([pt.lat, pt.lng]); });
+        var conc = concentrationBounds(bounds);
+        if (conc.bounds) loFitBounds(conc.bounds);
+        loMapFitKey = loMapScopeKey();
+    }
+    function loShowAllPoints() {
+        if (!loMap || !loModel) return;
+        var layers = loState.mapLayers || {};
+        var bounds = [];
+        if (layers.dt !== false) {
+            filterMarkers(loModel.markers || [], loState.feederFilter, loState.dtSearch)
+                .slice(0, MAP_RENDER_CAP).forEach(function (m) { bounds.push([m.lat, m.lng]); });
+        }
+        filterMapPoints(loModel.mapPoints || [], loState.feederFilter, loState.dtSearch)
+            .filter(function (pt) { return !!layers[pt.type]; })
+            .slice(0, 10000).forEach(function (pt) { bounds.push([pt.lat, pt.lng]); });
+        loFitBounds(bounds);
+    }
+    function loToggleMapLayer(key, checked) {
+        loState.mapLayers[key] = !!checked;
+        loSignature = '';
+        /* Draw-only update (no DOM rebuild): scope changed, so
+           refit to the concentration area. */
+        loDrawMarkers('scope');
+    }
+    function loToggleMapExpand() {
+        loState.mapExpanded = !loState.mapExpanded;
+        loSignature = '';
+        loRender(true);
+        setTimeout(function () {
+            try { if (loMap) loMap.invalidateSize(); } catch (e) {}
+            loFitCoverage();
+        }, 80);
+        try {
+            var card = loEl('loMapCard');
+            if (loState.mapExpanded && card && card.requestFullscreen && !document.fullscreenElement) {
+                var pr = card.requestFullscreen();
+                if (pr && pr.catch) pr.catch(function () { /* overlay fallback already applied */ });
+            } else if (!loState.mapExpanded && document.fullscreenElement && document.exitFullscreen) {
+                document.exitFullscreen();
+            }
+        } catch (e) { /* in-page expanded overlay fallback */ }
     }
     function loInitMap() {
         var el = loEl('loMap');
@@ -1546,11 +2104,10 @@
             sat: loTileLayer('sat'), hyb: loTileLayer('hyb'), street: loTileLayer('street')
         };
         loTileLayers[loState.mapLayer || 'hyb'].addTo(loMap);
-        var bounds = loDrawMarkers(false);
-        if (loMapView) loMap.setView([loMapView.lat, loMapView.lng], loMapView.zoom);
-        else if (bounds && bounds.length) {
-            try { loMap.fitBounds(bounds, { padding: [26, 26], maxZoom: 16 }); } catch (e) { loMap.setView([9.08, 7.48], 11); }
-        } else loMap.setView([9.08, 7.48], 11);
+        var scopeKey = loMapScopeKey();
+        var bounds = loDrawMarkers(scopeKey !== loMapFitKey);
+        if (scopeKey === loMapFitKey && loMapView) loMap.setView([loMapView.lat, loMapView.lng], loMapView.zoom);
+        else if (!bounds || !bounds.length) loMap.setView([9.08, 7.48], 11);
         setTimeout(function () { try { loMap.invalidateSize(); } catch (e) {} }, 60);
     }
     function loSetMapLayer(kind) {
@@ -1566,15 +2123,15 @@
         var order = ['sat', 'hyb', 'street'];
         tools.forEach(function (b, i) { b.classList.toggle('on', order[i] === kind); });
     }
-    function loSetFeederFilter(v) { loState.feederFilter = v || ''; loDrawMarkers(true); }
-    function loSetDtSearch(v) { loState.dtSearch = v || ''; loDrawMarkers(false); }
+    function loSetFeederFilter(v) { loState.feederFilter = v || ''; loDrawMarkers('scope'); }
+    function loSetDtSearch(v) { loState.dtSearch = v || ''; loDrawMarkers('scope'); }
     function loFocusDt(dtId) {
         loState.feederFilter = ''; loState.dtSearch = '';
         loSignature = '';
         loRender(true);
         var marker = loMarkerByDt[String(dtId).toLowerCase()];
         if (marker && loMap) {
-            loMap.setView(marker.getLatLng(), Math.max(loMap.getZoom(), 16));
+            loMap.setView(marker.getLatLng(), Math.min(19, Math.max(loMap.getZoom(), 17)));
             marker.openPopup();
             loJump('loMapCard');
         }
@@ -1654,6 +2211,7 @@
         h.innerHTML = '📡 ' + esc(d || 'Enumeration') + ' · Live Operations Room';
     }
     function loExitLiveOps() {
+        if (loMap) { try { loMap.remove(); } catch (e) {} loMap = null; loMarkerLayer = null; }
         var cap = loEl('dashboardCapture');
         if (cap) cap.classList.remove('lo-on');
         loViewOn = false;
@@ -1688,11 +2246,210 @@
         try { if (typeof ccApplyMode === 'function') ccApplyMode(false); } catch (e) {}
         loExitLiveOps();
         loStore('eih_view', 'classic');
+        try { loRenderClassicPanel(); } catch (e) {}
         try {
             var h = loEl('dashboardDateHeader');
             if (h && typeof ccTitle === 'function') h.innerHTML = ccTitle();
         } catch (e) {}
         loPillStates();
+    }
+
+
+    /* ---------- Classic admin settings panel ---------- */
+    function loKnownFeedersForPanel() {
+        var known = {};
+        try {
+            if (typeof feederCompletionStatus !== 'undefined' && feederCompletionStatus) {
+                Object.keys(feederCompletionStatus).forEach(function (f) { known[f] = true; });
+            }
+        } catch (e) {}
+        try {
+            if (typeof feederLookup !== 'undefined' && feederLookup) {
+                Object.values(feederLookup).forEach(function (f) { if (f) known[f] = true; });
+            }
+        } catch (e) {}
+        if (loModel && loModel.feeders) {
+            (loModel.feeders.knownFeeders || []).forEach(function (f) { known[f] = true; });
+        }
+        (loOpsSettings.displayFeeders || []).forEach(function (f) { known[f] = true; });
+        return Object.keys(known).sort();
+    }
+    function loPeopleForPanel() {
+        var people = {}, out = [];
+        function add(username, fullname, group) {
+            if (!username) return;
+            var key = String(username).toLowerCase();
+            if (people[key]) return;
+            people[key] = true;
+            out.push({ username: username, fullname: fullname || username, group: group || '' });
+        }
+        try {
+            if (typeof usernameMappings !== 'undefined' && usernameMappings) {
+                GROUPS.forEach(function (g) {
+                    var m = usernameMappings[g];
+                    if (m && m.forEach) m.forEach(function (fullname, username) { add(username, fullname, g); });
+                });
+            }
+        } catch (e) {}
+        try {
+            if (typeof reportResults !== 'undefined' && reportResults) {
+                GROUPS.forEach(function (g) {
+                    ((reportResults[g] || {}).results || []).forEach(function (r) { add(r.username, r.fullname, g); });
+                });
+            }
+        } catch (e) {}
+        return out.sort(function (a, b) { return String(a.fullname).localeCompare(String(b.fullname)); });
+    }
+    function loRenderClassicPanel() {
+        if (LO_EXPORT_MODE) return;
+        var host = loEl('legacyModeContent');
+        if (!host) return;
+        var old = loEl('eihOpsPanel');
+        if (!loIsAdmin()) { if (old) old.remove(); return; }
+        if (!loModel) { try { loModel = loBuildModel(); } catch (e) {} }
+        var known = loKnownFeedersForPanel();
+        var statusMap = {};
+        try { statusMap = (typeof feederCompletionStatus !== 'undefined' && feederCompletionStatus) || {}; } catch (e) {}
+        var selected = loPanel.pendingFeeders || loOpsSettings.displayFeeders ||
+            known.filter(function (f) { return /ongoing/i.test(statusMap[f] || ''); });
+        var selectedSet = {};
+        selected.forEach(function (f) { selectedSet[f] = true; });
+        var statusValues = ['Ongoing', 'Completed', 'Pending', 'Suspended'];
+        Object.values(statusMap).forEach(function (v) {
+            if (v && statusValues.indexOf(v) === -1) statusValues.push(v);
+        });
+        var fq = loPanel.feederSearch.toLowerCase();
+        var feederRows = known.map(function (f) {
+            var cur = statusMap[f] || '';
+            var opts = [''].concat(statusValues).map(function (v) {
+                return '<option value="' + esc(v) + '"' + (v === cur ? ' selected' : '') + '>' +
+                    esc(v || '— no status —') + '</option>';
+            }).join('');
+            var fSearch = (f + ' ' + shortFeeder(f)).toLowerCase();
+            return '<div class="eih-ops-row" data-search="' + esc(fSearch) + '"' +
+                (fq && fSearch.indexOf(fq) === -1 ? ' style="display:none"' : '') +
+                '><label style="display:flex;gap:7px;align-items:center;min-width:0">' +
+                '<input type="checkbox" data-feeder="' + esc(f) + '" ' + (selectedSet[f] ? 'checked' : '') +
+                ' onchange="loPanelFeederToggle(this)"> <span title="' + esc(f) + '">⚡ ' + esc(shortFeeder(f)) + '</span></label>' +
+                '<select data-feeder-status="' + esc(f) + '" onchange="loPanelFeederStatus(this)" ' +
+                (loPanel.saving ? 'disabled' : '') + ' title="Feeder status (saved immediately)">' + opts + '</select></div>';
+        }).join('');
+        var people = loPeopleForPanel();
+        var excluded = loPanel.pendingPeople || loOpsSettings.perfExclusions;
+        var excludedSet = {};
+        excluded.forEach(function (u) { excludedSet[String(u).toLowerCase()] = true; });
+        var supKeys = loSupervisorKeys();
+        var pq = loPanel.peopleSearch.toLowerCase();
+        var peopleRows = people.map(function (person) {
+            var isSup = !!(supKeys[squashKey(person.username)] || supKeys[squashKey(person.fullname)]);
+            var pSearch = (person.fullname + ' ' + person.username).toLowerCase();
+            return '<div class="eih-ops-row" data-search="' + esc(pSearch) + '"' +
+                (pq && pSearch.indexOf(pq) === -1 ? ' style="display:none"' : '') +
+                '><label style="display:flex;gap:7px;align-items:center">' +
+                '<input type="checkbox" data-person="' + esc(person.username) + '" ' +
+                (excludedSet[String(person.username).toLowerCase()] ? 'checked' : '') +
+                ' onchange="loPanelPersonToggle(this)"> <span><b>' + esc(person.fullname) + '</b> ' +
+                '<span style="color:#64748b">' + esc(person.username) + (person.group ? ' · ' + GROUP_NAMES[person.group] : '') + '</span>' +
+                (isSup ? ' <span style="color:#92400e;font-weight:700">Supervisor (already excluded)</span>' : '') +
+                '</span></label></div>';
+        }).join('');
+        var html = '<details class="eih-ops-panel admin-only no-print" id="eihOpsPanel" ' +
+            (loPanel.open ? 'open' : '') + ' ontoggle="loPanel.open=this.open">' +
+            '<summary>⚙️ Live Operations settings — feeders to display &amp; performance exclusions (admin)</summary>' +
+            '<div class="eih-ops-note">Choose which feeders display in the Live Operations Room. ' +
+            (loOpsSettings.displayFeeders ? 'Your saved selection is in use.' :
+                'No selection saved yet — feeders with Ongoing status are pre-selected.') +
+            ' Status changes save immediately and show in Classic, Command Centre and Live Ops. ' +
+            'The feeder with the most submissions on the selected date shows as Ongoing there.</div>' +
+            '<div class="eih-ops-grid"><div><h4 style="margin:4px 0">Feeders to display in Live Operations Room (' +
+            selected.length + ' selected)</h4>' +
+            '<input class="eih-ops-search" placeholder="🔍 Search feeders…" value="' + esc(loPanel.feederSearch) +
+            '" oninput="loPanelSearch(\'feeder\',this)">' +
+            '<div class="eih-ops-list">' + (feederRows || '<div class="eih-ops-note">No feeders match.</div>') + '</div>' +
+            '<div style="display:flex;gap:7px;flex-wrap:wrap;margin-top:8px">' +
+            '<button type="button" class="lo-btn" style="background:#0f766e;color:#fff;border:0;border-radius:8px;padding:8px 12px;font-weight:800" onclick="loSaveDisplayFeeders()" ' +
+            (loPanel.saving ? 'disabled' : '') + '>Save feeder selection</button>' +
+            '<button type="button" onclick="loPanelSelectOngoing()" style="border-radius:8px;padding:8px 12px">Select Ongoing only</button>' +
+            '<button type="button" onclick="loPanelClearFeeders()" style="border-radius:8px;padding:8px 12px">Clear</button></div></div>' +
+            '<div><h4 style="margin:4px 0">Exclude from daily performance count</h4>' +
+            '<div class="eih-ops-note">Supervisors are excluded automatically. Tick staff on Feeder Maps or Underground Feeder capture duty. ' +
+            'They leave active-staff, met-target, group-target, feeder-progress and below-target denominators in Live Ops, Command Centre and exports; ' +
+            'their captures still count in capture/customer totals and they stay in registers, marked.</div>' +
+            '<input class="eih-ops-search" placeholder="🔍 Search staff…" value="' + esc(loPanel.peopleSearch) +
+            '" oninput="loPanelSearch(\'people\',this)">' +
+            '<div class="eih-ops-list">' + (peopleRows || '<div class="eih-ops-note">No staff match. Generate/load a report or mapping first.</div>') + '</div>' +
+            '<button type="button" onclick="loSavePerfExclusions()" ' + (loPanel.saving ? 'disabled' : '') +
+            ' style="margin-top:8px;background:#0f766e;color:#fff;border:0;border-radius:8px;padding:8px 12px;font-weight:800">Save performance exclusions</button>' +
+            '<h4 style="margin:16px 0 4px">Call-back audit</h4>' +
+            '<label style="display:flex;gap:7px;align-items:center;font-size:12px;margin:6px 0"><input type="checkbox" ' +
+            (loOpsSettings.callbackExemptZero ? 'checked' : '') +
+            ' onchange="loSetCallbackSetting(\'callbackExemptZero\',this.checked)"> Exempt zero callback numbers from flagging</label>' +
+            '<label style="display:flex;gap:7px;align-items:center;font-size:12px;margin:6px 0"><input type="checkbox" ' +
+            (loOpsSettings.showCallbackAudit !== false ? 'checked' : '') +
+            ' onchange="loSetCallbackSetting(\'showCallbackAudit\',this.checked)"> Show call-back audit in Live Ops / Command Centre</label>' +
+            '<div class="eih-ops-note">Classic keeps the audit panel as the record; when zero exemption is on, its counts are labelled accordingly.</div>' +
+            '</div></div>' +
+            (loPanel.msg ? '<div class="eih-ops-msg">' + esc(loPanel.msg) + '</div>' : '') +
+            '</details>';
+        if (old) old.outerHTML = html;
+        else host.insertAdjacentHTML('afterbegin', html);
+    }
+    function loPanelSearch(kind, input) {
+        var q = String(input.value || '').toLowerCase();
+        if (kind === 'feeder') loPanel.feederSearch = input.value; else loPanel.peopleSearch = input.value;
+        var list = input.parentElement && input.parentElement.querySelector('.eih-ops-list');
+        if (!list) return;
+        list.querySelectorAll('[data-search]').forEach(function (row) {
+            row.style.display = !q || row.getAttribute('data-search').indexOf(q) !== -1 ? '' : 'none';
+        });
+    }
+    function loPanelFeederToggle(input) {
+        var feeder = input.getAttribute('data-feeder');
+        var current = loPanel.pendingFeeders || (loOpsSettings.displayFeeders || []).slice();
+        if (!loPanel.pendingFeeders && !loOpsSettings.displayFeeders) {
+            var statusMap = {};
+            try { statusMap = feederCompletionStatus || {}; } catch (e) {}
+            current = loKnownFeedersForPanel().filter(function (f) { return /ongoing/i.test(statusMap[f] || ''); });
+        }
+        if (input.checked) { if (current.indexOf(feeder) === -1) current.push(feeder); }
+        else current = current.filter(function (f) { return f !== feeder; });
+        loPanel.pendingFeeders = current;
+        loPanel.open = true;
+        loRenderClassicPanel();
+    }
+    function loPanelPersonToggle(input) {
+        var username = input.getAttribute('data-person');
+        var current = (loPanel.pendingPeople || loOpsSettings.perfExclusions).slice();
+        if (input.checked) { if (current.indexOf(username) === -1) current.push(username); }
+        else current = current.filter(function (u) { return u !== username; });
+        loPanel.pendingPeople = current;
+        loPanel.open = true;
+        loRenderClassicPanel();
+    }
+    function loPanelFeederStatus(select) {
+        loPanel.open = true;
+        loSetFeederStatus(select.getAttribute('data-feeder-status'), select.value);
+    }
+    function loPanelSelectOngoing() {
+        var statusMap = {};
+        try { statusMap = feederCompletionStatus || {}; } catch (e) {}
+        loPanel.pendingFeeders = loKnownFeedersForPanel().filter(function (f) { return /ongoing/i.test(statusMap[f] || ''); });
+        loPanel.open = true; loRenderClassicPanel();
+    }
+    function loPanelClearFeeders() { loPanel.pendingFeeders = []; loPanel.open = true; loRenderClassicPanel(); }
+    function loSaveDisplayFeeders() {
+        var value = (loPanel.pendingFeeders || loOpsSettings.displayFeeders || []).slice();
+        loSaveOpsSetting('displayFeeders', value, 'Feeder display selection').then(function (ok) {
+            if (ok) loPanel.pendingFeeders = null;
+            loRenderClassicPanel();
+        });
+    }
+    function loSavePerfExclusions() {
+        var value = (loPanel.pendingPeople || loOpsSettings.perfExclusions).slice();
+        loSaveOpsSetting('perfExclusions', value, 'Performance exclusions').then(function (ok) {
+            if (ok) loPanel.pendingPeople = null;
+            loRenderClassicPanel();
+        });
     }
 
     /* ---------- Export ---------- */
@@ -1707,6 +2464,14 @@
             model.mapNote = (model.mapNote || '') + ' · export carries the first ' +
                 fmt(MAP_PAYLOAD_CAP) + ' DT markers of ' + fmt(markers.length);
         }
+        var points = model.mapPoints || [];
+        if (points.length > 10000) {
+            model.mapPoints = points.slice(0, 10000);
+            model.mapNote = (model.mapNote || '') + ' · export carries the first 10,000 capture points of ' + fmt(points.length);
+        }
+        model.opsSettings = loOpsSettingsCopy();
+        model.callbackExemptZero = !!loOpsSettings.callbackExemptZero;
+        model.showCallbackAudit = loOpsSettings.showCallbackAudit !== false;
         return model;
     }
     function liveOpsExportScript() {
@@ -1723,15 +2488,17 @@
                the map + view switcher alive from the payload. */
             var fallback = 'window.loToggleShowAll=function(){};window.loSetFeederSet=function(){};' +
                 'window.loToggleFeeder=function(){};window.loToggleTheme=function(){};' +
-                'window.loFocusDt=function(){};window.loLoadCoords=function(){};' +
+                'window.loFocusDt=function(){};window.loLoadCoords=function(){};window.loToggleMapLayer=function(){};window.loToggleMapExpand=function(){};window.loFitCoverage=function(){};window.loShowAllPoints=function(){};window.loSetCallbackSetting=function(){};' +
                 'window.loJump=function(id){var e=document.getElementById(id);if(e)e.scrollIntoView({behavior:"smooth"})};' +
                 'document.addEventListener("DOMContentLoaded",function(){' +
                 'var el=document.getElementById("loMap");if(!el||typeof L==="undefined")return;' +
                 'var map=L.map(el,{renderer:L.canvas()}).setView([9.08,7.48],11);' +
-                'L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,attribution:"Tiles © Esri"}).addTo(map);' +
+                'L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,maxNativeZoom:19,attribution:"Tiles © Esri"}).addTo(map);' +
                 'L.tileLayer("https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png",{subdomains:"abcd",maxZoom:19,attribution:"Labels © CARTO"}).addTo(map);' +
-                'var b=[];(window.LO_EXPORT.markers||[]).forEach(function(m){L.circleMarker([m.lat,m.lng],{radius:6,color:"#fff",weight:1,fillColor:"#0ea5a0",fillOpacity:.92}).bindPopup("<b>"+(m.name||m.dtId||"DT")+"</b>"+(m.feeder?"<br>"+m.feeder:"")).addTo(map);b.push([m.lat,m.lng]);});' +
-                'if(b.length)map.fitBounds(b,{padding:[26,26],maxZoom:16});});';
+                'var b=[],by={};(window.LO_EXPORT.markers||[]).forEach(function(m){if(m.dtId)by[String(m.dtId).toLowerCase()]=m;L.circleMarker([m.lat,m.lng],{radius:7,color:"#713f12",weight:2,fillColor:"#facc15",fillOpacity:.95}).bindPopup("<b>"+(m.name||m.dtId||"DT")+"</b>"+(m.feeder?"<br>"+m.feeder:"")).addTo(map);b.push([m.lat,m.lng]);});' +
+                '(window.LO_EXPORT.mapPoints||[]).forEach(function(p){var m=p.dtId&&by[String(p.dtId).toLowerCase()];if(m)L.polyline([[p.lat,p.lng],[m.lat,m.lng]],{color:"#e7eef8",weight:1,opacity:.28}).addTo(map);L.circleMarker([p.lat,p.lng],{radius:3.2,color:"#fff",weight:.7,fillColor:"#22d3ee",fillOpacity:.92}).addTo(map);b.push([p.lat,p.lng]);});' +
+                'function q(a,x){var p=(a.length-1)*x,i=Math.floor(p),r=p-i;return a[i+1]!==undefined?a[i]+r*(a[i+1]-a[i]):a[i];}' +
+                'if(b.length===1)map.setView(b[0],18);else if(b.length){var la=b.map(function(c){return c[0]}).sort(function(x,y){return x-y}),lo=b.map(function(c){return c[1]}).sort(function(x,y){return x-y});var bd=b;if(b.length>=20){var a1=q(la,.25),a3=q(la,.75),o1=q(lo,.25),o3=q(lo,.75);bd=[[Math.max(la[0],a1-1.5*(a3-a1)),Math.max(lo[0],o1-1.5*(o3-o1))],[Math.min(la[la.length-1],a3+1.5*(a3-a1)),Math.min(lo[lo.length-1],o3+1.5*(o3-o1))]];}map.fitBounds(bd,{padding:[18,18],maxZoom:19});}});';
             return head + '<script>' + fallback + '</' + 'script>';
         } catch (err) {
             try { console.error('liveOpsExportScript', err); } catch (e) {}
@@ -1749,6 +2516,12 @@
 
         if (LO_EXPORT_MODE) {
             loNyscEnabled = !!global.LO_EXPORT.nyscEnabled;
+            if (global.LO_EXPORT.opsSettings) {
+                loOpsSettings.displayFeeders = global.LO_EXPORT.opsSettings.displayFeeders || null;
+                loOpsSettings.perfExclusions = global.LO_EXPORT.opsSettings.perfExclusions || [];
+                loOpsSettings.callbackExemptZero = !!global.LO_EXPORT.opsSettings.callbackExemptZero;
+                loOpsSettings.showCallbackAudit = global.LO_EXPORT.opsSettings.showCallbackAudit !== false;
+            }
             global.eihNyscEnabled = loNyscEnabled;
             loState.theme = global.LO_EXPORT.theme === 'light' ? 'light' : 'dark';
             loViewOn = true;
@@ -1757,24 +2530,6 @@
             if (cap0) { cap0.classList.remove('cc-on'); cap0.classList.remove('ci-on'); cap0.classList.add('lo-on'); }
             loRender(true);
             loHeaderTitle();
-            /* Entering the Command Centre from the export switcher
-               must hide Live Ops (cc-on CSS already does), and
-               returning re-renders the map at the right size. */
-            try {
-                if (typeof ccApplyMode === 'function' && !ccApplyMode._loWrapped) {
-                    var origCc = ccApplyMode;
-                    var wrappedCc = function (on) {
-                        var r = origCc.apply(this, arguments);
-                        loViewOn = !on;
-                        var cap = loEl('dashboardCapture');
-                        if (cap) cap.classList.toggle('lo-on', !on);
-                        if (!on) { loSignature = ''; loRender(true); loHeaderTitle(); }
-                        return r;
-                    };
-                    wrappedCc._loWrapped = true;
-                    global.ccApplyMode = wrappedCc;
-                }
-            } catch (e) {}
             return;
         }
 
@@ -1782,7 +2537,10 @@
         loState.theme = loStore('eih.loTheme') === 'light' ? 'light' : 'dark';
         loSyncHeroTheme();
         loAdoptNysc(loStore('eih.nyscEnabled') === '1');
+        loLoadOpsSettingsLocal();
         loRefreshNyscSetting();
+        loRefreshOpsSettings();
+        setTimeout(function () { try { loRenderClassicPanel(); } catch (e) {} }, 350);
 
         /* Fetch own source once so the daily HTML export can embed
            this exact file (same trick as the Command Centre's
@@ -1832,6 +2590,7 @@
                     var r = origUd.apply(this, arguments);
                     try {
                         loEnsureSpool();
+                        try { loRenderClassicPanel(); } catch (e) {}
                         if (loViewOn) { loRender(false); loHeaderTitle(); }
                         loPillStates();
                     } catch (e) { try { console.error(e); } catch (err) {} }
@@ -1845,6 +2604,8 @@
             if (typeof firebase !== 'undefined' && firebase.auth) {
                 firebase.auth().onAuthStateChanged(function () {
                     loRefreshNyscSetting();
+                    loRefreshOpsSettings();
+                    try { loRenderClassicPanel(); } catch (e) {}
                     loSignature = '';
                     if (loViewOn) loRender(true);
                     loPillStates();
@@ -1903,6 +2664,22 @@
     global.loSetDtSearch = loSetDtSearch;
     global.loFocusDt = loFocusDt;
     global.loLoadCoords = loLoadCoords;
+    global.loToggleMapLayer = loToggleMapLayer;
+    global.loToggleMapExpand = loToggleMapExpand;
+    global.loFitCoverage = loFitCoverage;
+    global.loShowAllPoints = loShowAllPoints;
+    global.loSetCallbackSetting = loSetCallbackSetting;
+    global.loRenderClassicPanel = loRenderClassicPanel;
+    global.loPanel = loPanel;
+    global.loPanelSearch = loPanelSearch;
+    global.loPanelFeederToggle = loPanelFeederToggle;
+    global.loPanelPersonToggle = loPanelPersonToggle;
+    global.loPanelFeederStatus = loPanelFeederStatus;
+    global.loPanelSelectOngoing = loPanelSelectOngoing;
+    global.loPanelClearFeeders = loPanelClearFeeders;
+    global.loSaveDisplayFeeders = loSaveDisplayFeeders;
+    global.loSavePerfExclusions = loSavePerfExclusions;
+    global.eihOpsSettings = loOpsSettingsCopy;
     global.liveOpsExportScript = liveOpsExportScript;
     global.liveOpsExportPayload = liveOpsExportPayload;
     global.liveOpsExportCss = function () { return LO_CSS; };
