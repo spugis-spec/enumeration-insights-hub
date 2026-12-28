@@ -238,6 +238,7 @@ function makePageSandbox(overrides: Record<string, unknown> = {}) {
     fvSessionOverrides: {},
     getTopFeeder: () => "",
     showStatus: () => {},
+    eihNyscEnabled: true, // v20 NYSC activation; fixtures predate it
     ...overrides,
   };
   sandbox.perfOv = (username: string) => (sandbox.remarksData as Record<string, any>)[username] || {};
@@ -591,7 +592,7 @@ describe("Not Connected split — legacy page functions (public/legacy/index.htm
       NC_PENDING_REMARK: nc.NOT_CONN_PENDING_REMARK,
     });
     sb.ccE = (v: unknown) => escapeHtmlFn(String(v == null ? "" : v));
-    loadPageFns(sb, ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccNcPending", "ccDirectIndirectLines", "ccCustFooterCell", "ccNotConnTotalOf", "ccNotConnCell", "ccNotConnFooterCell", "shortFeederName", "ccTable"]);
+    loadPageFns(sb, ["ccNyscOn", "ccActiveGroups", "ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccNcPending", "ccDirectIndirectLines", "ccCustFooterCell", "ccNotConnTotalOf", "ccNotConnCell", "ccNotConnFooterCell", "shortFeederName", "ccTable"]);
     (sb as any).ccTable();
     const out = document.getElementById("ccTbl")!.innerHTML;
     // The sub-heading is stacked: "Not" over "Connected".

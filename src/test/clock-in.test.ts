@@ -407,6 +407,7 @@ function makePageSandbox(overrides: Record<string, unknown> = {}) {
     fvSessionOverrides: {},
     getTopFeeder: () => "",
     showStatus: () => {},
+    eihNyscEnabled: true, // v20 NYSC activation; fixtures predate it
     setCustomStatus: () => {},
     updateDashboard: () => {},
     perfCountWeekdays: () => 2,
@@ -565,7 +566,7 @@ describe("Clock-In — Command Center patch (ccTable is untouched; the patch run
     seedClockIns(sb);
     const ccScript = html.match(/<script id="ccScript">([\s\S]*?)<\/script>/)?.[1];
     if (!ccScript) throw new Error("ccScript not found in index.html");
-    const names = ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccTable", "ccNcPending", "ccFeederStatus", "ccFeederBadge", "ccDirectIndirectLines", "ccCustFooterCell", "ccNotConnTotalOf", "ccNotConnCell", "ccNotConnFooterCell"];
+    const names = ["ccNyscOn", "ccActiveGroups", "ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccTable", "ccNcPending", "ccFeederStatus", "ccFeederBadge", "ccDirectIndirectLines", "ccCustFooterCell", "ccNotConnTotalOf", "ccNotConnCell", "ccNotConnFooterCell"];
     for (const name of names) vm.runInContext(extractFn(html, name), sb);
     vm.runInContext(extractFn(ccScript, "shortFeederName"), sb);
     vm.runInContext(extractFn(html, "buildRemarkCellEditable") && "var __x = 1;", sb); // keep extractFn honest about nothing
@@ -610,7 +611,7 @@ describe("Clock-In — wiring in index.html", () => {
     expect(html).toContain("firebase-firestore-compat.js");
     expect(html).toContain('id="clockInToggleBtn"');
     expect(html).toContain('id="clockInRoot"');
-    expect(html).toContain("clockInApplyMode(!clockInIsOn())");
+    expect(html).toContain("clockInApplyMode(true)"); // v20 four-view switcher
   });
 
   it("declares the clock-in state next to notConnApprovals and loads it from its own RTDB nodes (single + range)", () => {
