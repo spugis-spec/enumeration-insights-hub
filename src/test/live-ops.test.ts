@@ -164,12 +164,12 @@ describe("Live Operations Room — feeder monitoring sets", () => {
     const def = lo.feederSets(input);
     expect(def.selectionIsDefault).toBe(true);
     expect(def.selectedFeeders).toEqual(["FDR A"]);
-    expect(def.counts).toEqual({ total: 1, assigned: 1, submissions: 1, pending: 0 });
+    expect(def.counts).toEqual({ total: 1, assigned: 1, submissions: 1, completed: 0, pending: 0 });
     // Explicit selection: only chosen feeders show
     const fs = lo.feederSets({ ...input,
       selectedFeeders: ["FDR A", "FDR B", "FDR E"],
       countedByFeeder: { "FDR A": 1, "FDR B": 1 } });
-    expect(fs.counts).toEqual({ total: 3, assigned: 2, submissions: 2, pending: 1 });
+    expect(fs.counts).toEqual({ total: 3, assigned: 2, submissions: 2, completed: 1, pending: 1 }); // FDR B completed, FDR E pending
     expect(fs.pending[0].feeder).toBe("FDR E"); // selected, no work that date
     expect(fs.submissions.map((e: any) => e.feeder)).toEqual(["FDR A", "FDR B"]);
     expect(fs.progressPct).toBe(67); // 2 of 3 selected have submissions
@@ -188,7 +188,7 @@ describe("Live Operations Room — feeder monitoring sets", () => {
     const fs = lo.feederSets({ ...input, selectedFeeders: ["FDR A"], worked: {
       "FDR A": { names: ["Ada A"], captures: 5, cust: 0, custSubmissions: 0, dss: 0, ht: 0, lt: 5, issues: 0 },
     } });
-    expect(fs.counts).toEqual({ total: 1, assigned: 1, submissions: 0, pending: 0 });
+    expect(fs.counts).toEqual({ total: 1, assigned: 1, submissions: 0, completed: 0, pending: 0 });
   });
 });
 
@@ -579,7 +579,7 @@ describe("Live Ops v20.3 — DT names, feeder canonicalisation, bulk, self-conta
     expect(lo.resolveDtName("DT2", [{ id: "DT2", name: "Array DT" }], null)).toBe("Array DT");
     // popup wiring: bold name first, DT ID below
     expect(moduleSrc).toContain("'<b>' + esc(m.name || m.dtId || 'DT point') + '</b>'");
-    expect(moduleSrc).toContain("resolveDtName(id, lookup, names)");
+    expect(moduleSrc).toContain("buildDtNameIndex(loFmDtEntries");
   });
 
   it("canonicaliseFeeders merges Kukwaba L31 into the lookup feeder, labels categories", () => {
@@ -620,7 +620,7 @@ describe("Live Ops v20.3 — DT names, feeder canonicalisation, bulk, self-conta
       countedByFeeder: { "Kukwaba L31": 1 },
       target: 30,
     });
-    expect(fs.counts).toEqual({ total: 1, assigned: 1, submissions: 1, pending: 0 });
+    expect(fs.counts).toEqual({ total: 1, assigned: 1, submissions: 1, completed: 0, pending: 0 });
     expect(fs.entries).toHaveLength(1);
     expect(fs.entries[0].feeder).toBe("132KV GWAGWALADA TS_33KV FDR L31_PL_PL");
     expect(fs.entries[0].captures).toBe(60);
@@ -693,5 +693,196 @@ describe("Live Ops v20.3 — DT names, feeder canonicalisation, bulk, self-conta
     expect(html).toContain("has not been saved to the cloud yet");
     expect(html).toContain("Copy share link for this date");
     expect(html).toContain("copyShareLinkForDate");
+  });
+});
+
+describe("Live Ops v20.4 — DT full name from every library", () => {
+  it("name only in the Field Manager source resolves (dt_id/dt_name entries)", () => {
+    const fm = [{ dt_id: "512102008201", dt_name: "Dawaki Village DT 2", feeder_id: "512102" }];
+    expect(lo.resolveDtName("512102008201", null, null, fm)).toBe("Dawaki Village DT 2");
+    const index = lo.buildDtNameIndex(fm, {}, { "512102008201": "512102008201" });
+    expect(index[lo.normDtKey("512102008201")]).toBe("Dawaki Village DT 2");
+    // wiring: Firestore dts load, re-render on arrival, ccDtName fallback
+    expect(moduleSrc).toContain("collection('dts')");
+    expect(moduleSrc).toContain("loLoadFmDtNames");
+    expect(moduleSrc).toContain("eihDtNameExtra");
+    expect(html).toContain("window.eihDtNameExtra");
+  });
+
+  it("key normalisation: spaces, hyphens, underscores, leading zeros, case", () => {
+    const lookup = { "512102008201": { id: "512102008201", name: "Dawaki DT" } };
+    expect(lo.resolveDtName(" 512102008201 ", lookup, null)).toBe("Dawaki DT");
+    expect(lo.resolveDtName("512102-008201", lookup, null)).toBe("Dawaki DT");
+    expect(lo.resolveDtName("0512102008201", lookup, null)).toBe("Dawaki DT");
+    expect(lo.resolveDtName("dt-7", [{ dt_id: "DT_7", dt_name: "Seven DT" }], null)).toBe("Seven DT");
+    // distinct IDs are never merged
+    expect(lo.normDtKey("512102008201")).not.toBe(lo.normDtKey("512102008202"));
+    expect(lo.resolveDtName("512102008202", lookup, null)).toBe("");
+  });
+
+  it("point popup: DT full name bold first, type as smaller label, ID below", () => {
+    const htmlPt = lo.pointPopupHtml({ type: "cust", dtName: "Dawaki Village DT 2",
+      dtId: "512102008201", feeder: "DAWAKI FDR_PL_PL", user: "Nasiru_Dantala", building: "HLDJP JHNLL" });
+    expect(htmlPt.indexOf("<b>Dawaki Village DT 2</b>")).toBeLessThan(htmlPt.indexOf("Customer enumeration point"));
+    expect(htmlPt.indexOf("Customer enumeration point")).toBeLessThan(htmlPt.indexOf("DT ID: 512102008201"));
+    // unknown name falls back to type heading + ID, never invented
+    const unknown = lo.pointPopupHtml({ type: "lt", dtName: "", dtId: "999", feeder: "F" });
+    expect(unknown).toContain("<b>LT pole point</b>");
+    expect(unknown).toContain("DT ID: 999");
+    const marker = lo.markerPopupHtml({ name: "Dawaki Village DT 2", dtId: "512102008201",
+      feeder: "DAWAKI FDR_PL_PL", counts: { total: 11, dss: 0, ht: 0, lt: 4, cust: 7 },
+      users: ["Nasiru_Dantala"], source: "captures" });
+    expect(marker.indexOf("<b>Dawaki Village DT 2</b>")).toBeLessThan(marker.indexOf("DT ID: 512102008201"));
+  });
+
+  it("name coverage count + honest zero-name diagnostic in the note", () => {
+    expect(lo.dtNameCoverage([
+      { dtId: "1", name: "One DT" }, { dtId: "2", name: "" }, { dtId: "3", name: "3" },
+    ])).toEqual({ named: 1, total: 3 });
+    expect(lo.dtNameCoverage([])).toEqual({ named: 0, total: 0 });
+    expect(moduleSrc).toContain("DTs named from lookup");
+    expect(moduleSrc).toContain("names not found in lookup");
+  });
+
+  it("late-loading lookup re-resolves: signature carries point names, ccRefresh re-renders", () => {
+    expect(moduleSrc).toContain("p.dtName || ''");
+    expect(moduleSrc).toContain("ccRefresh._loWrapped");
+    expect(moduleSrc).toContain("loDtNameIndexCache = null");
+  });
+
+  it("DT lookup upload never picks a coordinate column as the name", () => {
+    expect(html).toContain("c !== laC && c !== loC");
+    expect(html).toContain("(dt|dss)_?name$");
+  });
+});
+
+describe("Live Ops v20.5 — completed count, allocation default, weekly import", () => {
+  const weeklyRows = () => {
+    const head = new Array(42).fill("");
+    head[5] = "New Feeder Name";
+    head[20] = "Total Consumer Points Captured till date";
+    head[21] = "Consumer/ Customer Enumeration Completion Status";
+    const row = (name: string, cap: any, status: string) => {
+      const r = new Array(42).fill("");
+      r[5] = name; r[20] = cap; r[21] = status;
+      return r;
+    };
+    return [
+      new Array(42).fill("group headers"),
+      head,
+      row("132KV CENTRAL AREA TS_33KV FDR 8_M2_7A ", 4578, "COMPLETED"),
+      row("132KV KUBWA TS_33KV DAWAKI FDR_PL_PL", 6088, "ONGOING"),
+      row("132KV APO TS_ 33KV FDR H5_R6_2B", "3,019", " completed "),
+      row("132KV APO TS_33KV FDR H9_PL_PL", 10, "PENDING"),
+      row("", "", ""),
+      row("132KV CENTRAL AREA TS_33KV FDR 8_M2_7A", 4578, "COMPLETED"), // duplicate
+    ];
+  };
+
+  it("weekly parse: header detection, F/U/V, completed only, skipped counted", () => {
+    const out = lo.parseWeeklyCompletedRows(weeklyRows());
+    expect(out.headerDetected).toBe(true);
+    expect(out.columns).toEqual({ name: 6, captures: 21, status: 22 });
+    expect(out.feeders).toEqual([
+      { name: "132KV CENTRAL AREA TS_33KV FDR 8_M2_7A", capturesTillDate: 4578 },
+      { name: "132KV APO TS_ 33KV FDR H5_R6_2B", capturesTillDate: 3019 },
+    ]);
+    expect(out.totalTillDate).toBe(7597);
+    expect(out.skippedOngoing).toBe(1);
+    expect(out.skippedPending).toBe(1);
+  });
+
+  it("weekly parse: row-2 F/U/V fallback when headers are absent", () => {
+    const rows = weeklyRows();
+    rows[1] = new Array(42).fill("x");
+    const out = lo.parseWeeklyCompletedRows(rows);
+    expect(out.headerDetected).toBe(false);
+    expect(out.feeders).toHaveLength(2);
+    expect(out.totalTillDate).toBe(7597);
+    expect(lo.normalizeWeeklyCompleted({ feeders: [] })).toBeNull();
+    expect(lo.normalizeWeeklyCompleted(null)).toBeNull();
+  });
+
+  it("completed feeders are never pending; pending excludes completed", () => {
+    const fs = lo.feederSets({
+      statusMap: { "FDR DONE": "Completed", "FDR WAIT": "Pending", "FDR LIVE": "Ongoing" },
+      lookupNames: [], target: 30,
+      selectedFeeders: ["FDR DONE", "FDR WAIT", "FDR LIVE"],
+      assigned: {}, worked: {
+        "FDR LIVE": { names: ["Ada A"], captures: 40, cust: 30, custSubmissions: 30, dss: 0, ht: 0, lt: 10, issues: 0 },
+      },
+    });
+    expect(fs.counts).toEqual({ total: 3, assigned: 1, submissions: 1, completed: 1, pending: 1 });
+    expect(fs.completed.map((e: any) => e.feeder)).toEqual(["FDR DONE"]);
+    expect(fs.pending.map((e: any) => e.feeder)).toEqual(["FDR WAIT"]);
+    expect(fs.completedPct).toBe(33);
+  });
+
+  it("default display = Feeder Allocation Summary feeders; manual selection overrides", () => {
+    const base = {
+      statusMap: { "FDR LIVE": "Ongoing", "FDR DONE": "Completed" },
+      lookupNames: [], target: 30, assigned: {},
+      worked: {
+        "FDR LIVE": { names: ["Ada A"], captures: 40, cust: 30, custSubmissions: 30, dss: 0, ht: 0, lt: 10, issues: 0 },
+      },
+      allocationFeeders: ["FDR LIVE"],
+    };
+    const def = lo.feederSets({ ...base, selectedFeeders: null });
+    expect(def.selectionSource).toBe("allocation");
+    expect(def.selectedFeeders).toEqual(["FDR LIVE"]);
+    expect(def.counts).toEqual({ total: 1, assigned: 1, submissions: 1, completed: 0, pending: 0 });
+    const manual = lo.feederSets({ ...base, selectedFeeders: ["FDR DONE"] });
+    expect(manual.selectionSource).toBe("manual");
+    expect(manual.counts.completed).toBe(1);
+    expect(manual.counts.pending).toBe(0);
+  });
+
+  it("weekly completed join display, merge with allocation row, no double-count", () => {
+    const fs = lo.feederSets({
+      statusMap: {}, lookupNames: ["132KV KUBWA TS_33KV DAWAKI FDR_PL_PL"],
+      target: 30, assigned: {},
+      worked: {
+        "132KV KUBWA TS_33KV DAWAKI FDR_PL_PL":
+          { names: ["Ada A"], captures: 50, cust: 40, custSubmissions: 40, dss: 0, ht: 0, lt: 10, issues: 0 },
+      },
+      selectedFeeders: null,
+      allocationFeeders: ["132KV KUBWA TS_33KV DAWAKI FDR_PL_PL"],
+      weeklyCompleted: { fileName: "week50.xlsx", uploadedAt: 1, feeders: [
+        { name: "132KV KUBWA TS_ 33KV DAWAKI FDR_PL_PL", capturesTillDate: 6088 },
+        { name: "132KV CENTRAL AREA TS_33KV FDR 8_M2_7A", capturesTillDate: 4578 },
+      ] },
+    });
+    // Dawaki once (allocation + weekly merged), plus weekly-only feeder
+    expect(fs.counts).toEqual({ total: 2, assigned: 1, submissions: 1, completed: 2, pending: 0 });
+    const dawaki = fs.entries.find((e: any) => e.feeder.includes("DAWAKI"));
+    expect(dawaki.displayStatus).toBe("Completed");
+    expect(dawaki.capturesTillDate).toBe(6088);
+    expect(dawaki.captures).toBe(50); // that-date work still shown
+    expect(dawaki.category).toBe("enumeration");
+    const weeklyOnly = fs.entries.find((e: any) => e.feeder.includes("8_M2_7A"));
+    expect(weeklyOnly.enumerators).toEqual([]);
+    expect(weeklyOnly.capturesTillDate).toBe(4578);
+    expect(fs.weeklyTillDate).toBe(10666);
+    // card renders five tiles + till-date label, no 0-counted progress
+    const card = lo.renderFeederCard(
+      { feeders: fs, markers: [], exportMode: false },
+      { feederSet: "completed", showAll: {} });
+    expect(card).toContain("Completed feeders");
+    expect(card).toContain("consumer points till date");
+    expect(card).toContain("4,578");
+    expect(card).not.toContain("0 counted");
+    expect(card).toContain("Feeder Allocation Summary");
+  });
+
+  it("weekly wiring: upload preview/apply/clear, settings path, allocation reset", () => {
+    expect(moduleSrc).toContain("settings/' + key");
+    expect(moduleSrc).toContain("weeklyCompletedFeeders");
+    expect(moduleSrc).toContain("Upload weekly sheet");
+    expect(moduleSrc).toContain("Apply import");
+    expect(moduleSrc).toContain("Clear import");
+    expect(moduleSrc).toContain("loWeeklyFile");
+    expect(moduleSrc).toContain("Use Feeder Allocation Summary");
+    expect(moduleSrc).toContain("allocationFeeders: Object.keys(worked)");
+    expect(rules.rules.settings[".read"]).toBe(true);
   });
 });

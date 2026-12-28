@@ -11313,9 +11313,15 @@ function ccCollectDt(row, dtCol, dateKey, feeder, username) {
 }
 const ccSk = k => String(k).replace(/[.#$\[\]\/]/g, '_');
 function ccDtName(id) {
-  const e = dtLookup[ccKey(id).toLowerCase()]; if (e && e.name) return e.name;
+  const e = dtLookup[ccKey(id).toLowerCase()];
+  if (e && e.name && e.name.toLowerCase() !== ccKey(id).toLowerCase()) return e.name;
   const sn = typeof reportResults !== 'undefined' && reportResults && reportResults.ccDt && reportResults.ccDt.names, k = ccSk(ccKey(id).toLowerCase());
-  return (sn && sn[k]) || ccKey(id);
+  if (sn && sn[k] && String(sn[k]).toLowerCase() !== ccKey(id).toLowerCase()) return sn[k];
+  /* v20.4: Field Manager DT name library (Firestore `dts`),
+     merged by live-ops.js — so saved-dashboard snapshots carry
+     real DT names for public / share-link visitors too. */
+  try { const x = window.eihDtNameExtra && window.eihDtNameExtra(id); if (x) return x; } catch (_) {}
+  return ccKey(id);
 }
 
 /* ---- DT lookup: upload / save / download / clear ---- */
@@ -11352,10 +11358,16 @@ function handleDtLookupUpload(input) {
       const cols = Object.keys(rows[0]);
       const idC = cols.find(c => /(^|_)(dt|dss)_?(id|code|no)$|^id$/.test(ccNorm(c))) || cols[0];
       const feC = cols.find(c => ccNorm(c).includes('feeder'));
-      const nmC = cols.find(c => c !== idC && c !== feC && /name|desc|^dt$|^dss$/.test(ccNorm(c))) || cols.find(c => c !== idC && c !== feC);
-      if (!nmC) throw new Error('Could not find a DT name column');
       const laC = cols.find(c => /^(lat|latitude|y)$/.test(ccNorm(c))) || cols.find(c => ccNorm(c).includes('latitude')) || cols.find(c => ccNorm(c).includes('lat'));
       const loC = cols.find(c => /^(lng|lon|long|longitude|x)$/.test(ccNorm(c))) || cols.find(c => ccNorm(c).includes('longitude')) || cols.find(c => ccNorm(c).includes('lon'));
+      /* Name column: explicit DT Name / Name / Description /
+         Title / Label headers first; the fallback never picks a
+         coordinate column (v20.4 — that silently saved latitudes
+         as "names" and left popups nameless). */
+      const nmC = cols.find(c => c !== idC && c !== feC && c !== laC && c !== loC &&
+          /(^|_)(dt|dss)_?name$|name|desc|title|label|^dt$|^dss$/.test(ccNorm(c)))
+        || cols.find(c => c !== idC && c !== feC && c !== laC && c !== loC);
+      if (!nmC) throw new Error('Could not find a DT name column');
       let n = 0, nc = 0;
       rows.forEach(r => {
         const id = ccKey(r[idC]), name = ccKey(r[nmC]); if (!id || !name) return;
