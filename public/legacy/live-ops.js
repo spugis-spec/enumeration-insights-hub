@@ -265,21 +265,18 @@
                        work captured that date (a completed feeder
                        is never counted pending)
 
-       Feeder canonicalisation (v20.3): staff typing variants
-       (e.g. "Kukwaba L31") must not double-count against the
-       feeder-lookup name ("... FDR L31_PL_PL"). Lookup names are
-       canonical and category "enumeration" (a feeder ID exists
-       in the lookup = customer enumeration); every other feeder
-       is category "asset" (Asset Mapping). A non-lookup name
-       merges into a lookup feeder ONLY when confident:
-         (a) normalised name exactly matches the lookup feeder's
-             full or shortened name, or
-         (b) its feeder-code token (e.g. L31, H5 — the token
-             after "FDR", else the first letter+digit token)
-             matches exactly ONE lookup feeder.
-       Uncertain variants stay separate under Asset — never merge
-       on a guess that could combine two real feeders. Merged
-       variants are recorded as aliases ("also typed as ...").
+       NO feeder merging (v20.6, Immanuel's correction): every
+       feeder name stands exactly as typed/imported. Similar
+       names are distinct feeders (FDR L36_L2_FD1..FD4,
+       FDR L36_PL_PL and KUKWABA_L36 are six feeders, not one),
+       so there is no code-token matching and no "also typed
+       as" aliasing anywhere. The only identity recognised is
+       an exact normalised name (trim, collapsed spaces, spaces
+       around underscores removed, case-insensitive) — that is
+       how a weekly-import feeder matches an existing row.
+       Category is exact-name lookup presence only: a name in
+       the feeder lookup is "enumeration", every other name is
+       "asset".
        input: {
          statusMap: {feeder: statusText},
          lookupNames: [feederName...],
@@ -290,65 +287,73 @@
          canonical: canonicaliseFeeders() result (optional),
          target: per-staff target for progress bars
        } */
-    function feederCodeToken(name) {
-        var tokens = shortFeeder(name).toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean);
-        var isCode = function (t) {
-            return /^[A-Z]{1,3}\d{1,3}[A-Z]?$/.test(t) && t !== '33KV' && t !== '132KV';
-        };
-        var fdr = tokens.indexOf('FDR');
-        var i;
-        if (fdr !== -1) {
-            for (i = fdr + 1; i < tokens.length; i++) if (isCode(tokens[i])) return tokens[i];
-        }
-        for (i = 0; i < tokens.length; i++) if (isCode(tokens[i])) return tokens[i];
-        return '';
+    function normFeederKey(name) {
+        return String(name == null ? '' : name)
+            .replace(/\s+/g, ' ').trim().toLowerCase()
+            .replace(/\s*_\s*/g, '_');
     }
     function canonicaliseFeeders(lookupNames, names) {
         var lookup = [];
         (lookupNames || []).forEach(function (f) {
-            f = String(f || '').trim();
+            f = String(f || '').replace(/\s+/g, ' ').trim();
             if (f && lookup.indexOf(f) === -1) lookup.push(f);
         });
         var map = {}, aliases = {}, category = {};
-        lookup.forEach(function (f) { map[f] = f; category[f] = 'enumeration'; aliases[f] = []; });
-        var bySquash = {}, byCode = {};
+        var byKey = {}; /* normalised key -> exact name (null = ambiguous) */
         lookup.forEach(function (f) {
-            [f, shortFeeder(f)].forEach(function (n) {
-                var k = squashKey(n);
-                if (!k) return;
-                if (bySquash[k] === undefined) bySquash[k] = f;
-                else if (bySquash[k] !== f) bySquash[k] = null; /* ambiguous */
-            });
-            var code = feederCodeToken(f);
-            if (code) (byCode[code] = byCode[code] || []).push(f);
+            map[f] = f; category[f] = 'enumeration'; aliases[f] = [];
+            var k = normFeederKey(f);
+            if (byKey[k] === undefined) byKey[k] = f;
+            else if (byKey[k] !== f) byKey[k] = null;
         });
-        var assetBySquash = {};
         (names || []).forEach(function (raw) {
-            var name = String(raw || '').trim();
+            var name = String(raw || '').replace(/\s+/g, ' ').trim();
             if (!name || map[name]) return;
-            var sq = squashKey(name);
-            var target = (sq && bySquash[sq]) || null;
+            var k = normFeederKey(name);
+            var target = (k && byKey[k]) || null;
             if (!target) {
-                var code = feederCodeToken(name);
-                var cands = code ? byCode[code] : null;
-                if (cands && cands.length === 1) target = cands[0];
-            }
-            if (!target) {
-                if (sq && assetBySquash[sq]) target = assetBySquash[sq];
-                else {
-                    target = name;
-                    if (sq) assetBySquash[sq] = name;
-                    category[name] = 'asset';
-                    aliases[name] = aliases[name] || [];
-                }
+                target = name;
+                if (k && byKey[k] === undefined) byKey[k] = name;
+                category[name] = 'asset';
+                aliases[name] = [];
             }
             map[name] = target;
-            if (target !== name && aliases[target].indexOf(name) === -1) aliases[target].push(name);
         });
         return { map: map, aliases: aliases, category: category, lookupFeeders: lookup };
     }
+    /* Exact normalised-name resolution only (v20.6): returns the
+       lookup/first-seen spelling for the same normalised name,
+       otherwise the name exactly as typed (trimmed). */
+    function canonName(canon, f) {
+        if (!f) return f;
+        var t = String(f).replace(/\s+/g, ' ').trim();
+        return (canon && canon.map && (canon.map[f] || canon.map[t])) || t;
+    }
     function feederCategoryLabel(category) {
         return category === 'enumeration' ? '(enumeration)' : '(Asset)';
+    }
+    /* Progress cell by status (v20.6): Completed = bar + 100%
+       only (the till-date figure lives in Captures); Ongoing
+       with counted enumerators = bar + "% of counted enumerator
+       target (n counted)"; every other status (Feeder
+       Correction, Underground, Pending, custom, blank) carries
+       no percentage — the status badge already says it. */
+    function feederProgressHtml(e) {
+        e = e || {};
+        var status = String(e.displayStatus || e.status || '').trim();
+        if (e.isCompleted || /^complet/i.test(status)) {
+            return '<div class="lo-bar"><i style="width:100%"></i></div>' +
+                '<span class="lo-muted">100%</span>';
+        }
+        var countedN = e.countedEnumerators != null
+            ? e.countedEnumerators : (e.enumerators || []).length;
+        if (/^ongoing/i.test(status) && countedN > 0) {
+            var pct = Math.max(0, Math.min(100, num(e.progressPct)));
+            return '<div class="lo-bar"><i style="width:' + pct + '%"></i></div>' +
+                '<span class="lo-muted">' + pct +
+                '% of counted enumerator target (' + countedN + ' counted)</span>';
+        }
+        return '<span class="lo-muted">—</span>';
     }
 
     /* DT full name, merged from every name library the app has
@@ -523,7 +528,7 @@
             if (status === 'PENDING') { skippedPending++; continue; }
             if (status !== 'COMPLETED') { skippedBlank++; continue; }
             if (!name) { skippedBlank++; continue; }
-            var key = squashKey(name);
+            var key = normFeederKey(name);
             if (seen[key]) continue;
             seen[key] = true;
             var capRaw = cells[capCol];
@@ -548,8 +553,8 @@
         v.feeders.forEach(function (f) {
             if (!f) return;
             var name = String(f.name || '').replace(/\s+/g, ' ').trim();
-            if (!name || seen[squashKey(name)]) return;
-            seen[squashKey(name)] = true;
+            if (!name || seen[normFeederKey(name)]) return;
+            seen[normFeederKey(name)] = true;
             feeders.push({ name: name,
                 capturesTillDate: Math.max(0, Math.round(num(f.capturesTillDate))) });
         });
@@ -579,10 +584,9 @@
             allocationList || [],
             weeklyList.map(function (f) { return f.name; }));
         var canon = input.canonical || canonicaliseFeeders(input.lookupNames || [], allNames);
-        var canonOf = function (f) { return canon.map[f] || f; };
-        /* Merge every input onto canonical feeder names so typed
-           variants never double-count. A canonical feeder's own
-           status wins; a variant's status only fills a blank. */
+        var canonOf = function (f) { return canonName(canon, f); };
+        /* Every feeder name stands as typed (v20.6, no merging);
+           only an exact normalised name resolves to the same row. */
         var statusMap = {}, assigned = {}, worked = {}, countedByFeeder = {};
         Object.keys(rawStatus).forEach(function (f) {
             var c = canonOf(f);
@@ -613,9 +617,8 @@
             var c = canonOf(f);
             countedByFeeder[c] = (countedByFeeder[c] || 0) + num(rawCounted[f]);
         });
-        /* Weekly completed feeders, merged onto canonical names
-           (one row even when the same feeder is also in the
-           allocation summary / manual selection). */
+        /* Weekly completed feeders match an existing row only on
+           exact normalised name; otherwise their own row. */
         var weeklyByFeeder = {};
         weeklyList.forEach(function (f) {
             var c = canonOf(f.name);
@@ -681,7 +684,7 @@
             var isTop = f === topFeeder && !isCompleted;
             return {
                 feeder: f, status: isCompleted ? 'Completed' : rawStatus,
-                category: isWeekly ? 'enumeration' : (canon.category[f] || 'asset'),
+                category: canon.category[f] || 'asset',
                 aliases: (canon.aliases[f] || []).slice(),
                 isCompleted: isCompleted, weeklyCompleted: isWeekly,
                 capturesTillDate: isWeekly ? weeklyByFeeder[f] : null,
@@ -723,8 +726,7 @@
             selectedFeeders: selected, topFeeder: topFeeder,
             statusByFeeder: statusMap, canonical: canon,
             feederMeta: knownFeeders.reduce(function (acc, f) {
-                acc[f] = { category: weeklyByFeeder[f] !== undefined
-                        ? 'enumeration' : (canon.category[f] || 'asset'),
+                acc[f] = { category: canon.category[f] || 'asset',
                     aliases: (canon.aliases[f] || []).slice(),
                     weeklyCompleted: weeklyByFeeder[f] !== undefined,
                     capturesTillDate: weeklyByFeeder[f] !== undefined
@@ -820,41 +822,115 @@
         return out;
     }
 
-    /* Add DT-lookup coordinates for DTs that appear in the
-       report but have no capture points in the spool. The
-       marker is labelled source:'lookup' so nobody mistakes it
-       for a capture location. lookupEntries: [{id,name,feeder,
-       lat,lng}]; reportDtIds: [id...] (empty = all lookup DTs
-       with coordinates are eligible). */
-    function mergeLookupMarkers(markers, lookupEntries, reportDtIds) {
-        var have = {};
-        (markers || []).forEach(function (m) { have[normDtKey(m.dtId)] = 1; });
-        var wanted = null;
-        if (reportDtIds && reportDtIds.length) {
-            wanted = {};
-            reportDtIds.forEach(function (id) { wanted[normDtKey(id)] = 1; });
-        }
-        var added = [];
+    /* Date-scoped DT markers (v20.6, Immanuel's correction):
+       the map shows ONLY the selected date's dashboard data.
+       The DT layer is exactly the DT IDs appearing in that
+       date's spool capture points (customer/LT/HT/DT-DSS/
+       issues) — never lookup-fill DTs beyond the date, however
+       many the lookup library holds. Marker position is the
+       DT lookup coordinates when available, else the median of
+       its real capture coordinates; source says which. A date
+       DT with neither is counted, not plotted at an invented
+       place. lookupEntries: [{id,name,feeder,lat,lng}]. */
+    function validLatLng(lat, lng) {
+        return isFinite(lat) && isFinite(lng) && !!lat && !!lng &&
+            Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+    }
+    function buildDateDtMarkers(payload, lookupEntries, opts) {
+        opts = opts || {};
+        var out = { markers: [], totalPoints: 0, skippedNoDt: 0,
+            skippedBadCoord: 0, skippedNoCoordDts: 0,
+            lookupPositioned: 0, capturePositioned: 0 };
+        if (!payload || !payload.points) return out;
+        var lookupByKey = {};
         (lookupEntries || []).forEach(function (e) {
-            if (!e || !e.id) return;
-            var key = normDtKey(e.id);
-            if (!key || have[key]) return;
-            if (wanted && !wanted[key]) return;
+            if (!e || !(e.id || e.dt_id)) return;
+            var key = normDtKey(e.id || e.dt_id);
+            if (!key) return;
             var lat = Number(e.lat), lng = Number(e.lng);
-            if (!isFinite(lat) || !isFinite(lng) || !lat || !lng ||
-                Math.abs(lat) > 90 || Math.abs(lng) > 180) return;
-            have[key] = 1;
-            var nm = String(e.name || e.dt_name || '').trim();
-            added.push({
-                dtId: String(e.id),
-                name: nm && nm.toLowerCase() !== String(e.id).toLowerCase() ? nm : '',
-                lat: lat, lng: lng,
-                feeder: e.feeder || '',
-                counts: { dss: 0, ht: 0, lt: 0, cust: 0, issues: 0, total: 0 },
-                users: [], source: 'lookup'
+            var prev = lookupByKey[key];
+            if (!prev || (!validLatLng(prev.lat, prev.lng) && validLatLng(lat, lng))) {
+                lookupByKey[key] = { lat: lat, lng: lng,
+                    name: String(e.name || e.dt_name || '').trim(),
+                    feeder: e.feeder || '' };
+            }
+        });
+        var dts = payload.dts || [];
+        var byDt = {};
+        ['dss', 'ht', 'lt', 'cust', 'issues'].forEach(function (type) {
+            (payload.points[type] || []).forEach(function (pt) {
+                if (!pt) return;
+                out.totalPoints++;
+                var dtId = (pt[7] !== undefined && pt[7] !== null && pt[7] >= 0)
+                    ? String(dts[pt[7]] || '').trim() : '';
+                if (!dtId) { out.skippedNoDt++; return; }
+                var m = byDt[normDtKey(dtId)] || (byDt[normDtKey(dtId)] = {
+                    dtId: dtId, lats: [], lngs: [], feeders: {}, users: {},
+                    counts: { dss: 0, ht: 0, lt: 0, cust: 0, issues: 0, total: 0 }
+                });
+                var lat = Number(pt[0]), lng = Number(pt[1]);
+                if (validLatLng(lat, lng)) { m.lats.push(lat); m.lngs.push(lng); }
+                else out.skippedBadCoord++;
+                if (pt[3]) m.feeders[String(pt[3])] = (m.feeders[String(pt[3])] || 0) + 1;
+                if (pt[2]) m.users[String(pt[2])] = 1;
+                m.counts[type]++; m.counts.total++;
             });
         });
-        return (markers || []).concat(added);
+        Object.keys(byDt).forEach(function (key) {
+            var m = byDt[key];
+            var feeder = Object.keys(m.feeders).sort(function (a, b) {
+                return m.feeders[b] - m.feeders[a];
+            })[0] || '';
+            var lk = lookupByKey[key];
+            var lat, lng, source;
+            if (lk && validLatLng(lk.lat, lk.lng)) {
+                lat = lk.lat; lng = lk.lng; source = 'lookup';
+                out.lookupPositioned++;
+            } else if (m.lats.length) {
+                lat = Math.round(median(m.lats) * 1e6) / 1e6;
+                lng = Math.round(median(m.lngs) * 1e6) / 1e6;
+                source = 'captures';
+                out.capturePositioned++;
+            } else { out.skippedNoCoordDts++; return; }
+            var name = (opts.nameOf && opts.nameOf(m.dtId)) || '';
+            if (!name && lk && lk.name &&
+                lk.name.toLowerCase() !== m.dtId.toLowerCase()) name = lk.name;
+            out.markers.push({
+                dtId: m.dtId, name: name, lat: lat, lng: lng,
+                feeder: feeder || (lk && lk.feeder) || '',
+                counts: m.counts,
+                users: Object.keys(m.users).sort(),
+                source: source
+            });
+        });
+        out.markers.sort(function (a, b) { return b.counts.total - a.counts.total; });
+        return out;
+    }
+    /* Reposition existing (date) markers onto lookup
+       coordinates where available. NEVER adds markers — lookup
+       DTs beyond the selected date do not appear (v20.6). */
+    function mergeLookupMarkers(markers, lookupEntries) {
+        var byKey = {};
+        (lookupEntries || []).forEach(function (e) {
+            if (!e || !(e.id || e.dt_id)) return;
+            var key = normDtKey(e.id || e.dt_id);
+            var lat = Number(e.lat), lng = Number(e.lng);
+            if (key && validLatLng(lat, lng) && !byKey[key]) {
+                byKey[key] = { lat: lat, lng: lng,
+                    name: String(e.name || e.dt_name || '').trim() };
+            }
+        });
+        return (markers || []).map(function (m) {
+            var lk = byKey[normDtKey(m.dtId)];
+            if (!lk) return m;
+            var copy = Object.assign({}, m);
+            copy.lat = lk.lat; copy.lng = lk.lng; copy.source = 'lookup';
+            if (!copy.name && lk.name &&
+                lk.name.toLowerCase() !== String(m.dtId).toLowerCase()) {
+                copy.name = lk.name;
+            }
+            return copy;
+        });
     }
 
     /* CSV coordinate import (the sample's fallback, kept):
@@ -955,21 +1031,6 @@
             });
         });
         return out;
-    }
-    /* DT layer scope: displayed feeders whose selected status is
-       Ongoing, plus the top-submissions feeder for the date. */
-    function ongoingFeederScope(feeders, statusMap) {
-        var scope = {};
-        ((feeders && feeders.selectedFeeders) || []).forEach(function (f) {
-            if (/ongoing/i.test((statusMap || {})[f] || '')) scope[f] = true;
-        });
-        if (feeders && feeders.topFeeder) scope[feeders.topFeeder] = true;
-        return scope;
-    }
-    function scopeDtMarkers(markers, scope) {
-        return (markers || []).filter(function (m) {
-            return m.source === 'csv' || !!(scope && scope[m.feeder]);
-        });
     }
     function buildMapLines(points, markers, cap) {
         cap = cap || 5000;
@@ -1149,10 +1210,11 @@
         median: median, aggregateDtMarkers: aggregateDtMarkers,
         mergeLookupMarkers: mergeLookupMarkers,
         parseCoordCsv: parseCoordCsv, filterMarkers: filterMarkers,
-        extractMapPoints: extractMapPoints, ongoingFeederScope: ongoingFeederScope,
-        scopeDtMarkers: scopeDtMarkers, buildMapLines: buildMapLines,
+        extractMapPoints: extractMapPoints, buildDateDtMarkers: buildDateDtMarkers,
+        buildMapLines: buildMapLines,
         filterMapPoints: filterMapPoints, concentrationBounds: concentrationBounds,
-        canonicaliseFeeders: canonicaliseFeeders, feederCodeToken: feederCodeToken,
+        canonicaliseFeeders: canonicaliseFeeders, normFeederKey: normFeederKey,
+        feederProgressHtml: feederProgressHtml,
         feederCategoryLabel: feederCategoryLabel, resolveDtName: resolveDtName,
         normDtKey: normDtKey, buildDtNameIndex: buildDtNameIndex,
         dtNameCoverage: dtNameCoverage,
@@ -1434,7 +1496,6 @@
         var feedersWithMarkers = {};
         (model.markers || []).forEach(function (m) { if (m.feeder) feedersWithMarkers[m.feeder] = 1; });
         (model.mapPoints || []).forEach(function (pt) { if (pt.feeder) feedersWithMarkers[pt.feeder] = 1; });
-        ((model.feeders && model.feeders.selectedFeeders) || []).forEach(function (f) { feedersWithMarkers[f] = 1; });
         var feederOptions = Object.keys(feedersWithMarkers).sort().map(function (f) {
             return '<option value="' + esc(f) + '"' + (state.feederFilter === f ? ' selected' : '') + '>' +
                 esc(shortFeeder(f, model.exportMode)) + '</option>';
@@ -1468,7 +1529,7 @@
             '<div class="lo-mapsnapshot-note">Static map snapshot — satellite tiles could not load here. ' +
             'Open this file in a browser, or use the share link, for the live satellite map.</div></div>';
         return '<div class="lo-card' + (state.mapExpanded ? ' lo-mapcard-expanded' : '') + '" id="loMapCard"><h3>Satellite / hybrid DT intelligence map</h3>' +
-            '<div class="lo-muted" style="margin:-5px 0 9px">DTs are from the ongoing/displayed feeder(s); individual points are the selected date\'s real captures, with thin lines to their DT. No invented markers.</div>' +
+            '<div class="lo-muted" style="margin:-5px 0 9px">Only the selected date\'s dashboard data: the DTs appearing in that date\'s captures and the individual capture points, with thin lines to their DT. No other DTs, no invented markers.</div>' +
             '<div class="lo-mapbox"><div class="lo-maptools">' + baseLayers +
             '<button type="button" onclick="loFitCoverage()" title="Frame the map tightly on the plotted DTs and capture points">⌖ Fit coverage</button>' +
             '<button type="button" onclick="loShowAllPoints()" title="Frame every plotted point, including far outliers">Show all points</button>' +
@@ -1483,7 +1544,7 @@
             '</div>' + legend +
             '<div class="lo-mapctl">' +
             '<select class="lo-input" id="loFeederFilter" onchange="loSetFeederFilter(this.value)" title="Filter map by feeder">' +
-            '<option value="">All displayed feeders</option>' + feederOptions + '</select>' +
+            '<option value="">All feeders in this date</option>' + feederOptions + '</select>' +
             '<input class="lo-input" id="loDtSearch" placeholder="🔍 Search DT, feeder, user or building…" value="' + esc(state.dtSearch || '') +
             '" oninput="loSetDtSearch(this.value)">' +
             '<label class="lo-muted">Fallback import: <input type="file" accept=".csv" onchange="loLoadCoords(event)" style="max-width:190px;font-size:11px"></label>' +
@@ -1509,30 +1570,16 @@
             var shownStatus = e.displayStatus || e.status || '—';
             var status = '<span class="lo-pill ' + (/^complet/i.test(shownStatus) ? '' : /^suspend/i.test(shownStatus) ? 'bad' : /^pend/i.test(shownStatus) ? 'warn' : 'info') + '">' +
                 esc(shownStatus) + (e.isTop ? ' ★' : '') + '</span>';
-            var countedN = e.countedEnumerators != null
-                ? e.countedEnumerators : e.enumerators.length;
-            var capturesCell, progressCell;
-            if (e.weeklyCompleted) {
-                capturesCell = '<b>' + fmt(e.capturesTillDate) + '</b>' +
-                    '<span style="display:block;font-size:10px;color:var(--lo-mu)">consumer points till date</span>' +
-                    (e.captures
-                        ? '<span style="display:block;font-size:10px;color:var(--lo-mu)">+' +
-                          fmt(e.captures) + ' on selected date</span>' : '');
-                progressCell = '<span class="lo-muted">Completed — ' +
-                    fmt(e.capturesTillDate) + ' consumer points till date (weekly report)</span>';
-            } else {
-                capturesCell = '<b>' + fmt(e.captures) + '</b>';
-                progressCell = countedN > 0
-                    ? '<div class="lo-bar"><i style="width:' + e.progressPct + '%"></i></div>' +
-                      '<span class="lo-muted">' + e.progressPct +
-                      '% of counted enumerator target (' + countedN + ' counted)</span>'
-                    : '<span class="lo-muted">—</span>';
-            }
+            var capturesCell = e.weeklyCompleted
+                ? '<b>' + fmt(e.capturesTillDate) + '</b>' +
+                  '<span style="display:block;font-size:10px;color:var(--lo-mu)">consumer points till date</span>' +
+                  (e.captures
+                      ? '<span style="display:block;font-size:10px;color:var(--lo-mu)">+' +
+                        fmt(e.captures) + ' on selected date</span>' : '')
+                : '<b>' + fmt(e.captures) + '</b>';
+            var progressCell = feederProgressHtml(e);
             var main = '<tr class="lo-feederrow" onclick="loToggleFeeder(\'' + esc(e.feeder).replace(/'/g, "\\'") + '\')" title="Inspect feeder">' +
-                '<td>' + feederLabel(e.feeder, model, e.category) +
-                ((e.aliases && e.aliases.length)
-                    ? '<span style="display:block;font-size:10px;color:var(--lo-mu)">also typed as ' +
-                      e.aliases.map(esc).join(', ') + '</span>' : '') + '</td>' +
+                '<td>' + feederLabel(e.feeder, model, e.category) + '</td>' +
                 '<td class="lo-num">' + e.enumerators.length + '</td>' +
                 '<td class="lo-num">' + capturesCell + '</td>' +
                 '<td>' + progressCell + '</td>' +
@@ -1541,8 +1588,6 @@
             var dts = (model.markers || []).filter(function (m) { return m.feeder === e.feeder; });
             var detail = '<tr><td colspan="5" style="background:var(--lo-panel2);word-break:break-word;white-space:normal">' +
                 '<b>' + esc(e.feeder) + '</b> <span class="lo-muted">' + feederCategoryLabel(e.category) + '</span>' +
-                ((e.aliases && e.aliases.length)
-                    ? ' <span class="lo-muted">· also typed as ' + e.aliases.map(esc).join(', ') + '</span>' : '') +
                 ' · ' + fmt(e.captures) + ' captures on the selected date' +
                 ' (DT/DSS ' + e.dss + ' · HT ' + e.ht + ' · Customers ' + e.cust +
                 ' · LT ' + e.lt + ' · Issues ' + e.issues + ')' +
@@ -2268,7 +2313,7 @@
         var info = loPanelFeederInfo();
         var current = loPanel.pendingFeeders ||
             (loOpsSettings.displayFeeders || loPanelDefaultFeeders(info)).slice();
-        current = current.map(function (f) { return info.canon.map[f] || f; });
+        current = current.map(function (f) { return canonName(info.canon, f); });
         ticked.forEach(function (f) {
             if (on) { if (current.indexOf(f) === -1) current.push(f); }
             else current = current.filter(function (x) { return x !== f; });
@@ -2391,10 +2436,10 @@
             }
         } catch (err) { violations = []; }
 
-        /* Feeder canonicalisation (v20.3): typed variants merge
-           into the feeder-lookup name where confident, so counts
-           never double and the card/picker/map all show one
-           feeder, labelled (enumeration) or (Asset). */
+        /* No feeder merging (v20.6): names stand exactly as
+           typed/imported; only exact normalised names resolve to
+           the same row, labelled (enumeration)/(Asset) by exact
+           feeder-lookup presence. */
         var spool = loSpoolCache[s] || null;
         var rawMarkers = spool ? spool.markers.slice() : [];
         var rawPoints = spool ? (spool.mapPoints || []) : [];
@@ -2411,7 +2456,7 @@
         rawMarkers.forEach(function (m) { if (m.feeder) canonNames.push(m.feeder); });
         rawPoints.forEach(function (pt) { if (pt.feeder) canonNames.push(pt.feeder); });
         var canon = canonicaliseFeeders(lookupNames, canonNames);
-        var canonOf = function (f) { return f ? (canon.map[f] || f) : f; };
+        var canonOf = function (f) { return f ? canonName(canon, f) : f; };
         collected.active.concat(collected.nysc).forEach(function (r) {
             r.feederAssigned = canonOf(r.feederAssigned);
             r.feederWorked = canonOf(r.feederWorked);
@@ -2455,18 +2500,20 @@
             copy.dtName = copy.dtId ? dtNameOf(copy.dtId, '') : '';
             return copy;
         });
-        var selectedSet = {};
-        feedersModel.selectedFeeders.forEach(function (f) { selectedSet[f] = true; });
-        var mapPoints = rawPoints.filter(function (pt) { return !pt.feeder || selectedSet[pt.feeder]; });
-        var scope = ongoingFeederScope(feedersModel, feedersModel.statusByFeeder || statusMap);
-        var markers = scopeDtMarkers(rawMarkers, scope);
+        /* Map = selected date's dashboard data only (v20.6):
+           every capture point and DT from that date's spool,
+           nothing from other dates or the lookup library. The
+           feeder filter/search narrow within that date scope. */
+        var mapPoints = rawPoints;
+        var markers = rawMarkers;
         if (loState.csvMarkers.length) markers = markers.concat(loState.csvMarkers);
         var lineInfo = buildMapLines(mapPoints, markers, 5000);
         var pointCounts = { cust: 0, lt: 0, ht: 0, issues: 0 };
         mapPoints.forEach(function (pt) { if (pointCounts[pt.type] !== undefined) pointCounts[pt.type]++; });
         var mapNote = spool ? spool.note : (s ? 'Loading saved DT coordinates for ' + s + '…' : '');
         if (spool) {
-            mapNote += ' · DT layer: ongoing/displayed feeder(s) only (' + markers.length + ' DTs)' +
+            mapNote += ' · DT layer: ' + markers.length + ' DTs from ' +
+                (report.formattedDate || s || 'the selected date') + ' captures only' +
                 ' · points: ' + fmt(mapPoints.length) + ' selected-date captures' +
                 ' (customers ' + fmt(pointCounts.cust) + ', LT ' + fmt(pointCounts.lt) +
                 ', HT ' + fmt(pointCounts.ht) + ', issues ' + fmt(pointCounts.issues) + ')' +
@@ -2672,24 +2719,23 @@
         } catch (e) {}
         return out;
     }
-    function loReportDtIds() {
-        try {
-            var names = (typeof reportResults !== 'undefined' && reportResults &&
-                reportResults.ccDt && reportResults.ccDt.names) || null;
-            return names ? Object.keys(names) : [];
-        } catch (e) { return []; }
-    }
     function loSetSpool(dateKey, payload, sourceLabel) {
         var nameIndex = loDtNameIndex(null);
-        var agg = aggregateDtMarkers(payload, {
+        var built = buildDateDtMarkers(payload, loLookupEntries(), {
             nameOf: function (id) { return nameIndex[normDtKey(id)] || ''; }
         });
-        var markers = mergeLookupMarkers(agg.markers, loLookupEntries(), loReportDtIds());
-        var lookupCount = markers.length - agg.markers.length;
         var extracted = extractMapPoints(payload, {});
-        var note = fmt(agg.totalPoints) + ' saved capture points (' + sourceLabel + ')' +
-            (lookupCount ? ' · ' + lookupCount + ' DTs from DT lookup coordinates' : '');
-        loSpoolCache[dateKey] = { markers: markers, mapPoints: extracted.points,
+        var note = fmt(built.totalPoints) + ' saved capture points (' + sourceLabel + ')' +
+            (built.markers.length
+                ? ' · ' + built.markers.length + ' DTs in this date\'s captures (' +
+                  built.lookupPositioned + ' positioned from DT lookup coordinates, ' +
+                  built.capturePositioned + ' from capture coordinates)'
+                : '') +
+            (built.skippedNoCoordDts
+                ? ' · ' + built.skippedNoCoordDts +
+                  ' date DT(s) have no coordinates anywhere (not plotted)'
+                : '');
+        loSpoolCache[dateKey] = { markers: built.markers, mapPoints: extracted.points,
             noDtPoints: extracted.noDt, hasIssuesCategory: extracted.hasIssuesCategory, note: note };
         loSpoolLoading[dateKey] = false;
         loSignature = '';
@@ -2715,15 +2761,13 @@
         loIdbGet(dk).then(function (local) {
             if (local) { loSetSpool(dk, local, 'saved on this device'); return; }
             var cloud = function () {
+                /* No saved spool for this date = empty map (v20.6).
+                   Lookup DTs are never auto-filled; only an explicit
+                   CSV import adds markers beyond the date's data. */
                 loSpoolCache[dk] = {
-                    markers: mergeLookupMarkers([], loLookupEntries(), loReportDtIds()),
-                    mapPoints: [], noDtPoints: 0, hasIssuesCategory: false,
-                    note: ''
+                    markers: [], mapPoints: [], noDtPoints: 0,
+                    hasIssuesCategory: false, note: ''
                 };
-                if (loSpoolCache[dk].markers.length) {
-                    loSpoolCache[dk].note = loSpoolCache[dk].markers.length +
-                        ' DT markers from DT lookup coordinates (no saved capture points for this date yet)';
-                }
                 loSpoolLoading[dk] = false;
                 loSignature = '';
                 if (loViewOn) loRender(true);
@@ -2770,8 +2814,6 @@
     function loMapScopeKey() {
         if (!loModel) return '';
         return [loModel.dateKey || '', loState.feederFilter || '', loState.dtSearch || '',
-            ((loModel.feeders && loModel.feeders.selectedFeeders) || []).join(','),
-            (loModel.feeders && loModel.feeders.topFeeder) || '',
             JSON.stringify(loState.mapLayers || {}),
             (loModel.markers || []).length, (loModel.mapPoints || []).length].join('|');
     }
@@ -2827,8 +2869,9 @@
         var note = loEl('loMapNote');
         if (note) {
             var base = loModel.mapNote || '';
-            var filterNote = 'Showing ' + shownMarkers.length + ' DTs · ' + fmt(shownPoints.length) + ' points' +
-                (loState.feederFilter || loState.dtSearch ? ' matching the filter' : ' in coverage');
+            var filterNote = 'Showing ' + shownMarkers.length + ' DTs from selected-date captures · ' +
+                fmt(shownPoints.length) + ' points' +
+                (loState.feederFilter || loState.dtSearch ? ' matching the filter' : '');
             if (allMarkers.length > MAP_RENDER_CAP && layers.dt !== false) {
                 filterNote += ' (first ' + fmt(MAP_RENDER_CAP) + ' DTs drawn — filter by feeder to see the rest)';
             }
@@ -3115,10 +3158,9 @@
 
 
     /* ---------- Classic admin settings panel ---------- */
-    /* Canonical feeder list for the picker: lookup names are
-       canonical (enumeration); typed variants merge into them
-       where confident and show as "also typed as ..."; the rest
-       are Asset feeders. */
+    /* Feeder list for the picker (v20.6, no merging): every name
+       exactly as typed/imported; (enumeration) only when the
+       exact name is in the feeder lookup, else (Asset). */
     function loPanelFeederInfo() {
         var raw = {}, lookupNames = [], statusMap = {};
         try {
@@ -3155,13 +3197,13 @@
         names.sort();
         var statusByFeeder = {};
         Object.keys(statusMap).forEach(function (f) {
-            var c = canon.map[f] || f;
+            var c = canonName(canon, f);
             if (f === c) statusByFeeder[c] = statusMap[f];
             else if (!statusByFeeder[c]) statusByFeeder[c] = statusMap[f];
         });
         var weeklyByFeeder = {};
         if (weeklySet) weeklySet.feeders.forEach(function (f) {
-            var c = canon.map[f.name] || f.name;
+            var c = canonName(canon, f.name);
             if (weeklyByFeeder[c] === undefined) weeklyByFeeder[c] = f.capturesTillDate;
             statusByFeeder[c] = 'Completed';
         });
@@ -3224,7 +3266,7 @@
         var statusMap = info.statusByFeeder;
         var selected = (loPanel.pendingFeeders || loOpsSettings.displayFeeders ||
             loPanelDefaultFeeders(info))
-            .map(function (f) { return info.canon.map[f] || f; });
+            .map(function (f) { return canonName(info.canon, f); });
         var selectedSet = {};
         selected.forEach(function (f) { selectedSet[f] = true; });
         /* Weekly completed feeders always display while the
@@ -3254,11 +3296,9 @@
                 return '<option value="' + esc(v) + '"' + (v === cur ? ' selected' : '') + '>' +
                     esc(v || '— no status —') + '</option>';
             }).join('') + '<option value="__custom">Custom status…</option>';
-            var aliases = info.canon.aliases[f] || [];
             var isWeekly = info.weeklyByFeeder[f] !== undefined;
-            var category = isWeekly ? 'enumeration'
-                : (info.canon.category[f] || 'asset');
-            var fSearch = (f + ' ' + shortFeeder(f) + ' ' + aliases.join(' ') + ' ' +
+            var category = info.canon.category[f] || 'asset';
+            var fSearch = (f + ' ' + shortFeeder(f) + ' ' +
                 feederCategoryLabel(category)).toLowerCase();
             return '<div class="eih-ops-row" data-search="' + esc(fSearch) + '"' +
                 (fq && fSearch.indexOf(fq) === -1 ? ' style="display:none"' : '') +
@@ -3270,8 +3310,6 @@
                 '<input type="checkbox" data-feeder="' + esc(f) + '" ' + (selectedSet[f] ? 'checked' : '') +
                 ' onchange="loPanelFeederToggle(this)"> <span title="' + esc(f) + '">⚡ ' + esc(shortFeeder(f)) +
                 ' <span style="color:#64748b">' + feederCategoryLabel(category) + '</span>' +
-                (aliases.length ? '<span style="display:block;font-size:10px;color:#94a3b8">also typed as ' +
-                    aliases.map(esc).join(', ') + '</span>' : '') +
                 (isWeekly ? '<span style="display:block;font-size:10px;color:#0f766e;font-weight:700">' +
                     'weekly report: Completed · ' + fmt(info.weeklyByFeeder[f]) +
                     ' consumer points till date</span>' : '') +
@@ -3348,8 +3386,9 @@
                 '</div>' +
                 '<div style="max-height:150px;overflow:auto;font-size:11px;color:#334155">' +
                 pv.result.feeders.map(function (f) {
+                    var cat = info.canon.category[canonName(info.canon, f.name)] || 'asset';
                     return '<div>⚡ ' + esc(shortFeeder(f.name)) +
-                        ' <span style="color:#64748b">(enumeration)</span> — ' +
+                        ' <span style="color:#64748b">' + feederCategoryLabel(cat) + '</span> — ' +
                         fmt(f.capturesTillDate) + ' till date</div>';
                 }).join('') + '</div>' +
                 '<div style="display:flex;gap:6px;margin-top:8px">' +
@@ -3384,8 +3423,8 @@
             '<summary>⚙️ Live Operations settings — feeders to display &amp; performance exclusions (admin)</summary>' +
             '<div class="eih-ops-note">Choose which feeders display in the Live Operations Room. ' +
             esc(sourceText) + ' ' +
-            'Feeders in your feeder lookup are customer-enumeration feeders; the rest are Asset. ' +
-            'Typed variants that clearly match a lookup feeder are merged into it (shown as "also typed as …") so nothing counts twice. ' +
+            'Feeders whose exact name is in your feeder lookup are labelled (enumeration); the rest are (Asset). ' +
+            'No feeder names are merged — every name stands exactly as typed or imported, however similar. ' +
             'Status changes save immediately and show in Classic, Command Centre and Live Ops. ' +
             'The feeder with the most submissions on the selected date shows as Ongoing there.</div>' +
             '<div class="eih-ops-grid"><div><h4 style="margin:4px 0">Feeders to display in Live Operations Room (' +

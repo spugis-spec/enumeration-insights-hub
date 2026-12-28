@@ -222,17 +222,36 @@ describe("Live Operations Room — DT markers from the gisPoints spool", () => {
     expect(agg.skippedNoDt).toBe(1);
     expect(agg.skippedBadCoord).toBe(1);
   });
-  it("lookup coordinates only fill report DTs without captures, labelled", () => {
-    const agg = lo.aggregateDtMarkers(payload, {});
-    const merged = lo.mergeLookupMarkers(agg.markers, [
-      { id: "512102148001", name: "Dup", feeder: "FDR A", lat: 9.9, lng: 7.9 },
+  it("v20.6: DT layer is the selected date's DTs only — lookup positions, never fills", () => {
+    const lookup = [
+      { id: "512102148001", name: "Lookup Name One", feeder: "FDR A", lat: 9.9, lng: 7.9 },
       { id: "512102148003", name: "Lookup DT", feeder: "FDR C", lat: 9.15, lng: 7.45 },
-      { id: "999", name: "Not in report", feeder: "FDR Z", lat: 9.16, lng: 7.46 },
-    ], ["512102148001", "512102148002", "512102148003"]);
-    expect(merged).toHaveLength(3);
-    const lk = merged.find((m: any) => m.dtId === "512102148003");
-    expect(lk.source).toBe("lookup");
-    expect(lk.lat).toBe(9.15);
+      { id: "999", name: "Not in date", feeder: "FDR Z", lat: 9.16, lng: 7.46 },
+    ];
+    const built = lo.buildDateDtMarkers(payload, lookup, {});
+    // only the 2 DTs appearing in that date's captures — the
+    // extra lookup DTs (148003, 999) never appear
+    expect(built.markers.map((m: any) => m.dtId).sort())
+      .toEqual(["512102148001", "512102148002"]);
+    const m1 = built.markers.find((m: any) => m.dtId === "512102148001");
+    expect(m1.source).toBe("lookup"); // positioned from lookup
+    expect(m1.lat).toBe(9.9); expect(m1.lng).toBe(7.9);
+    expect(m1.name).toBe("Lookup Name One");
+    expect(m1.counts.total).toBe(3); // date captures still counted
+    const m2 = built.markers.find((m: any) => m.dtId === "512102148002");
+    expect(m2.source).toBe("captures"); // median of capture coords
+    expect(m2.lat).toBeCloseTo(9.2001, 6);
+    expect(built.lookupPositioned).toBe(1);
+    expect(built.capturePositioned).toBe(1);
+    // mergeLookupMarkers repositions only — it never adds
+    const agg = lo.aggregateDtMarkers(payload, {});
+    const merged = lo.mergeLookupMarkers(agg.markers, lookup);
+    expect(merged).toHaveLength(2);
+    expect(merged.find((m: any) => m.dtId === "512102148001").source).toBe("lookup");
+    // no spool payload = no markers, however big the lookup is
+    expect(lo.buildDateDtMarkers(null, lookup, {}).markers).toEqual([]);
+    expect(moduleSrc).toContain("DTs from selected-date captures");
+    expect(moduleSrc).not.toContain("ongoing/displayed feeder(s) only");
   });
   it("CSV fallback parses the sample columns and skips bad rows", () => {
     const parsed = lo.parseCoordCsv(
@@ -512,7 +531,7 @@ describe("v20.2 — exclusions, callback zero, map layers, concentration", () =>
     expect(html).toContain("issues:compact(uploadedData.issues");
   });
 
-  it("map points, ongoing DT scope and lines aggregate correctly", () => {
+  it("map points and lines aggregate within the selected date", () => {
     const payload = {
       dts: ["DT1", "DT2"],
       points: {
@@ -526,27 +545,22 @@ describe("v20.2 — exclusions, callback zero, map layers, concentration", () =>
         issues: [[9.105, 7.375, "ada", "FDR A", "2026-12-17", "6", "", 0]],
       },
     };
-    const ex = lo.extractMapPoints(payload, { selectedFeeders: ["FDR A"] });
-    expect(ex.counts).toEqual({ cust: 2, lt: 1, ht: 1, issues: 1 });
+    const ex = lo.extractMapPoints(payload, {});
+    expect(ex.counts).toEqual({ cust: 3, lt: 1, ht: 1, issues: 1 });
     expect(ex.noDt).toBe(1);
-    expect(ex.outsideSelected).toBe(1);
     expect(ex.hasIssuesCategory).toBe(true);
-    const markers = [
-      { dtId: "DT1", feeder: "FDR A", lat: 9.1, lng: 7.37, source: "captures" },
-      { dtId: "DT2", feeder: "FDR B", lat: 9.2, lng: 7.4, source: "captures" },
-    ];
-    const scope = lo.ongoingFeederScope(
-      { selectedFeeders: ["FDR A", "FDR B"], topFeeder: "FDR B" },
-      { "FDR A": "Ongoing", "FDR B": "Completed" });
-    expect(scope).toEqual({ "FDR A": true, "FDR B": true });
-    const scoped = lo.scopeDtMarkers(markers, { "FDR A": true });
-    expect(scoped.map((m: any) => m.dtId)).toEqual(["DT1"]);
-    const lines = lo.buildMapLines(ex.points, scoped, 5000);
-    expect(lines.total).toBe(4); // ht+lt+cust DT1+issues; no-DT cust has no line
-    expect(lines.lines).toHaveLength(4);
+    // v20.6: no feeder-scope DT filtering — both date DTs show
+    const built = lo.buildDateDtMarkers(payload, [
+      { id: "DT9", name: "Other Date DT", feeder: "FDR Z", lat: 9.9, lng: 7.9 },
+    ], {});
+    expect(built.markers.map((m: any) => m.dtId).sort()).toEqual(["DT1", "DT2"]);
+    const lines = lo.buildMapLines(ex.points, built.markers, 5000);
+    expect(lines.total).toBe(5); // ht+lt+cust DT1+issues+cust DT2; no-DT cust has no line
+    expect(lines.lines).toHaveLength(5);
     expect(lines.capped).toBe(false);
+    expect(lo.ongoingFeederScope).toBeUndefined();
+    expect(lo.scopeDtMarkers).toBeUndefined();
   });
-
   it("concentration bounds frame the cluster, outliers outside", () => {
     const coords: any[] = [];
     for (let i = 0; i < 40; i++) coords.push([9.1 + (i % 8) * 0.001, 7.37 + (i % 5) * 0.001]);
@@ -582,56 +596,81 @@ describe("Live Ops v20.3 — DT names, feeder canonicalisation, bulk, self-conta
     expect(moduleSrc).toContain("buildDtNameIndex(loFmDtEntries");
   });
 
-  it("canonicaliseFeeders merges Kukwaba L31 into the lookup feeder, labels categories", () => {
-    const lookup = ["132KV GWAGWALADA TS_33KV FDR L31_PL_PL", "132KV KUBWA TS_33KV DAWAKI FDR_PL_PL"];
-    const canon = lo.canonicaliseFeeders(lookup,
-      ["Kukwaba L31", "FDR L31 Pl_PL", "132KV KUBWA TS_33KV DAWAKI FDR_PL_PL", "FDR 8_M2_7A"]);
-    expect(canon.map["Kukwaba L31"]).toBe("132KV GWAGWALADA TS_33KV FDR L31_PL_PL");
-    expect(canon.map["FDR L31 Pl_PL"]).toBe("132KV GWAGWALADA TS_33KV FDR L31_PL_PL");
-    expect(canon.aliases["132KV GWAGWALADA TS_33KV FDR L31_PL_PL"]).toContain("Kukwaba L31");
-    expect(canon.category["132KV GWAGWALADA TS_33KV FDR L31_PL_PL"]).toBe("enumeration");
+  it("v20.6: no feeder merging — L36 family and Kukwaba stand separate", () => {
+    const lookup = [
+      "132KV GWAGWALADA TS_33KV FDR L36_PL_PL",
+      "132KV KUBWA TS_33KV DAWAKI FDR_PL_PL",
+    ];
+    const names = [
+      "132KV GWAGWALADA TS_33KV FDR L36_L2_FD1",
+      "132KV GWAGWALADA TS_33KV FDR L36_L2_FD2",
+      "132KV GWAGWALADA TS_33KV FDR L36_L2_FD3",
+      "132KV GWAGWALADA TS_33KV FDR L36_L2_FD4",
+      "132KV GWAGWALADA TS_33KV FDR L36_PL_PL",
+      "KUKWABA_L36",
+      "Kukwaba L31",
+      "FDR L31 Pl_PL",
+      "FDR 8_M2_7A",
+    ];
+    const canon = lo.canonicaliseFeeders(lookup, names);
+    // every name maps to itself — nothing merged by code token
+    names.forEach((n) => expect(canon.map[n]).toBe(n));
+    expect(Object.values(canon.aliases).flat()).toEqual([]);
+    // (enumeration) only on exact-name lookup presence
+    expect(canon.category["132KV GWAGWALADA TS_33KV FDR L36_PL_PL"]).toBe("enumeration");
     expect(canon.category["132KV KUBWA TS_33KV DAWAKI FDR_PL_PL"]).toBe("enumeration");
-    expect(canon.category["FDR 8_M2_7A"]).toBe("asset");
+    expect(canon.category["132KV GWAGWALADA TS_33KV FDR L36_L2_FD1"]).toBe("asset");
+    expect(canon.category["KUKWABA_L36"]).toBe("asset");
+    expect(canon.category["Kukwaba L31"]).toBe("asset");
     expect(lo.feederCategoryLabel("enumeration")).toBe("(enumeration)");
     expect(lo.feederCategoryLabel("asset")).toBe("(Asset)");
-    expect(lo.feederCodeToken("Kukwaba L31")).toBe("L31");
-    expect(lo.feederCodeToken("132KV APO TS_33KV FDR H5_R6_2B")).toBe("H5");
+    expect(lo.feederCodeToken).toBeUndefined();
+    // exact normalised name still resolves to the same row
+    const exact = lo.canonicaliseFeeders(lookup,
+      ["132KV KUBWA TS_ 33KV DAWAKI FDR_PL_PL", " 132kv kubwa ts_33kv dawaki fdr_pl_pl "]);
+    expect(exact.map["132KV KUBWA TS_ 33KV DAWAKI FDR_PL_PL"])
+      .toBe("132KV KUBWA TS_33KV DAWAKI FDR_PL_PL");
+    expect(exact.map["132kv kubwa ts_33kv dawaki fdr_pl_pl"])
+      .toBe("132KV KUBWA TS_33KV DAWAKI FDR_PL_PL");
+    expect(lo.normFeederKey("FDR L36_L2_FD1")).not.toBe(lo.normFeederKey("FDR L36_L2_FD2"));
   });
 
-  it("uncertain variants are NOT merged (ambiguous code token stays Asset)", () => {
-    const lookup = ["132KV APO TS_33KV FDR L31_PL_PL", "132KV KUBWA TS_33KV FDR L31_PL_PL"];
-    const canon = lo.canonicaliseFeeders(lookup, ["Kukwaba L31", "Somewhere Else"]);
-    expect(canon.map["Kukwaba L31"]).toBe("Kukwaba L31");
-    expect(canon.category["Kukwaba L31"]).toBe("asset");
-    expect(canon.map["Somewhere Else"]).toBe("Somewhere Else");
-  });
-
-  it("feederSets does not double-count merged variants", () => {
-    const lookup = ["132KV GWAGWALADA TS_33KV FDR L31_PL_PL"];
+  it("v20.6: feederSets keeps similar feeders as separate rows, no alias text", () => {
     const fs = lo.feederSets({
-      statusMap: { "132KV GWAGWALADA TS_33KV FDR L31_PL_PL": "Ongoing", "Kukwaba L31": "Completed" },
-      lookupNames: lookup,
-      assigned: { "Kukwaba L31": ["Ada A"] },
-      worked: {
-        "132KV GWAGWALADA TS_33KV FDR L31_PL_PL": { names: ["Ada A"], captures: 40, cust: 30, custSubmissions: 30, dss: 0, ht: 0, lt: 10, issues: 0 },
-        "Kukwaba L31": { names: ["Bola B"], captures: 20, cust: 15, custSubmissions: 15, dss: 0, ht: 0, lt: 5, issues: 0 },
+      statusMap: {
+        "132KV GWAGWALADA TS_33KV FDR L36_PL_PL": "Completed",
+        "KUKWABA_L36": "Ongoing",
       },
-      selectedFeeders: ["Kukwaba L31"],
-      countedByFeeder: { "Kukwaba L31": 1 },
+      lookupNames: ["132KV GWAGWALADA TS_33KV FDR L36_PL_PL"],
+      assigned: { "KUKWABA_L36": ["Ada A"] },
+      worked: {
+        "132KV GWAGWALADA TS_33KV FDR L36_PL_PL":
+          { names: [], captures: 0, cust: 0, custSubmissions: 0, dss: 0, ht: 0, lt: 0, issues: 0 },
+        "KUKWABA_L36":
+          { names: ["Ada A"], captures: 20, cust: 15, custSubmissions: 15, dss: 0, ht: 0, lt: 5, issues: 0 },
+      },
+      selectedFeeders: [
+        "132KV GWAGWALADA TS_33KV FDR L36_PL_PL",
+        "132KV GWAGWALADA TS_33KV FDR L36_L2_FD1",
+        "KUKWABA_L36",
+      ],
+      countedByFeeder: { "KUKWABA_L36": 1 },
       target: 30,
     });
-    expect(fs.counts).toEqual({ total: 1, assigned: 1, submissions: 1, completed: 0, pending: 0 });
-    expect(fs.entries).toHaveLength(1);
-    expect(fs.entries[0].feeder).toBe("132KV GWAGWALADA TS_33KV FDR L31_PL_PL");
-    expect(fs.entries[0].captures).toBe(60);
-    expect(fs.entries[0].custSubmissions).toBe(45);
-    expect(fs.entries[0].category).toBe("enumeration");
-    expect(fs.entries[0].aliases).toContain("Kukwaba L31");
-    // canonical feeder's own status wins over the variant's
-    expect(fs.entries[0].status).toBe("Ongoing");
-    expect(fs.knownFeeders).toEqual(["132KV GWAGWALADA TS_33KV FDR L31_PL_PL"]);
+    expect(fs.entries).toHaveLength(3);
+    expect(fs.counts).toEqual({ total: 3, assigned: 1, submissions: 1, completed: 1, pending: 1 });
+    const kuk = fs.entries.find((e: any) => e.feeder === "KUKWABA_L36");
+    expect(kuk.captures).toBe(20);
+    expect(kuk.category).toBe("asset");
+    expect(kuk.aliases).toEqual([]);
+    const card = lo.renderFeederCard(
+      { feeders: fs, markers: [], exportMode: false },
+      { feederSet: "total", showAll: { feeders: true } });
+    expect(card).toContain("FDR L36_PL_PL");
+    expect(card).toContain("FDR L36_L2_FD1");
+    expect(card).toContain("KUKWABA_L36");
+    expect(card).not.toContain("also typed as");
   });
-
   it("bulk feeder update wiring: tick, apply one status, partial failures named", () => {
     expect(moduleSrc).toContain("data-bulk-feeder");
     expect(moduleSrc).toContain("Apply status to ticked");
@@ -642,7 +681,8 @@ describe("Live Ops v20.3 — DT names, feeder canonicalisation, bulk, self-conta
     expect(moduleSrc).toContain("Custom status…");
     expect(moduleSrc).toContain("Enumeration feeders — from feeder lookup");
     expect(moduleSrc).toContain("Asset feeders — other / Asset Mapping");
-    expect(moduleSrc).toContain("also typed as ");
+    expect(moduleSrc).not.toContain("also typed as ' +");
+    expect(moduleSrc).toContain("No feeder names are merged");
   });
 
   it("static map snapshot SVG draws DT symbols, points and lines", () => {
@@ -884,5 +924,81 @@ describe("Live Ops v20.5 — completed count, allocation default, weekly import"
     expect(moduleSrc).toContain("Use Feeder Allocation Summary");
     expect(moduleSrc).toContain("allocationFeeders: Object.keys(worked)");
     expect(rules.rules.settings[".read"]).toBe(true);
+  });
+});
+
+describe("Live Ops v20.6 — progress by status, weekly exact match", () => {
+  it("completed = bar 100% only; ongoing keeps % comment; other statuses no percentage", () => {
+    const done = lo.feederProgressHtml({ isCompleted: true, displayStatus: "Completed",
+      weeklyCompleted: true, capturesTillDate: 55878, countedEnumerators: 0, enumerators: [] });
+    expect(done).toContain('width:100%');
+    expect(done).toContain(">100%<");
+    expect(done).not.toContain("consumer points till date");
+    expect(done).not.toContain("weekly report");
+    const typedDone = lo.feederProgressHtml({ displayStatus: "Completed", countedEnumerators: 3 });
+    expect(typedDone).toContain(">100%<");
+    const ongoing = lo.feederProgressHtml({ displayStatus: "Ongoing", progressPct: 49,
+      countedEnumerators: 41, enumerators: new Array(41) });
+    expect(ongoing).toContain("49% of counted enumerator target (41 counted)");
+    for (const st of ["Feeder Correction", "Underground", "Pending", "Suspended", "", "—"]) {
+      const cell = lo.feederProgressHtml({ displayStatus: st, progressPct: 49,
+        countedEnumerators: 41, enumerators: new Array(41) });
+      expect(cell).toBe('<span class="lo-muted">—</span>');
+    }
+    // ongoing with nobody counted: no percentage either
+    expect(lo.feederProgressHtml({ displayStatus: "Ongoing", progressPct: 0,
+      countedEnumerators: 0, enumerators: [] })).toContain("—");
+  });
+
+  it("feeder card: weekly completed progress is 100% bar, till-date stays in Captures", () => {
+    const fs = lo.feederSets({
+      statusMap: { "FDR CORRECTION": "Feeder Correction",
+        "132KV KUBWA TS_33KV DAWAKI FDR_PL_PL": "Ongoing" },
+      lookupNames: [], target: 30, assigned: {},
+      worked: {
+        "132KV KUBWA TS_33KV DAWAKI FDR_PL_PL":
+          { names: ["Ada A"], captures: 602, cust: 526, custSubmissions: 610, dss: 0, ht: 0, lt: 74, issues: 2 },
+      },
+      selectedFeeders: ["FDR CORRECTION", "132KV KUBWA TS_33KV DAWAKI FDR_PL_PL"],
+      allocationFeeders: ["132KV KUBWA TS_33KV DAWAKI FDR_PL_PL"],
+      countedByFeeder: { "132KV KUBWA TS_33KV DAWAKI FDR_PL_PL": 41 },
+      weeklyCompleted: { fileName: "week50.xlsx", uploadedAt: 1, feeders: [
+        { name: "132KV CENTRAL AREA TS_33KV FDR 8_M2_7A", capturesTillDate: 4578 },
+      ] },
+    });
+    const card = lo.renderFeederCard(
+      { feeders: fs, markers: [], exportMode: false },
+      { feederSet: "total", showAll: { feeders: true } });
+    expect(card).toContain("4,578");
+    expect(card).toContain("consumer points till date"); // Captures column
+    expect(card).not.toContain("Completed — 4,578 consumer points till date (weekly report)");
+    expect(card).toContain('width:100%');
+    expect(card).toContain("of counted enumerator target (41 counted)"); // Dawaki ongoing
+    expect(card).toContain("Feeder Correction");
+  });
+
+  it("weekly feeder matches existing row only on exact normalised name", () => {
+    const fs = lo.feederSets({
+      statusMap: {}, lookupNames: [], target: 30, assigned: {},
+      worked: {
+        "132KV GWAGWALADA TS_33KV FDR L36_PL_PL":
+          { names: ["Ada A"], captures: 10, cust: 8, custSubmissions: 8, dss: 0, ht: 0, lt: 2, issues: 0 },
+      },
+      selectedFeeders: null,
+      allocationFeeders: ["132KV GWAGWALADA TS_33KV FDR L36_PL_PL"],
+      weeklyCompleted: { fileName: "w.xlsx", uploadedAt: 1, feeders: [
+        // similar but distinct feeder: own row, never merged
+        { name: "132KV GWAGWALADA TS_33KV FDR L36_L2_FD1", capturesTillDate: 100 },
+        // exact normalised match (extra space): same row as allocation
+        { name: "132KV GWAGWALADA TS_ 33KV FDR L36_PL_PL", capturesTillDate: 200 },
+      ] },
+    });
+    expect(fs.entries).toHaveLength(2);
+    const main = fs.entries.find((e: any) => e.feeder.endsWith("FDR L36_PL_PL"));
+    expect(main.capturesTillDate).toBe(200);
+    expect(main.captures).toBe(10);
+    const fd1 = fs.entries.find((e: any) => e.feeder.endsWith("FD1"));
+    expect(fd1.capturesTillDate).toBe(100);
+    expect(fd1.captures).toBe(0);
   });
 });
