@@ -1,0 +1,449 @@
+import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import vm from "node:vm";
+
+const htmlPath = join(__dirname, "../../public/legacy/index.html");
+const html = readFileSync(htmlPath, "utf8");
+const modulePath = join(__dirname, "../../public/legacy/live-ops.js");
+const moduleSrc = readFileSync(modulePath, "utf8");
+const rules = JSON.parse(
+  readFileSync(join(__dirname, "../../firebase/database.rules.json"), "utf8"),
+);
+
+/** Load public/legacy/live-ops.js the way the page does (window.EihLiveOps). */
+function loadModule(): any {
+  const sandbox: any = { console, module: { exports: {} } };
+  vm.createContext(sandbox);
+  vm.runInContext(moduleSrc, sandbox);
+  return sandbox.module.exports;
+}
+const lo = loadModule();
+
+/* Fixture report: target 30/day.
+   AEDC Ada 45 (met), Bola 20 (below), Chidi absent 0,
+        Damilola 5 on special duty (custom status)
+   BSS  Efe 60 (met), Funmi 10 (below), Grace sick 0, Hassan 30 (met)
+   NYSC Ibrahim 40 (met), Joy 15 (below)                        */
+function fixtureReport(): any {
+  const row = (username: string, fullname: string, o: any = {}) => ({
+    username, fullname,
+    dss: 0, ht: 0, cust: 0, custDirect: 0, custIndirect: 0,
+    notConn: 0, notConnApproved: 0, notConnTotal: 0,
+    lt: 0, issues: 0, total: 0, status: "present",
+    excuseRemark: "", excuseApproval: "pending", zeroRemark: "",
+    savedFeeder: "", ...o,
+  });
+  return {
+    dateKey: "2026-12-17", endDateKey: "2026-12-17",
+    formattedDate: "Thursday 17th December 2026", dateRange: "(2026-12-17)",
+    aedc: { results: [
+      row("ada", "Ada A", { dss: 2, ht: 3, cust: 30, custDirect: 18, custIndirect: 10,
+        notConn: 3, notConnApproved: 2, notConnTotal: 5, lt: 8, issues: 2, total: 45,
+        savedFeeder: "132KV APO TS_33KV FDR H5_R6_2B" }),
+      row("bola", "Bola B", { cust: 12, custDirect: 12, custIndirect: 0, lt: 8, total: 20,
+        savedFeeder: "132KV APO TS_33KV FDR H5_R6_2B" }),
+      row("chidi", "Chidi C", { status: "absent" }),
+      row("damilola", "Damilola D", { cust: 5, total: 5 }),
+    ], totals: {} },
+    bss: { results: [
+      row("efe", "Efe E", { dss: 4, ht: 6, cust: 40, custDirect: 25, custIndirect: 15, lt: 9, issues: 1, total: 60,
+        savedFeeder: "132KV KUBWA TS_33KV DAWAKI FDR_PL_PL" }),
+      row("funmi", "Funmi F", { cust: 6, lt: 4, total: 10, savedFeeder: "132KV KUBWA TS_33KV DAWAKI FDR_PL_PL" }),
+      row("grace", "Grace G", { status: "sick" }),
+      row("hassan", "Hassan H", { cust: 20, custDirect: 20, lt: 10, total: 30,
+        savedFeeder: "132KV CENTRAL AREA TS_33KV FDR 5_PL_PL" }),
+    ], totals: {} },
+    nysc: { results: [
+      row("ibrahim", "Ibrahim I", { cust: 30, lt: 10, total: 40, savedFeeder: "FDR NYSC 1" }),
+      row("joy", "Joy J", { cust: 10, lt: 5, total: 15, savedFeeder: "FDR NYSC 1" }),
+    ], totals: {} },
+  };
+}
+const feederOf = (r: any) => ({
+  assigned: r.savedFeeder || "",
+  worked: r.total > 0 && r.status === "present" ? (r.savedFeeder || "") : "",
+});
+const ovOf = (u: string) => (u === "damilola" ? { customStatus: "On RPU task" } : {});
+const staffIdOf = (u: string) => (u === "ada" ? "602668bss" : "");
+
+describe("Live Operations Room — NYSC activation (pure helpers)", () => {
+  it("NYSC is excluded from active rows by default and kept as historical", () => {
+    const { active, nysc } = lo.collectRows(fixtureReport(), {
+      nyscEnabled: false, feederOf, ovOf, staffIdOf,
+    });
+    expect(active).toHaveLength(8);
+    expect(active.some((r: any) => r.group === "nysc")).toBe(false);
+    expect(nysc).toHaveLength(2);
+    expect(nysc.map((r: any) => r.username).sort()).toEqual(["ibrahim", "joy"]);
+    // records preserved intact
+    expect(nysc.find((r: any) => r.username === "ibrahim").total).toBe(40);
+  });
+
+  it("enabling NYSC restores the group to active rows", () => {
+    const { active, nysc } = lo.collectRows(fixtureReport(), {
+      nyscEnabled: true, feederOf, ovOf, staffIdOf,
+    });
+    expect(active).toHaveLength(10);
+    expect(nysc).toHaveLength(0);
+  });
+
+  it("KPI/target figures exclude NYSC while OFF; AEDC/BSS unchanged either way", () => {
+    const off = lo.collectRows(fixtureReport(), { nyscEnabled: false, feederOf, ovOf, staffIdOf });
+    const on = lo.collectRows(fixtureReport(), { nyscEnabled: true, feederOf, ovOf, staffIdOf });
+    const kOff = lo.kpiTotals(off.active, 30);
+    const kOn = lo.kpiTotals(on.active, 30);
+    // captures: AEDC 70 + BSS 100 = 170; +NYSC 55 = 225
+    expect(kOff.captures).toBe(170);
+    expect(kOn.captures).toBe(225);
+    expect(kOff.staff).toBe(8);
+    expect(kOn.staff).toBe(10);
+    // working = present, not special duty: Ada,Bola,Efe,Funmi,Hassan = 5 (Damilola excluded)
+    expect(kOff.working).toBe(5);
+    expect(kOff.met).toBe(3); // Ada, Efe, Hassan
+    expect(kOff.below).toBe(2); // Bola, Funmi
+    expect(kOff.excluded).toBe(1);
+    expect(kOff.compliancePct).toBe(60);
+    // NYSC on: working 7, met 4 (Ibrahim), below 3 (Joy)
+    expect(kOn.working).toBe(7);
+    expect(kOn.met).toBe(4);
+    expect(kOn.below).toBe(3);
+    // AEDC/BSS group figures identical in both states
+    const gOff = lo.groupSummary(off.active, 30);
+    const gOn = lo.groupSummary(on.active, 30);
+    expect(gOff.aedc.captures).toBe(gOn.aedc.captures);
+    expect(gOff.bss.captures).toBe(gOn.bss.captures);
+    expect(gOff.nysc).toBeNull();
+    expect(gOn.nysc.captures).toBe(55);
+    // customers / not-connected reconcile with row sums
+    expect(kOff.customers).toBe(30 + 12 + 5 + 40 + 6 + 20);
+    expect(kOff.notConnTotal).toBe(5);
+    expect(kOff.notConnApproved).toBe(2);
+    expect(kOff.notConnPending).toBe(3);
+    expect(kOff.dss).toBe(6);
+    expect(kOff.ht).toBe(9);
+    expect(kOff.lt).toBe(8 + 8 + 9 + 4 + 10);
+    expect(kOff.issues).toBe(3);
+  });
+
+  it("leaderboard ranks active staff only, achievement vs target", () => {
+    const { active } = lo.collectRows(fixtureReport(), { nyscEnabled: false, feederOf, ovOf, staffIdOf });
+    const board = lo.leaderboard(active, 30);
+    expect(board[0].username).toBe("efe");
+    expect(board[0].achievement).toBe(200);
+    expect(board.map((r: any) => r.username)).not.toContain("ibrahim");
+    expect(board[board.length - 1].status).not.toBe("present"); // absent/sick sink
+    const ada = board.find((r: any) => r.username === "ada");
+    expect(ada.staffId).toBe("602668bss");
+    expect(ada.key).toBe("met");
+    expect(board.find((r: any) => r.username === "damilola").key).toBe("off");
+  });
+
+  it("feeder display names drop up to 33KV, full name kept for export/hover", () => {
+    expect(lo.shortFeeder("132KV CENTRAL AREA TS_33KV FDR 5_PL_PL")).toBe("FDR 5_PL_PL");
+    expect(lo.shortFeeder("132KV APO TS_33KV FDR H5_R6_2B")).toBe("FDR H5_R6_2B");
+    expect(lo.shortFeeder("132KV APO TS_33KV FDR H5_R6_2B", true)).toBe("132KV APO TS_33KV FDR H5_R6_2B");
+    expect(lo.shortFeeder("FDR NYSC 1")).toBe("FDR NYSC 1");
+  });
+});
+
+describe("Live Operations Room — feeder monitoring sets", () => {
+  const input = {
+    statusMap: { "FDR A": "Ongoing", "FDR B": "Completed", "FDR E": "Pending" },
+    lookupNames: ["FDR F"],
+    assigned: { "FDR A": ["Ada A", "Bola B"], "FDR B": ["Efe E"], "FDR C": ["Hassan H"], "FDR D": ["Joy J"] },
+    worked: {
+      "FDR A": { names: ["Ada A", "Bola B"], captures: 65, cust: 42, dss: 2, ht: 3, lt: 16, issues: 2 },
+      "FDR B": { names: ["Efe E"], captures: 60, cust: 40, dss: 4, ht: 6, lt: 9, issues: 1 },
+      "FDR C": { names: ["Hassan H"], captures: 30, cust: 20, dss: 0, ht: 0, lt: 10, issues: 0 },
+    },
+    target: 30,
+  };
+  it("total / assigned / submissions / pending from existing data", () => {
+    const fs = lo.feederSets(input);
+    expect(fs.counts).toEqual({ total: 6, assigned: 4, submissions: 3, pending: 1 });
+    expect(fs.pending[0].feeder).toBe("FDR D");
+    expect(fs.submissions.map((e: any) => e.feeder)).toEqual(["FDR A", "FDR B", "FDR C"]);
+    expect(fs.progressPct).toBe(75); // 3 of 4 assigned have submissions
+    const a = fs.total.find((e: any) => e.feeder === "FDR A");
+    expect(a.status).toBe("Ongoing");
+    expect(a.enumerators).toEqual(["Ada A", "Bola B"]);
+    expect(a.progressPct).toBe(100); // 65 captures vs 2*30 target, capped
+    expect(fs.submissionsBasis).toBe("customer-enumeration captures");
+  });
+  it("falls back to any captures when no customer data exists", () => {
+    const fs = lo.feederSets({ ...input, worked: {
+      "FDR A": { names: ["Ada A"], captures: 5, cust: 0, dss: 5, ht: 0, lt: 0, issues: 0 },
+    } });
+    expect(fs.counts.submissions).toBe(1);
+    expect(fs.submissionsBasis).toBe("captures");
+  });
+});
+
+describe("Live Operations Room — DT markers from the gisPoints spool", () => {
+  const payload = {
+    dts: ["512102148001", "512102148002"],
+    count: 7, savedAt: 1,
+    points: {
+      dss: [[9.1001, 7.3701, "ada", "FDR A", "2026-12-17", "1", "", 0]],
+      ht: [[9.1003, 7.3703, "ada", "FDR A", "2026-12-17", "2", "", 0]],
+      lt: [],
+      cust: [
+        [9.1002, 7.3702, "bola", "FDR A", "2026-12-17", "3", "HLDSV JHGW0", 0],
+        [9.2000, 7.4000, "efe", "FDR B", "2026-12-17", "4", "", 1],
+        [9.2002, 7.4002, "efe", "FDR B", "2026-12-17", "5", "", 1],
+        [9.3000, 7.5000, "efe", "FDR B", "2026-12-17", "6", "", -1], // no DT ID
+        [0, 0, "efe", "FDR B", "2026-12-17", "7", "", 1],              // bad coord
+      ],
+    },
+  };
+  it("aggregates per DT at the median of real capture coordinates", () => {
+    const agg = lo.aggregateDtMarkers(payload, { nameOf: (id: string) => "DT " + id.slice(-3) });
+    expect(agg.markers).toHaveLength(2);
+    const m1 = agg.markers.find((m: any) => m.dtId === "512102148001");
+    expect(m1.lat).toBeCloseTo(9.1002, 6); // median of .1001/.1003/.1002
+    expect(m1.lng).toBeCloseTo(7.3702, 6);
+    expect(m1.feeder).toBe("FDR A");
+    expect(m1.counts).toEqual({ dss: 1, ht: 1, lt: 0, cust: 1, total: 3 });
+    expect(m1.users).toEqual(["ada", "bola"]);
+    expect(m1.source).toBe("captures");
+    expect(agg.skippedNoDt).toBe(1);
+    expect(agg.skippedBadCoord).toBe(1);
+  });
+  it("lookup coordinates only fill report DTs without captures, labelled", () => {
+    const agg = lo.aggregateDtMarkers(payload, {});
+    const merged = lo.mergeLookupMarkers(agg.markers, [
+      { id: "512102148001", name: "Dup", feeder: "FDR A", lat: 9.9, lng: 7.9 },
+      { id: "512102148003", name: "Lookup DT", feeder: "FDR C", lat: 9.15, lng: 7.45 },
+      { id: "999", name: "Not in report", feeder: "FDR Z", lat: 9.16, lng: 7.46 },
+    ], ["512102148001", "512102148002", "512102148003"]);
+    expect(merged).toHaveLength(3);
+    const lk = merged.find((m: any) => m.dtId === "512102148003");
+    expect(lk.source).toBe("lookup");
+    expect(lk.lat).toBe(9.15);
+  });
+  it("CSV fallback parses the sample columns and skips bad rows", () => {
+    const parsed = lo.parseCoordCsv(
+      "dt_id,dt_name,feeder,latitude,longitude\n" +
+      "DT1,Alpha,FDR A,9.1,7.37\nDT2,Beta,FDR B,0,0\nDT3,Gamma,FDR C,9.2,7.4\n");
+    expect(parsed.markers).toHaveLength(2);
+    expect(parsed.skipped).toBe(1);
+    expect(parsed.markers[0]).toMatchObject({ dtId: "DT1", name: "Alpha", feeder: "FDR A", source: "csv" });
+    expect(lo.parseCoordCsv("a,b\n1,2").error).toContain("latitude");
+  });
+  it("marker filtering by feeder and search", () => {
+    const agg = lo.aggregateDtMarkers(payload, {});
+    expect(lo.filterMarkers(agg.markers, "FDR B", "")).toHaveLength(1);
+    expect(lo.filterMarkers(agg.markers, "", "148001")).toHaveLength(1);
+    expect(lo.filterMarkers(agg.markers, "FDR A", "148002")).toHaveLength(0);
+  });
+});
+
+describe("Live Operations Room — rendering", () => {
+  function model(nyscEnabled: boolean): any {
+    const { active, nysc } = lo.collectRows(fixtureReport(), {
+      nyscEnabled, feederOf, ovOf, staffIdOf,
+    });
+    return {
+      dateLabel: "Thursday 17th December 2026", dateRangeLabel: "(2026-12-17)",
+      dateKey: "2026-12-17", target: 30, targetDays: 1,
+      nyscEnabled, isAdmin: true, exportMode: false,
+      rows: active, nyscRows: nysc,
+      feeders: lo.feederSets({
+        statusMap: { "132KV APO TS_33KV FDR H5_R6_2B": "Ongoing" },
+        lookupNames: [], target: 30,
+        assigned: { "132KV APO TS_33KV FDR H5_R6_2B": ["Ada A", "Bola B"] },
+        worked: { "132KV APO TS_33KV FDR H5_R6_2B":
+          { names: ["Ada A", "Bola B"], captures: 65, cust: 42, dss: 2, ht: 3, lt: 16, issues: 2 } },
+      }),
+      audit: { hasSource: true, noAccess: 105, ok: 59, rangeStart: 1, rangeEnd: 10000,
+        flagged: [{ rowDate: "2026-12-17", username: "ada", fullname: "Ada A", custNo: "C1",
+          bldg: "HLDSV JHGW0", rawForm: "", reasons: ["BLANK — no call-back form number entered"], key: "k1" }] },
+      unauth: { violations: [{ username: "efe", fullname: "Efe E", group: "bss",
+        assignedFeeder: "132KV KUBWA TS_33KV DAWAKI FDR_PL_PL",
+        unauthorizedFeeder: "132KV APO TS_33KV FDR H5_R6_2B", count: 3, structures: ["S1"], key: "u1" }] },
+      markers: [], mapNote: "",
+    };
+  }
+  const state = { theme: "dark", feederSet: "submissions", showAll: {}, mapLayer: "hyb" };
+
+  it("renders KPIs, map, feeder, leaderboard, groups, compliance, registers", () => {
+    const out = lo.renderLiveOps(model(false), state);
+    expect(out).toContain("2027 Live Operations Room");
+    expect(out).toContain("ENABLE NYSC ENUMERATORS");
+    expect(out).toContain('aria-checked="false"');
+    expect(out).toContain("Total captures");
+    expect(out).toContain(">170<"); // KPI captures without NYSC
+    expect(out).toContain("Satellite / hybrid DT intelligence map");
+    expect(out).toContain("No saved DT coordinates for this report date yet");
+    expect(out).toContain("Feeder status &amp; activity");
+    expect(out).toContain("Enumerator leaderboard");
+    expect(out).toContain("Field deployment &amp; target progress");
+    expect(out).toContain("Performance &amp; compliance — integrated");
+    expect(out).toContain("Unauthorized mapping monitor");
+    expect(out).toContain("AEDC Enumerators register (4)");
+    expect(out).toContain("BSS Enumerators register (4)");
+    // NYSC only in the collapsed historical register while OFF
+    expect(out).toContain("NYSC (inactive — historical records, 2 in this report)");
+    expect(out).not.toContain("NYSC Enumerators register");
+    expect(out).toContain("Ibrahim I"); // historical register keeps the record
+    // leaderboard excludes NYSC: first leaderboard section has no Ibrahim
+    const leader = out.split("Enumerator leaderboard")[1].split("Field deployment")[0];
+    expect(leader).not.toContain("Ibrahim");
+    // feeder shortened for display, full name on hover
+    expect(out).toContain("⚡ FDR H5_R6_2B");
+    expect(out).toContain('title="132KV APO TS_33KV FDR H5_R6_2B"');
+    // audit + unauth figures from existing data
+    expect(out).toContain(">105<");
+    expect(out).toContain("Poles outside assigned feeder");
+  });
+
+  it("NYSC ON restores group card, register and KPI totals", () => {
+    const out = lo.renderLiveOps(model(true), state);
+    expect(out).toContain('aria-checked="true"');
+    expect(out).toContain(">225<");
+    expect(out).toContain("NYSC Enumerators register (2)");
+    expect(out).not.toContain("historical records");
+  });
+
+  it("registers and leaderboard show 7 first with SHOW ALL", () => {
+    const many = model(false);
+    many.rows = Array.from({ length: 12 }, (_, i) => ({
+      group: "bss", username: "u" + i, fullname: "Person " + i, staffId: "",
+      dss: 0, ht: 0, cust: i, custDirect: null, custIndirect: null,
+      notConnTotal: 0, notConnApproved: 0, notConnPending: 0,
+      lt: 0, issues: 0, total: 12 - i, status: "present",
+      feederAssigned: "", feederWorked: "", feeder: "",
+      customStatus: "", customRemark: "", zeroRemark: "", excuseRemark: "", excuseApproval: "",
+    }));
+    const out = lo.renderLiveOps(many, state);
+    expect(out).toContain("SHOW ALL (12)");
+    const open = lo.renderLiveOps(many, { ...state, showAll: { leader: true, "reg-bss": true } });
+    expect(open).toContain("SHOW LESS");
+    expect(open).toContain("Person 11");
+  });
+
+  it("light theme and export mode render without admin controls", () => {
+    const m = model(false);
+    m.exportMode = true; m.isAdmin = false;
+    const out = lo.renderLiveOps(m, { ...state, theme: "light" });
+    expect(out).toContain('data-lo-theme="light"');
+    expect(out).toContain("NYSC enumerators: OFF (inactive)");
+    expect(out).not.toContain("loToggleNysc()");
+    // exports keep full feeder names
+    expect(out).toContain("⚡ 132KV APO TS_33KV FDR H5_R6_2B");
+  });
+
+  it("no sample figures are hardcoded in live-ops.js", () => {
+    // Sample 01 hardcoded KPIs must never ship as operational values
+    expect(moduleSrc).not.toContain("602");
+    expect(moduleSrc).not.toContain("Gbenga Fawe");
+    expect(moduleSrc).not.toContain("17 DEC 2026");
+  });
+});
+
+describe("Live Operations Room — page wiring (index.html)", () => {
+  it("loads Leaflet CDN + live-ops.js, adds switcher pills and root", () => {
+    expect(html).toContain("https://unpkg.com/leaflet@1.9.4/dist/leaflet.css");
+    expect(html).toContain("https://unpkg.com/leaflet@1.9.4/dist/leaflet.js");
+    expect(html).toContain('<script src="live-ops.js"></script>');
+    expect(html).toContain('id="liveOpsToggleBtn"');
+    expect(html).toContain('id="classicToggleBtn"');
+    expect(html).toContain('id="ccToggleBtn"');
+    expect(html).toContain('id="clockInToggleBtn"');
+    expect(html).toContain('<div id="liveOpsRoot"></div>');
+    // existing views preserved
+    expect(html).toContain('<div id="ccRoot"></div>');
+    expect(html).toContain('<div id="clockInRoot"></div>');
+    expect(html).toContain('id="legacyModeContent"');
+  });
+
+  it("Command Centre respects the NYSC setting; export carries it", () => {
+    expect(html).toContain("function ccNyscOn()");
+    expect(html).toContain("ccActiveGroups().forEach");
+    expect(html).toContain("nyscEnabled: ccNyscOn()");
+    expect(html).toContain("settings/nyscEnabled");
+  });
+
+  it("daily HTML export contains both dashboards with a switcher", () => {
+    expect(html).toContain("lo-export-switch");
+    expect(html).toContain("Live Operations Room</button>");
+    expect(html).toContain("Command Centre</button>");
+    expect(html).toContain("liveOpsExportScript");
+    expect(html).toContain("ccExportScript(clone)");
+    // Clock-In register stripped from the shared export
+    expect(html).toContain("ciRootClone");
+  });
+
+  it("ccRows excludes NYSC while OFF and restores it while ON (real page code)", () => {
+    const extractFn = (name: string): string => {
+      const start = html.indexOf(`function ${name}(`);
+      if (start < 0) throw new Error(name + " not found");
+      const open = html.indexOf("{", start);
+      let depth = 0;
+      for (let i = open; i < html.length; i++) {
+        if (html[i] === "{") depth++;
+        else if (html[i] === "}") { depth--; if (depth === 0) return html.slice(start, i + 1); }
+      }
+      throw new Error("unbalanced " + name);
+    };
+    const mk = (enabled: boolean) => {
+      const sb: any = {
+        console, ccG: "ALL",
+        CC_GR: ["aedc", "bss", "nysc"], CC_GN: { aedc: "AEDC", bss: "BSS", nysc: "NYSC" },
+        eihNyscEnabled: enabled,
+        reportResults: fixtureReport(),
+        ccFeeder: (r: any) => r.savedFeeder || "",
+      };
+      vm.createContext(sb);
+      for (const n of ["ccNyscOn", "ccActiveGroups", "ccRows"]) vm.runInContext(extractFn(n), sb);
+      return sb.ccRows();
+    };
+    const off = mk(false);
+    expect(off).toHaveLength(8);
+    expect(off.some((r: any) => r.g === "nysc")).toBe(false);
+    expect(off.reduce((a: number, r: any) => a + r.total, 0)).toBe(170);
+    const on = mk(true);
+    expect(on).toHaveLength(10);
+    expect(on.reduce((a: number, r: any) => a + r.total, 0)).toBe(225);
+  });
+
+  it("rules file already covers settings/nyscEnabled (no rules change)", () => {
+    expect(rules.rules.settings[".read"]).toBe(true);
+    expect(rules.rules.settings[".write"]).toContain("DYF3J9cWSQgSeGQu925tcef8mdU2");
+    expect(Object.keys(rules.rules).filter((k) => !k.startsWith("."))).toHaveLength(26);
+  });
+
+  it("v20.1: hero blends with Live Ops dark and light themes", () => {
+    // hero CSS lives in LO_CSS (live-ops.js) so the export carries it
+    expect(moduleSrc).toContain("#dashboardCapture.lo-on .gis-hero{");
+    expect(moduleSrc).toContain("linear-gradient(180deg,#102338 0%,#0e2237 55%,#081522 100%)");
+    expect(moduleSrc).toContain('#dashboardCapture.lo-on[data-lo-theme="light"] .gis-hero{');
+    expect(moduleSrc).toContain("linear-gradient(180deg,#ffffff 0%,#f4f8fc 55%,#eef3f9 100%)");
+    // capture background matches the room background in both themes
+    expect(moduleSrc).toContain("#dashboardCapture.lo-on{background:#081522");
+    expect(moduleSrc).toContain('#dashboardCapture.lo-on[data-lo-theme="light"]{background:#eef3f9}');
+    // pills / date bar / weekly button themed, readable in both
+    expect(moduleSrc).toContain("#dashboardCapture.lo-on .hero-pill{");
+    expect(moduleSrc).toContain('#dashboardCapture.lo-on[data-lo-theme="light"] .hero-pill{');
+    expect(moduleSrc).toContain("#dashboardCapture.lo-on .hero-datebar button.hero-select{");
+    // theme attribute synced onto #dashboardCapture
+    expect(moduleSrc).toContain("function loSyncHeroTheme()");
+    expect(moduleSrc).toContain("cap.setAttribute('data-lo-theme'");
+    expect(moduleSrc).toContain("global.liveOpsCurrentTheme");
+    // scoped to .lo-on only: CC / Classic / Clock-In heroes untouched
+    expect(moduleSrc).not.toContain("#dashboardCapture.cc-on .gis-hero");
+    expect(html).toContain('#dashboardCapture.cc-on[data-cc-theme="christmas"] .gis-hero{');
+  });
+
+  it("v20.1: export bakes theme + NYSC state and opens blended", () => {
+    expect(html).toContain("liveOpsCurrentTheme()");
+    expect(html).toContain("clone.setAttribute('data-lo-theme', loExportTheme)");
+    expect(html).toContain("lo-export-light");
+    expect(html).toContain("LO_EXPORT.theme==='light'");
+    // NYSC state still travels in both payloads (v20 behaviour kept)
+    expect(html).toContain("nyscEnabled: ccNyscOn()");
+    expect(moduleSrc).toContain("loNyscEnabled = !!global.LO_EXPORT.nyscEnabled");
+    expect(moduleSrc).toContain("model.theme = loState.theme");
+  });
+});

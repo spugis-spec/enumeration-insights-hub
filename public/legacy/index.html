@@ -37,6 +37,14 @@
          no longer a React section above the iframe. Loaded before the
          main inline script, like clock-in.js. -->
     <script src="giscloud.js"></script>
+    <!-- Live Operations Room (v20, 2027 upgrade): second operational
+         dashboard inside this page, next to Command Centre / Classic /
+         Clock-In. Leaflet via CDN like the other libraries above —
+         no new npm dependency. Tiles need internet; every figure
+         works without it. -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="live-ops.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
     <style>
         :root {
@@ -1218,8 +1226,10 @@
                           <span id="accessBadgeHero" class="hero-pill hero-pill-static">&#128065;&#65039; Public View</span>
                           <button type="button" onclick="refreshDashboard()" class="hero-pill">&#128260; Refresh</button>
                           <button type="button" id="controlsPanelToggleBtn" onclick="toggleControlsPanel()" class="hero-pill">&#9776; Menu · Filters, Options &amp; Tools</button>
-                          <button type="button" id="ccToggleBtn" onclick="ccApplyMode(!document.getElementById('dashboardCapture').classList.contains('cc-on'))" class="hero-pill no-print" title="Switch between the Command Center look and the classic dashboard">🕰️ Classic view</button>
-                          <button type="button" id="clockInToggleBtn" onclick="clockInApplyMode(!clockInIsOn())" class="hero-pill no-print" title="Open the in-house clock-in register">🕐 Clock-In</button>
+                          <button type="button" id="liveOpsToggleBtn" onclick="liveOpsApplyMode(true)" class="hero-pill no-print" title="2027 Live Operations Room — KPIs, satellite DT map, feeder monitoring, leaderboard">📡 Live Ops</button>
+                          <button type="button" id="ccToggleBtn" onclick="ccApplyMode(true)" class="hero-pill no-print" title="Existing GIS Command Centre">🛰️ Command Centre</button>
+                          <button type="button" id="classicToggleBtn" onclick="loClassicMode()" class="hero-pill no-print" title="Classic dashboard tables (complete record, all groups)">🕰️ Classic</button>
+                          <button type="button" id="clockInToggleBtn" onclick="clockInApplyMode(true)" class="hero-pill no-print" title="Open the in-house clock-in register">🕐 Clock-In</button>
                           <select id="ccThemeSel" class="hero-pill no-print" onchange="ccSetTheme(this.value)" title="Change the Command Center colour theme (the export keeps what you pick)" style="background:rgba(255,255,255,.16);color:#fff;border:1px solid rgba(255,255,255,.35);cursor:pointer"><option value="christmas" style="color:#111">🎄 Christmas</option><option value="christmas-light" style="color:#111">❄️ Christmas Light</option><option value="dark" style="color:#111">🌙 Dark</option><option value="light" style="color:#111">☀️ Light</option><option value="ocean" style="color:#111">🌊 Ocean</option><option value="sunset" style="color:#111">🌅 Sunset</option></select>
                           <button type="button" id="heroWhatsAppBtn" onclick="shareHTMLToWhatsApp()" class="hero-pill hero-pill-wa" title="Export this dashboard as HTML and send it straight to WhatsApp">
                             <svg viewBox="0 0 32 32" width="17" height="17" aria-hidden="true" focusable="false"><path fill="#25D366" d="M16 0C7.2 0 0 7.2 0 16c0 2.8.7 5.5 2.1 7.9L0 32l8.3-2.2c2.3 1.3 5 1.9 7.7 1.9 8.8 0 16-7.2 16-16S24.8 0 16 0z"/><path fill="#fff" d="M24.3 20.2c-.4 1-2 1.9-2.8 2-.7.1-1.6.1-2.6-.2-3.9-1.2-6.4-5-6.6-5.3-.2-.3-1.6-2.1-1.6-4s1-2.8 1.4-3.2c.3-.3.8-.4 1-.4h.7c.2 0 .5 0 .8.6.3.7 1 2.5 1.1 2.7.1.2.1.4 0 .7-.1.2-.2.4-.4.6l-.4.5c-.2.2-.3.4-.2.7.2.4.8 1.5 1.8 2.4 1.2 1.2 2.3 1.6 2.6 1.7.3.1.5.1.7-.1.2-.2.8-.9 1-1.2.2-.3.4-.3.7-.2.3.1 2 1 2.4 1.2.3.2.5.2.6.4.1.2.1.9-.2 1.9z"/></svg>
@@ -1262,6 +1272,8 @@
                     <div id="ccRoot"></div>
                     <!-- Clock-In view (v18): rendered by public/legacy/clock-in.js; hidden unless the Clock-In view is on -->
                     <div id="clockInRoot"></div>
+                    <!-- Live Operations Room view (v20): rendered by public/legacy/live-ops.js; hidden unless the Live Ops view is on -->
+                    <div id="liveOpsRoot"></div>
                     <!-- ===== LEGACY MODE CONTENT ===== -->
                     <div id="legacyModeContent">
                         <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px;">
@@ -2375,6 +2387,10 @@
         /* Leaving the Clock-In view behind on sign-out, so the next
            sign-in starts from its own default (v18.2). */
         try { if (typeof clockInApplyMode === 'function') clockInApplyMode(false, { silent: true }); } catch (e) {}
+        /* v20: signed-out/public default landing is the Live
+           Operations Room (supervisors still land on Clock-In
+           when they sign in). */
+        try { if (typeof liveOpsApplyMode === 'function') liveOpsApplyMode(true); } catch (e) {}
         /* v18.4: hide the GISCloud block on sign-out too. */
         try { if (typeof giscloudApplyMode === 'function') giscloudApplyMode(false); } catch (e) {}
         try { if (typeof updateMenuVisibility === 'function') updateMenuVisibility(); } catch (e) {}
@@ -5698,6 +5714,12 @@
                       || (reportResults.nysc.results||[]).length;
         if (!hasData) { showStatus('No dashboard data to export. Load a dashboard first.', 'error'); return null; }
 
+        // ── 0. Render both dashboards fresh (v20) ──────────────────────────
+        // The exported HTML carries the Command Centre AND the Live
+        // Operations Room with a switcher, whichever view is on screen.
+        try { if (typeof ccRenderAll === 'function') ccRenderAll(); } catch (e) { console.error(e); }
+        try { if (typeof loRender === 'function') loRender(true); } catch (e) { console.error(e); }
+
         // ── 1. Clone the dashboardCapture div ──────────────────────────────
         const source = document.getElementById('dashboardCapture');
         if (!source) { showStatus('Dashboard capture area not found.', 'error'); return null; }
@@ -5711,6 +5733,14 @@
         });
         // Also remove any canvas elements that slipped through (except the Christmas fireworks canvases, which the export keeps)
         clone.querySelectorAll('canvas:not(#ccXmasFw):not(#ccNetFw)').forEach(c => c.closest('[style*="background: white"]')?.remove() || c.remove());
+
+        // Clock-In register never goes in the shared export; live map
+        // panes are rebuilt by the export's map init from embedded data.
+        const ciRootClone = clone.querySelector('#clockInRoot');
+        if (ciRootClone) ciRootClone.remove();
+        clone.querySelectorAll('.leaflet-pane, .leaflet-control-container').forEach(el => el.remove());
+        const loMapClone = clone.querySelector('#loMap');
+        if (loMapClone) { loMapClone.removeAttribute('style'); loMapClone.className = 'lo-map'; loMapClone.innerHTML = ''; }
 
         // ── 3. Strip all admin-only / interactive controls ─────────────────
         // Remove elements with class admin-only, no-print, status-select dropdowns,
@@ -5772,7 +5802,12 @@
         // Remove any remaining buttons inside the cloned content — except the
         // collapse/expand toggles, which stay clickable in the shared HTML so
         // the reader can open those sections while they start minimized.
+        clone.querySelectorAll('#liveOpsRoot button, #liveOpsRoot input, #liveOpsRoot select').forEach(el => {
+            el.removeAttribute('onclick'); el.removeAttribute('onchange'); el.removeAttribute('oninput');
+            el.classList.remove('no-print', 'admin-only');
+        });
         clone.querySelectorAll('button').forEach(b => {
+            if (b.closest('#liveOpsRoot')) return;
             if (b.hasAttribute('data-export-toggle')) {
                 b.removeAttribute('onclick');
                 b.classList.remove('no-print', 'admin-only');
@@ -5818,7 +5853,7 @@
         let liveCSS = '';
         try {
             liveCSS = Array.from(document.head.querySelectorAll('style'))
-                .filter(st => st.id !== 'ccStyle' && st.type !== 'text/tailwindcss' && (st.textContent || '').trim())
+                .filter(st => st.id !== 'ccStyle' && st.id !== 'liveOpsStyle' && st.type !== 'text/tailwindcss' && (st.textContent || '').trim())
                 .map(st => st.textContent.replace(/<\/style/gi, '<\\/style')).join('\n');
         } catch (e) { liveCSS = ''; }
         const ccExp = clone.classList.contains('cc-on');
@@ -5839,6 +5874,19 @@
             body.cc-export #dashboardCapture #ccBg .hl { fill:#f59e0b !important; fill-opacity:.18 !important; stroke:#d97706 !important; stroke-opacity:.45 !important; }
             body.cc-export #dashboardCapture #ccBg text { fill:#4338ca !important; fill-opacity:.55 !important; }
             body.cc-export #ccRoot .card { background: var(--p) !important; backdrop-filter: none !important; }
+            /* v20: both dashboards in one export, switcher on top.
+               Live Operations Room is the opening view. */
+            body.lo-export { background:#081522; }
+            /* v20.1: a light-theme export opens light — hero blended
+               to the light room, page behind it light too. */
+            body.lo-export-light { background:#eef3f9; }
+            .lo-export-switch { display:flex; gap:7px; flex-wrap:wrap; margin:0 0 12px; }
+            .lo-export-switch button { border:1px solid #2a4862; background:#102940; color:#cfe0f0; border-radius:9px; padding:9px 13px; cursor:pointer; font-weight:700; font-size:13px; }
+            .lo-export-switch button.on { background:#0ea5a0; color:#041b25; border-color:#0ea5a0; }
+            body:not(.lo-export) .lo-export-switch button { border-color:#cbd5e1; background:#f1f5f9; color:#334155; }
+            body:not(.lo-export) .lo-export-switch button.on { background:#0ea5a0; color:#041b25; border-color:#0ea5a0; }
+            body.lo-export-light .lo-export-switch button { border-color:#cbd5e1; background:#ffffff; color:#334155; }
+            body.lo-export-light .lo-export-switch button.on { background:#0b7c78; color:#ffffff; border-color:#0b7c78; }
             @media(max-width:768px){ body{ padding:10px; } }
         `;
         const fallbackCSS = `
@@ -5883,6 +5931,26 @@
             @media(max-width:768px){ body{ padding:10px; } table{ font-size:10px; } }
         `;
 
+        // v20: the export contains BOTH dashboards. The Command Centre
+        // script keys off the cc-on class, so set it just for that call,
+        // then leave the clone in Live Operations Room state (the
+        // opening view, with a switcher to Command Centre / Classic).
+        clone.classList.remove('ci-on');
+        clone.classList.add('cc-on');
+        const ccScriptHtml = (typeof ccExportScript === 'function') ? ccExportScript(clone) : '';
+        clone.classList.remove('cc-on');
+        clone.classList.add('lo-on');
+        /* v20.1: bake the active Live Ops theme into the clone so
+           the exported hero opens blended with the room below it
+           (dark navy or light) — no purple/pink flash. The NYSC
+           on/off state travels in the LO_EXPORT payload + CC
+           payload, as in v20. */
+        const loExportTheme = (typeof liveOpsCurrentTheme === 'function')
+            ? liveOpsCurrentTheme() : 'dark';
+        clone.setAttribute('data-lo-theme', loExportTheme);
+        const loScriptHtml = (typeof liveOpsExportScript === 'function') ? liveOpsExportScript() : '';
+        const loCss = (typeof liveOpsExportCss === 'function') ? liveOpsExportCss() : '';
+
         const htmlContent = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -5890,13 +5958,34 @@
   <meta name="viewport" content="width=1280, initial-scale=0.25, minimum-scale=0.1, maximum-scale=5.0, user-scalable=yes">
   <title>${escapeHtml(pageTitle)}</title>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"><\/script>
   <style>${liveCSS || fallbackCSS}</style>
-  <style>${exportCSS}${typeof CC_CSS==='string'?CC_CSS:''}</style>
+  <style>${exportCSS}${typeof CC_CSS==='string'?CC_CSS:''}${loCss}</style>
 </head>
-<body${ccExp?' class="cc-export"':''}>
+<body class="lo-export${loExportTheme === 'light' ? ' lo-export-light' : ''}">
   <div style="max-width:1240px;margin:0 auto;">
+    <div class="lo-export-switch" role="navigation" aria-label="Dashboard views">
+      <button type="button" data-view="liveops" class="on" onclick="loExportSwitch('liveops')">📡 Live Operations Room</button>
+      <button type="button" data-view="cc" onclick="loExportSwitch('cc')">🛰️ Command Centre</button>
+      <button type="button" data-view="classic" onclick="loExportSwitch('classic')">🕰️ Classic</button>
+    </div>
     ${clone.outerHTML}
-    ${typeof ccExportScript==='function'?ccExportScript(clone):''}
+    ${loScriptHtml}
+    ${ccScriptHtml}
+    <script>
+    function loExportSwitch(view){
+      var cap=document.getElementById('dashboardCapture');
+      document.querySelectorAll('.lo-export-switch button').forEach(function(b){ b.classList.toggle('on', b.getAttribute('data-view')===view); });
+      if(view==='cc'){ document.body.className='cc-export'; if(typeof ccApplyMode==='function') ccApplyMode(true); }
+      else if(view==='classic'){ document.body.className=''; if(typeof ccApplyMode==='function') ccApplyMode(false); if(typeof loExportClassic==='function') loExportClassic(); if(cap){ cap.classList.remove('lo-on'); cap.classList.remove('cc-on'); } }
+      else { document.body.className='lo-export'+(window.LO_EXPORT&&LO_EXPORT.theme==='light'?' lo-export-light':''); if(typeof ccApplyMode==='function') ccApplyMode(false); if(cap){ cap.classList.add('lo-on'); cap.setAttribute('data-lo-theme',(window.LO_EXPORT&&LO_EXPORT.theme==='light')?'light':'dark'); } }
+    }
+    /* Open on the Live Operations Room: ccInit turns the Command
+       Centre on while parsing; settle into Live Ops immediately,
+       hero blended to the exported theme. */
+    (function(){ var cap=document.getElementById('dashboardCapture'); if(cap){ cap.classList.remove('cc-on'); cap.classList.remove('ci-on'); cap.classList.add('lo-on'); cap.setAttribute('data-lo-theme',(window.LO_EXPORT&&LO_EXPORT.theme==='light')?'light':'dark'); } })();
+    <\/script>
     <div style="margin-top:24px;padding-top:14px;border-top:2px dashed #d1d5db;text-align:center;">
       <div style="font-size:11px;color:#9ca3af;">
         📊 GIS Enumeration &amp; Asset Mapping Performance Dashboard &nbsp;·&nbsp; Exported ${new Date().toLocaleString()}
@@ -11200,6 +11289,19 @@ function ccRefresh() { try { if (typeof renderFeederSummary === 'function') rend
 let ccG = 'ALL', ccST = '', ccQv = '';
 const CC_GR = ['aedc', 'bss', 'nysc'], CC_GN = { aedc: 'AEDC', bss: 'BSS', nysc: 'NYSC' };
 const ccE = v => escapeHtml(String(v == null ? '' : v));
+/* NYSC activation (v20): while ENABLE NYSC ENUMERATORS is OFF
+   (the default — the previous batch left), NYSC is excluded
+   from Command Centre operational figures exactly as in the
+   Live Operations Room. Classic view remains the complete
+   record. The setting lives at RTDB settings/nyscEnabled,
+   mirrored to localStorage by live-ops.js (window.eihNyscEnabled)
+   and carried into exports as CC_EXPORT.nyscEnabled. */
+function ccNyscOn() {
+  try { if (typeof window !== 'undefined' && window.CC_EXPORT) return !!window.CC_EXPORT.nyscEnabled; } catch (e) {}
+  try { if (typeof eihNyscEnabled === 'boolean') return eihNyscEnabled; } catch (e) {}
+  try { return localStorage.getItem('eih.nyscEnabled') === '1'; } catch (e) { return false; }
+}
+function ccActiveGroups() { return ccNyscOn() ? CC_GR : CC_GR.filter(g => g !== 'nysc'); }
 /* Display-only feeder-name shortening (v13) — same rule as shortFeederName
    in the main script (part after the LAST "33KV"). Duplicated here, not
    imported, because this whole script is embedded verbatim into exported
@@ -11314,7 +11416,7 @@ function ccFeeder(r) {
 }
 function ccRows() {
   const out = [];
-  CC_GR.forEach(g => ((reportResults[g] && reportResults[g].results) || []).forEach(r => { if (ccG === 'ALL' || CC_GN[g] === ccG) out.push(Object.assign({}, r, { g, f: r.total > 0 && r.status === 'present' ? ccFeeder(r) : '' })); }));
+  ccActiveGroups().forEach(g => ((reportResults[g] && reportResults[g].results) || []).forEach(r => { if (ccG === 'ALL' || CC_GN[g] === ccG) out.push(Object.assign({}, r, { g, f: r.total > 0 && r.status === 'present' ? ccFeeder(r) : '' })); }));
   return out;
 }
 function ccFeederEntries() {
@@ -11383,7 +11485,7 @@ function ccAttendance() {
 }
 function ccTable() {
   const el = document.getElementById('ccTbl'); if (!el) return; const T = ccTarget(), q = ccQv.toLowerCase(); let out = '', gt = [0, 0, 0, 0, 0, 0, 0], ncGtT = 0, ncGtA = 0;
-  CC_GR.filter(g => ccG === 'ALL' || CC_GN[g] === ccG).forEach(g => {
+  ccActiveGroups().filter(g => ccG === 'ALL' || CC_GN[g] === ccG).forEach(g => {
     let r = ccView().filter(x => x.g === g).map(x => Object.assign(x, { k: ccRowKey(x, T) }));
     r = r.filter(x => (!ccST || x.k === ccST) && (x.fullname + ' ' + (x.f || '')).toLowerCase().includes(q));
     if (!r.length && !(reportResults[g] && reportResults[g].results.length)) return;
@@ -11410,8 +11512,9 @@ function ccTable() {
 function ccDraw() { ccKpis(); ccLb(); ccAttendance(); ccTable(); renderFeederNetwork(ccFeederEntries(), ...ccRange()); }
 function ccRenderAll() {
   const root = document.getElementById('ccRoot'); if (!root) return;
-  if (!CC_GR.some(g => reportResults[g] && (reportResults[g].results || []).length)) { root.innerHTML = '<div class="card" style="text-align:center;padding:30px"><h2>GIS Command Center</h2><div class="al">Upload data files and generate a report (or pick a saved date) to see the Command Center.</div></div>'; return; }
-  const seg = ['ALL', 'AEDC', 'BSS', 'NYSC'].map(g => `<button class="${g === ccG ? 'on' : ''}" onclick="ccSetG('${g}')">${g === 'ALL' ? 'All' : g}</button>`).join('');
+  if (!ccActiveGroups().some(g => reportResults[g] && (reportResults[g].results || []).length)) { root.innerHTML = '<div class="card" style="text-align:center;padding:30px"><h2>GIS Command Center</h2><div class="al">Upload data files and generate a report (or pick a saved date) to see the Command Center.</div></div>'; return; }
+  if (!ccNyscOn() && ccG === 'NYSC') ccG = 'ALL';
+  const seg = (ccNyscOn() ? ['ALL', 'AEDC', 'BSS', 'NYSC'] : ['ALL', 'AEDC', 'BSS']).map(g => `<button class="${g === ccG ? 'on' : ''}" onclick="ccSetG('${g}')">${g === 'ALL' ? 'All' : g}</button>`).join('');
   root.innerHTML = `<div class="seg no-print" style="margin-bottom:12px">${seg}</div><div class="kpis" id="ccKpis"></div>
 <div class="grid">
 <div class="card cc-fill"><h2>Feeder network · tap a node to filter <span id="ccHint" class="cc-hint"></span></h2><div class="cc-net-wrap"><div id="ccNet"></div><canvas id="ccNetFw" aria-hidden="true"></canvas></div><div class="legend"><span>Node size = captures</span><span>Colours = feeders</span><span>Schematic layout, not to scale</span></div></div>
@@ -11441,7 +11544,7 @@ function ccExportScript(clone) {
     const rr = { aedc: { results: rows('aedc') }, bss: { results: rows('bss') }, nysc: { results: rows('nysc') }, dateKey: reportResults.dateKey, endDateKey: reportResults.endDateKey, formattedDate: reportResults.formattedDate, ccDt: reportResults.ccDt || null };
     const fcs = (typeof feederCompletionStatus !== 'undefined' && feederCompletionStatus) ? feederCompletionStatus : {};
     const g = id => { const x = document.getElementById(id); return x ? x.innerHTML : ''; }, c3 = document.getElementById('ccAl3c');
-    const payload = { on: true, target: ccTarget(), rr, fcs, al1: g('ccAl1'), al2: g('ccAl2'), al3: g('ccAl3'), al3show: !c3 || c3.style.display !== 'none' };
+    const payload = { on: true, target: ccTarget(), nyscEnabled: ccNyscOn(), rr, fcs, al1: g('ccAl1'), al2: g('ccAl2'), al3: g('ccAl3'), al3show: !c3 || c3.style.display !== 'none' };
     const stubs = "var reportResults=CC_EXPORT.rr,fvSessionOverrides={},feederLookup={},userFeederData={},firebaseInitialized=false;"
       + "function escapeHtml(s){return String(s==null?'':s).replace(/[&<>\"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]})}"
       + "function perfDailyTarget(){return CC_EXPORT.target}function getTopFeeder(){return ''}function showStatus(){}function updateDashboard(){}async function loadFeederLookupFromCloud(){}";

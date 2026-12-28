@@ -40,6 +40,9 @@ function makeSandbox(overrides: Record<string, unknown> = {}) {
     CC_GN: { aedc: "AEDC", bss: "BSS", nysc: "NYSC" },
     fvSessionOverrides: {},
     getTopFeeder: () => "",
+    // v20: NYSC activation defaults OFF in the app; these fixtures were
+    // written for the all-groups Command Centre, so enable it here.
+    eihNyscEnabled: true,
     ...overrides,
   };
   // escapeHtml stub (same escaping as the export stub in the page).
@@ -53,7 +56,7 @@ function makeSandbox(overrides: Record<string, unknown> = {}) {
   if (!ncConst) throw new Error("NC_PENDING_REMARK not found in index.html");
   vm.runInContext(ncConst[0], sandbox);
   // Helpers + the functions under test, taken verbatim from the page.
-  for (const name of ["ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccTable", "ccNcPending", "ccFeederStatus", "ccFeederBadge", "ccDirectIndirectLines", "ccCustFooterCell", "ccNotConnTotalOf", "ccNotConnCell", "ccNotConnFooterCell"]) {
+  for (const name of ["ccNyscOn", "ccActiveGroups", "ccRem", "ccStatusOv", "ccRowKey", "ccTarget", "ccRange", "ccFeeder", "ccRows", "ccView", "ccKpis", "ccAttendance", "ccTable", "ccNcPending", "ccFeederStatus", "ccFeederBadge", "ccDirectIndirectLines", "ccCustFooterCell", "ccNotConnTotalOf", "ccNotConnCell", "ccNotConnFooterCell"]) {
     vm.runInContext(extractFn(html, name), sandbox);
   }
   // shortFeederName is called by ccTable (and renderFeederNetwork) — take
@@ -503,7 +506,7 @@ describe("Command Center Christmas themes (v13)", () => {
     expect(ccScript).toContain("const on = ccTheme === 'christmas' || ccTheme === 'christmas-light'");
     // The export embeds the whole ccScript, so the fireworks animate in the exported HTML too.
     expect(html).toContain("document.getElementById('ccScript').textContent");
-    expect(html).toContain("<style>${exportCSS}${typeof CC_CSS==='string'?CC_CSS:''}</style>");
+    expect(html).toContain("<style>${exportCSS}${typeof CC_CSS==='string'?CC_CSS:''}${loCss}</style>");
     // The export builder strips chart canvases but keeps both fireworks canvases.
     expect(html).toContain("clone.querySelectorAll('canvas:not(#ccXmasFw):not(#ccNetFw)')");
   });
