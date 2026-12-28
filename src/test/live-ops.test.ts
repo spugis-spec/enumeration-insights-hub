@@ -159,24 +159,36 @@ describe("Live Operations Room — feeder monitoring sets", () => {
     },
     target: 30,
   };
-  it("total / assigned / submissions / pending from existing data", () => {
-    const fs = lo.feederSets(input);
-    expect(fs.counts).toEqual({ total: 6, assigned: 4, submissions: 3, pending: 1 });
-    expect(fs.pending[0].feeder).toBe("FDR D");
-    expect(fs.submissions.map((e: any) => e.feeder)).toEqual(["FDR A", "FDR B", "FDR C"]);
-    expect(fs.progressPct).toBe(75); // 3 of 4 assigned have submissions
+  it("v20.2: selected display feeders; assigned = work captured that date", () => {
+    // No selection saved: Ongoing feeders pre-selected (FDR A only)
+    const def = lo.feederSets(input);
+    expect(def.selectionIsDefault).toBe(true);
+    expect(def.selectedFeeders).toEqual(["FDR A"]);
+    expect(def.counts).toEqual({ total: 1, assigned: 1, submissions: 1, pending: 0 });
+    // Explicit selection: only chosen feeders show
+    const fs = lo.feederSets({ ...input,
+      selectedFeeders: ["FDR A", "FDR B", "FDR E"],
+      countedByFeeder: { "FDR A": 1, "FDR B": 1 } });
+    expect(fs.counts).toEqual({ total: 3, assigned: 2, submissions: 2, pending: 1 });
+    expect(fs.pending[0].feeder).toBe("FDR E"); // selected, no work that date
+    expect(fs.submissions.map((e: any) => e.feeder)).toEqual(["FDR A", "FDR B"]);
+    expect(fs.progressPct).toBe(67); // 2 of 3 selected have submissions
     const a = fs.total.find((e: any) => e.feeder === "FDR A");
-    expect(a.status).toBe("Ongoing");
+    expect(a.isTop).toBe(true); // most submissions (42 > 40)
+    expect(a.displayStatus).toBe("Ongoing");
     expect(a.enumerators).toEqual(["Ada A", "Bola B"]);
-    expect(a.progressPct).toBe(100); // 65 captures vs 2*30 target, capped
-    expect(fs.submissionsBasis).toBe("customer-enumeration captures");
+    // progress denominator uses counted enumerators (1), not all names (2)
+    expect(a.countedEnumerators).toBe(1);
+    expect(a.progressPct).toBe(100); // 65 vs 1*30, capped
+    const b = fs.total.find((e: any) => e.feeder === "FDR B");
+    expect(b.displayStatus).toBe("Completed"); // selected status shown
+    expect(fs.submissionsBasis).toBe("customer-enumeration submissions");
   });
-  it("falls back to any captures when no customer data exists", () => {
-    const fs = lo.feederSets({ ...input, worked: {
-      "FDR A": { names: ["Ada A"], captures: 5, cust: 0, dss: 5, ht: 0, lt: 0, issues: 0 },
+  it("v20.2: LT-only work is assigned but not submissions or pending", () => {
+    const fs = lo.feederSets({ ...input, selectedFeeders: ["FDR A"], worked: {
+      "FDR A": { names: ["Ada A"], captures: 5, cust: 0, custSubmissions: 0, dss: 0, ht: 0, lt: 5, issues: 0 },
     } });
-    expect(fs.counts.submissions).toBe(1);
-    expect(fs.submissionsBasis).toBe("captures");
+    expect(fs.counts).toEqual({ total: 1, assigned: 1, submissions: 0, pending: 0 });
   });
 });
 
@@ -204,7 +216,7 @@ describe("Live Operations Room — DT markers from the gisPoints spool", () => {
     expect(m1.lat).toBeCloseTo(9.1002, 6); // median of .1001/.1003/.1002
     expect(m1.lng).toBeCloseTo(7.3702, 6);
     expect(m1.feeder).toBe("FDR A");
-    expect(m1.counts).toEqual({ dss: 1, ht: 1, lt: 0, cust: 1, total: 3 });
+    expect(m1.counts).toEqual({ dss: 1, ht: 1, lt: 0, cust: 1, issues: 0, total: 3 });
     expect(m1.users).toEqual(["ada", "bola"]);
     expect(m1.source).toBe("captures");
     expect(agg.skippedNoDt).toBe(1);
@@ -275,7 +287,7 @@ describe("Live Operations Room — rendering", () => {
     expect(out).toContain("Total captures");
     expect(out).toContain(">170<"); // KPI captures without NYSC
     expect(out).toContain("Satellite / hybrid DT intelligence map");
-    expect(out).toContain("No saved DT coordinates for this report date yet");
+    expect(out).toContain("No saved DT or capture-point coordinates for this report date yet");
     expect(out).toContain("Feeder status &amp; activity");
     expect(out).toContain("Enumerator leaderboard");
     expect(out).toContain("Field deployment &amp; target progress");
@@ -365,14 +377,20 @@ describe("Live Operations Room — page wiring (index.html)", () => {
     expect(html).toContain("settings/nyscEnabled");
   });
 
-  it("daily HTML export contains both dashboards with a switcher", () => {
-    expect(html).toContain("lo-export-switch");
-    expect(html).toContain("Live Operations Room</button>");
-    expect(html).toContain("Command Centre</button>");
+  it("v20.2: export is per-view only, mobile-compact, no switcher", () => {
+    expect(html).not.toContain("lo-export-switch");
+    expect(html).toContain("activeView === 'liveops'");
+    expect(html).toContain("activeView === 'cc'");
+    expect(html).toContain("Export current view");
+    expect(html).toContain('content="width=device-width, initial-scale=1, viewport-fit=cover"');
+    expect(html).toContain("${filenameDate} ${viewLabel}.html");
     expect(html).toContain("liveOpsExportScript");
     expect(html).toContain("ccExportScript(clone)");
-    // Clock-In register stripped from the shared export
+    // other views pruned from the clone; Clock-In stripped
+    expect(html).toContain("clone.querySelector('#liveOpsRoot')");
+    expect(html).toContain("clone.querySelector('#legacyModeContent')");
     expect(html).toContain("ciRootClone");
+    expect(html).toContain("#eihOpsPanel");
   });
 
   it("ccRows excludes NYSC while OFF and restores it while ON (real page code)", () => {
@@ -396,7 +414,7 @@ describe("Live Operations Room — page wiring (index.html)", () => {
         ccFeeder: (r: any) => r.savedFeeder || "",
       };
       vm.createContext(sb);
-      for (const n of ["ccNyscOn", "ccActiveGroups", "ccRows"]) vm.runInContext(extractFn(n), sb);
+      for (const n of ["ccNyscOn", "ccActiveGroups", "ccOpsSettings", "ccSquash", "ccPerfExcluded", "ccDutyLabel", "ccRows"]) vm.runInContext(extractFn(n), sb);
       return sb.ccRows();
     };
     const off = mk(false);
@@ -445,5 +463,105 @@ describe("Live Operations Room — page wiring (index.html)", () => {
     expect(html).toContain("nyscEnabled: ccNyscOn()");
     expect(moduleSrc).toContain("loNyscEnabled = !!global.LO_EXPORT.nyscEnabled");
     expect(moduleSrc).toContain("model.theme = loState.theme");
+  });
+});
+
+describe("v20.2 — exclusions, callback zero, map layers, concentration", () => {
+  it("performance exclusions drop denominators, captures still count", () => {
+    const { active } = lo.collectRows(fixtureReport(), {
+      nyscEnabled: false, feederOf, ovOf, staffIdOf,
+      perfExclusions: ["efe"], supervisorKeys: { hassanh: true },
+    });
+    const k = lo.kpiTotals(active, 30);
+    expect(k.captures).toBe(170); // Efe 60 + Hassan 30 still in totals
+    expect(k.staff).toBe(6); // 8 - Efe - Hassan
+    expect(k.perfExcluded).toBe(2);
+    expect(k.working).toBe(3); // Ada, Bola, Funmi
+    expect(k.met).toBe(1); // Ada only
+    expect(k.below).toBe(2);
+    const efe = active.find((r: any) => r.username === "efe");
+    expect(efe.dutyLabel).toContain("Feeder Maps / Underground duty");
+    const hassan = active.find((r: any) => r.username === "hassan");
+    expect(hassan.supervisor).toBe(true);
+    expect(hassan.dutyLabel).toContain("Supervisor");
+    const g = lo.groupSummary(active, 30);
+    expect(g.bss.staff).toBe(2); // Funmi + Grace
+    expect(g.bss.groupTarget).toBe(30); // Funmi working only
+    expect(g.bss.captures).toBe(100);
+  });
+
+  it("callback zero exemption recomputes flagged/ok", () => {
+    const audit = { noAccessTotal: 105, ok: 59, rows: [
+      { rawForm: "0" }, { rawForm: "00" }, { rawForm: "123" }, { rawForm: "" },
+    ] };
+    const off = lo.adjustCallbackAudit(audit, false);
+    expect(off.flagged).toBe(4); expect(off.ok).toBe(59); expect(off.zeroExempt).toBe(0);
+    const on = lo.adjustCallbackAudit(audit, true);
+    expect(on.flagged).toBe(2); expect(on.ok).toBe(61); expect(on.zeroExempt).toBe(2);
+    expect(on.noAccessTotal).toBe(105);
+    // page wiring: scan + snapshot + settings paths
+    expect(html).toContain("function cbfExemptZero()");
+    expect(html).toContain("cbfScan(false)");
+    expect(html).toContain("settings/displayFeeders".split("/")[0]); // settings node
+    expect(moduleSrc).toContain("settings/' + key");
+    expect(moduleSrc).toContain("displayFeeders");
+    expect(moduleSrc).toContain("perfExclusions");
+    expect(moduleSrc).toContain("callbackExemptZero");
+    expect(moduleSrc).toContain("showCallbackAudit");
+    expect(html).toContain("issues:compact(uploadedData.issues");
+  });
+
+  it("map points, ongoing DT scope and lines aggregate correctly", () => {
+    const payload = {
+      dts: ["DT1", "DT2"],
+      points: {
+        dss: [], ht: [[9.101, 7.371, "ada", "FDR A", "2026-12-17", "1", "", 0]],
+        lt: [[9.102, 7.372, "ada", "FDR A", "2026-12-17", "2", "", 0]],
+        cust: [
+          [9.103, 7.373, "bola", "FDR A", "2026-12-17", "3", "B1", 0],
+          [9.104, 7.374, "bola", "FDR A", "2026-12-17", "4", "B2", -1],
+          [9.2, 7.4, "efe", "FDR B", "2026-12-17", "5", "", 1],
+        ],
+        issues: [[9.105, 7.375, "ada", "FDR A", "2026-12-17", "6", "", 0]],
+      },
+    };
+    const ex = lo.extractMapPoints(payload, { selectedFeeders: ["FDR A"] });
+    expect(ex.counts).toEqual({ cust: 2, lt: 1, ht: 1, issues: 1 });
+    expect(ex.noDt).toBe(1);
+    expect(ex.outsideSelected).toBe(1);
+    expect(ex.hasIssuesCategory).toBe(true);
+    const markers = [
+      { dtId: "DT1", feeder: "FDR A", lat: 9.1, lng: 7.37, source: "captures" },
+      { dtId: "DT2", feeder: "FDR B", lat: 9.2, lng: 7.4, source: "captures" },
+    ];
+    const scope = lo.ongoingFeederScope(
+      { selectedFeeders: ["FDR A", "FDR B"], topFeeder: "FDR B" },
+      { "FDR A": "Ongoing", "FDR B": "Completed" });
+    expect(scope).toEqual({ "FDR A": true, "FDR B": true });
+    const scoped = lo.scopeDtMarkers(markers, { "FDR A": true });
+    expect(scoped.map((m: any) => m.dtId)).toEqual(["DT1"]);
+    const lines = lo.buildMapLines(ex.points, scoped, 5000);
+    expect(lines.total).toBe(4); // ht+lt+cust DT1+issues; no-DT cust has no line
+    expect(lines.lines).toHaveLength(4);
+    expect(lines.capped).toBe(false);
+  });
+
+  it("concentration bounds frame the cluster, outliers outside", () => {
+    const coords: any[] = [];
+    for (let i = 0; i < 40; i++) coords.push([9.1 + (i % 8) * 0.001, 7.37 + (i % 5) * 0.001]);
+    coords.push([10.5, 8.9], [8.0, 6.0], [9.1, 9.5]);
+    const c = lo.concentrationBounds(coords);
+    expect(c.total).toBe(43);
+    expect(c.outside).toBe(3);
+    expect(c.trimmed).toBe(true);
+    expect(c.bounds[0][0]).toBeGreaterThan(9.0);
+    expect(c.bounds[1][0]).toBeLessThan(9.2);
+    expect(c.bounds[1][1]).toBeLessThan(7.5);
+    // small sets are never trimmed
+    const small = lo.concentrationBounds([[9.1, 7.37], [10.5, 8.9]]);
+    expect(small.outside).toBe(0);
+    expect(moduleSrc).toContain("outside the framed concentration area");
+    expect(moduleSrc).toContain("Show all points");
+    expect(moduleSrc).toContain("maxNativeZoom: 19");
   });
 });
