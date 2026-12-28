@@ -230,7 +230,10 @@ describe("legacy GISCloud block — placement in the card (v18.4)", () => {
     const route = readFileSync(join(__dirname, "../../src/routes/index.tsx"), "utf8");
     expect(route).not.toContain("GisCloudSection");
     expect(route).not.toContain("giscloud-automation");
-    expect(route).toContain('src="/legacy/index.html"');
+    // v20.3: share-link params pass through to the iframe
+    expect(route).toContain('"/legacy/index.html"');
+    expect(route).toContain("validateSearch");
+    expect(route).toContain("/legacy/index.html?${qs}");
   });
 
   it("the runner is still v15 and the rules file is still the corrected 26-node file", () => {
