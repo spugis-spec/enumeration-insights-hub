@@ -546,7 +546,7 @@ describe("v20.2 — exclusions, callback zero, map layers, concentration", () =>
       },
     };
     const ex = lo.extractMapPoints(payload, {});
-    expect(ex.counts).toEqual({ cust: 3, lt: 1, ht: 1, issues: 1 });
+    expect(ex.counts).toEqual({ cust: 3, lt: 1, ht: 1, issues: 1, notConn: 0 });
     expect(ex.noDt).toBe(1);
     expect(ex.hasIssuesCategory).toBe(true);
     // v20.6: no feeder-scope DT filtering — both date DTs show
@@ -1000,5 +1000,109 @@ describe("Live Ops v20.6 — progress by status, weekly exact match", () => {
     const fd1 = fs.entries.find((e: any) => e.feeder.endsWith("FD1"));
     expect(fd1.capturesTillDate).toBe(100);
     expect(fd1.captures).toBe(0);
+  });
+});
+
+describe("Live Ops v20.7 — Not Connected in KPI/map, customer no, share clean, export points", () => {
+  it("Customers KPI subline distinguishes approved Not Connected inside the total", () => {
+    // Immanuel's 17 Dec figures: 526 = Direct 265 + Indirect 177 + NC 84 approved
+    const rows = [{ group: "bss", username: "x", fullname: "X", dss: 0, ht: 0,
+      cust: 526, custDirect: 265, custIndirect: 177, notConnTotal: 84,
+      notConnApproved: 84, notConnPending: 0, lt: 74, issues: 2, total: 602,
+      status: "present", feeder: "DAWAKI", perfExcluded: false,
+      customStatus: "", customRemark: "" }];
+    const htmlKpi = lo.renderKpis({ rows, target: 30, targetDays: 1 }, {});
+    expect(htmlKpi).toContain("526");
+    expect(htmlKpi).toContain("Direct 265 · Indirect 177 · Not Connected 84");
+    // pending NC stays honest and outside the counted split
+    rows[0].notConnPending = 5; rows[0].notConnTotal = 89;
+    expect(lo.renderKpis({ rows, target: 30, targetDays: 1 }, {}))
+      .toContain("Not Connected 84 (+5 pending approval)");
+  });
+
+  it("spool extension: customer_no + connection_status round-trip, NC identified", () => {
+    const payload = { dts: ["DT1"], points: { cust: [
+      [9.1, 7.37, "ada", "FDR A", "2026-12-17", "1", "B1", 0, "CUST-100", "Direct"],
+      [9.101, 7.371, "ada", "FDR A", "2026-12-17", "2", "B2", 0, "CUST-101", "Not Connected"],
+      [9.102, 7.372, "bola", "FDR A", "2026-12-17", "3", "B3", 0, "", "Indirect"],
+    ], lt: [[9.103, 7.373, "ada", "FDR A", "2026-12-17", "4", "", 0, "", ""]] } };
+    const ex = lo.extractMapPoints(payload, {});
+    expect(ex.counts).toEqual({ cust: 3, lt: 1, ht: 0, issues: 0, notConn: 1 });
+    expect(ex.hasPointDetail).toBe(true);
+    const nc = ex.points.find((p: any) => p.notConn);
+    expect(nc.customerNo).toBe("CUST-101");
+    expect(nc.connStatus).toBe("Not Connected");
+    expect(lo.isNotConnectedStatus("not connected")).toBe(true);
+    expect(lo.isNotConnectedStatus("Direct")).toBe(false);
+    // popup: DT name bold first, customer number + connection shown
+    const pop = lo.pointPopupHtml({ ...nc, dtName: "Dawaki Village DT 2" });
+    expect(pop).toContain("<b>Dawaki Village DT 2</b>");
+    expect(pop).toContain("Customer No: <b>CUST-101</b>");
+    expect(pop).toContain("Connection: Not Connected");
+    // legend carries the Not Connected layer, on by default
+    const card = lo.renderMapCard({ markers: [], mapPoints: ex.points,
+      mapCounts: { dt: 0, points: ex.counts, lines: 3 }, mapNote: "", exportMode: false },
+      { mapLayers: { dt: true, cust: true, notconn: true, lt: false, ht: false, issues: false, lines: true } });
+    expect(card).toContain("Not Connected points");
+    expect(card).toContain("loToggleMapLayer('notconn',this.checked)");
+    // snapshot paints NC points in their own colour
+    const svg = lo.staticMapSvg([], ex.points, {}).svg;
+    expect(svg).toContain("#f472b6");
+  });
+
+  it("older spool without detail: points still plot, no invented customer no", () => {
+    const payload = { dts: ["DT1"], points: { cust: [
+      [9.1, 7.37, "ada", "FDR A", "2026-12-17", "1", "B1", 0],
+    ] } };
+    const ex = lo.extractMapPoints(payload, {});
+    expect(ex.points).toHaveLength(1);
+    expect(ex.hasPointDetail).toBe(false);
+    expect(ex.counts.notConn).toBe(0);
+    expect(lo.pointPopupHtml(ex.points[0])).not.toContain("Customer No");
+    expect(moduleSrc).toContain("older saved points carry no customer number");
+  });
+
+  it("concentration framing hugs the cluster (tighter fence)", () => {
+    const coords: any[] = [];
+    for (let i = 0; i < 100; i++)
+      coords.push([9.1 + (i % 10) * 0.001, 7.37 + (i % 7) * 0.001]);
+    coords.push([9.35, 7.65]); // sparse eastern point inside old 1.5 fence reach
+    const c = lo.concentrationBounds(coords);
+    const lngSpan = c.bounds[1][1] - c.bounds[0][1];
+    const latSpan = c.bounds[1][0] - c.bounds[0][0];
+    expect(lngSpan).toBeLessThan(0.03); // cluster is 0.006 wide; no big empty margin
+    expect(latSpan).toBeLessThan(0.03);
+    expect(moduleSrc).toContain("padding: [8, 8]");
+    expect(moduleSrc).toContain("zoomSnap: 0.25");
+  });
+
+  it("exported map canvas is never collapsed by mobile CSS (root cause)", () => {
+    // His export had all 600 points in the payload but the canvas
+    // rendered width 0: export CSS img,svg,canvas{max-width:100%}
+    // against a width-less Leaflet pane.
+    expect(html).toContain("#loMap .leaflet-pane canvas, .leaflet-pane canvas { max-width:none !important; }");
+    expect(moduleSrc).toContain("#liveOpsRoot .lo-map .leaflet-pane canvas{max-width:none!important}");
+  });
+
+  it("share-link clean view + share button beside WhatsApp, public too", () => {
+    expect(html).toContain("body.share-clean #tabNavigation");
+    expect(html).toContain("body.share-clean .gis-hero-actions");
+    expect(html).toContain("body.share-clean .hero-datebar");
+    expect(html).toContain("applyShareClean");
+    const wa = html.indexOf('id="heroWhatsAppBtn"');
+    const share = html.indexOf('id="heroShareLinkBtn"');
+    expect(wa).toBeGreaterThan(-1);
+    expect(share).toBeGreaterThan(wa); // beside Share to WhatsApp
+    expect(html).not.toContain("Only the admin can copy a share link");
+    const root = readFileSync(join(__dirname, "../routes/__root.tsx"), "utf8");
+    expect(root).toContain("shareClean ? null : <AppHeader />");
+  });
+
+  it("spool writer stores customer_no and connection_status", () => {
+    expect(html).toContain("customer.?no");
+    expect(html).toContain("connection.?status");
+    const spool = readFileSync(join(__dirname, "../lib/gisSpool.ts"), "utf8");
+    expect(spool).toContain("customerNo");
+    expect(spool).toContain("connStatus");
   });
 });

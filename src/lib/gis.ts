@@ -19,6 +19,10 @@ export type GisPoint = {
   building?: string;
   /** DT ID of the capture (a DT ID column, or a dss_* column); turned into a DT name on the map. */
   dtId?: string;
+  /** Customer number of the capture (v20.7 spool extension). */
+  customerNo?: string;
+  /** Connection status of the capture, e.g. "Not Connected" (v20.7). */
+  connStatus?: string;
   raw: Record<string, unknown>;
 };
 
