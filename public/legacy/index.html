@@ -360,6 +360,20 @@
         .admin-mode .public-only { display: none !important; }
         .public-only { display: block; }
 
+        /* ── Share-link clean view (v20.7) ──
+           Opened via ?date=&view= the page shows ONLY the shared
+           dashboard, exactly like the exported HTML: no page
+           title, no Switch Access Mode / Logout, no tab
+           navigation, no hero pills/menu/date bar, no controls
+           panel. Normal access (no share params) is unchanged. */
+        body.share-clean #pageTitleBlock,
+        body.share-clean #tabNavigation,
+        body.share-clean #controlsPanel,
+        body.share-clean .gis-hero-actions,
+        body.share-clean .hero-datebar { display: none !important; }
+        body.share-clean #mainContent > .text-center { display: none !important; }
+        body.share-clean #mainContent { padding-top: 0.5rem; }
+
         /* ── Print ── */
         @media print { .no-print { display: none !important; } .print-break { page-break-before: always; } }
 
@@ -1136,7 +1150,7 @@
                     <button onclick="refreshDashboard()" class="py-2 px-4 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm"><span>🔄</span> Refresh Data</button>
                     <button onclick="exportToHTML()" title="Export only the view currently open (Live Ops, Command Centre or Classic) as mobile-friendly HTML" class="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-2 px-3 rounded-lg shadow-md transition-colors flex items-center gap-1 text-sm"><span>📄</span> Export current view</button>
                     <button onclick="shareHTMLToWhatsApp()" title="Share only the view currently open as mobile-friendly HTML to WhatsApp" class="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-2 px-3 rounded-lg shadow-md transition-colors flex items-center gap-1 text-sm"><span>💬</span> Share current view</button>
-                    <button onclick="copyShareLinkForDate()" title="Copy a link that opens this date's public dashboard in the current view — no sign-in needed for whoever opens it" class="admin-only bg-sky-600 hover:bg-sky-700 text-white font-semibold py-2 px-3 rounded-lg shadow-md transition-colors flex items-center gap-1 text-sm"><span>🔗</span> Copy share link for this date</button>
+                    <button onclick="copyShareLinkForDate()" title="Copy a link that opens this date's public dashboard in the current view — no sign-in needed for whoever opens it" class="bg-sky-600 hover:bg-sky-700 text-white font-semibold py-2 px-3 rounded-lg shadow-md transition-colors flex items-center gap-1 text-sm"><span>🔗</span> Copy share link for this date</button>
                     <button onclick="exportToPNG()" class="bg-pink-600 hover:bg-pink-700 text-white font-semibold py-2 px-3 rounded-lg shadow-md transition-colors flex items-center gap-1 text-sm"><span>🖼️</span> Export PNG</button>
                     <button onclick="window.print()" class="py-2 px-4 bg-gray-600 hover:bg-gray-700 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm"><span>🖨️</span> Print</button>
                     <button onclick="exportDashboardToExcel()" class="py-2 px-4 bg-green-600 hover:bg-green-700 text-white font-semibold rounded-lg shadow-md transition-colors flex items-center gap-2 text-sm"><span>📥</span> Export Excel</button>
@@ -1237,6 +1251,9 @@
                           <button type="button" id="heroWhatsAppBtn" onclick="shareHTMLToWhatsApp()" class="hero-pill hero-pill-wa" title="Export only the view currently open as mobile-friendly HTML and send it straight to WhatsApp">
                             <svg viewBox="0 0 32 32" width="17" height="17" aria-hidden="true" focusable="false"><path fill="#25D366" d="M16 0C7.2 0 0 7.2 0 16c0 2.8.7 5.5 2.1 7.9L0 32l8.3-2.2c2.3 1.3 5 1.9 7.7 1.9 8.8 0 16-7.2 16-16S24.8 0 16 0z"/><path fill="#fff" d="M24.3 20.2c-.4 1-2 1.9-2.8 2-.7.1-1.6.1-2.6-.2-3.9-1.2-6.4-5-6.6-5.3-.2-.3-1.6-2.1-1.6-4s1-2.8 1.4-3.2c.3-.3.8-.4 1-.4h.7c.2 0 .5 0 .8.6.3.7 1 2.5 1.1 2.7.1.2.1.4 0 .7-.1.2-.2.4-.4.6l-.4.5c-.2.2-.3.4-.2.7.2.4.8 1.5 1.8 2.4 1.2 1.2 2.3 1.6 2.6 1.7.3.1.5.1.7-.1.2-.2.8-.9 1-1.2.2-.3.4-.3.7-.2.3.1 2 1 2.4 1.2.3.2.5.2.6.4.1.2.1.9-.2 1.9z"/></svg>
                             <span>Share to WhatsApp</span>
+                          </button>
+                          <button type="button" id="heroShareLinkBtn" onclick="copyShareLinkForDate()" class="hero-pill" title="Copy a link that opens this date's public dashboard in the current view — no sign-in needed for whoever opens it">
+                            <span>&#128279; Copy share link for this date</span>
                           </button>
                         </div>
 
@@ -2399,8 +2416,13 @@
             else if (view === 'liveops') { if (typeof liveOpsApplyMode === 'function') liveOpsApplyMode(true); }
         } catch (e) { console.error('share view', e); }
     }
-    async function loadShareDateOrLatest() {
+    function applyShareClean() {
         const share = eihShareParams();
+        if (share.date || share.view) document.body.classList.add('share-clean');
+        return share;
+    }
+    async function loadShareDateOrLatest() {
+        const share = applyShareClean();
         if (share.date) {
             const ok = await loadDashboardByDate(share.date);
             applyShareView(share.view);
@@ -2415,7 +2437,6 @@
         if (share.view) applyShareView(share.view);
     }
     async function copyShareLinkForDate() {
-        if (!isAdminMode) { showStatus('Only the admin can copy a share link.', 'error'); return; }
         const dk = (reportResults && reportResults.dateKey) || '';
         const date = dk.includes('_to_') ? dk.split('_to_')[0] : dk;
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
@@ -2443,6 +2464,7 @@
     }
 
     function enterPublicMode() {
+        try { if (typeof applyShareClean === 'function') applyShareClean(); } catch (e) {}
         isAdminMode=false; document.body.classList.remove('admin-mode');
         document.getElementById('accessModal').classList.add('hidden');
         document.getElementById('mainContent').style.display='block';
@@ -6033,6 +6055,10 @@
             body.lo-export-light { background:#eef3f9; }
             #dashboardCapture { max-width:100%; }
             img, svg, canvas { max-width:100%; }
+            /* v20.7: never cap Leaflet's map canvas — its pane has no
+               width, so max-width:100% collapsed it to 0 and every
+               capture point/line vanished from exported HTML. */
+            #loMap .leaflet-pane canvas, .leaflet-pane canvas { max-width:none !important; }
             table { max-width:100%; }
             .tw, .lo-tablewrap { overflow-x:auto; -webkit-overflow-scrolling:touch; }
             @media(max-width:768px){ body{ padding:8px; } #dashboardCapture{padding:8px!important;border-radius:12px} .gis-hero-inner{padding:16px 12px 18px!important} .gis-hero-title{font-size:1.25rem!important} table{font-size:10px} }
@@ -11032,6 +11058,8 @@ document.addEventListener('DOMContentLoaded', () => {
     var dt=findKey(keys,[/creation.?date/i,/created.?date/i,/^date$/i,/date/i,/time/i]);
     var fi=findKey(keys,[/^fid$/i,/objectid/i,/globalid/i,/fid/i,/^id$/i]);
     var bk=findKey(keys,[/^building.?code$/i,/building.?code/i,/^building$/i]);
+    var cn=findKey(keys,[/^customer.?no\.?$/i,/customer.?number/i,/^customer.?id$/i,/account.?no/i]);
+    var cs=findKey(keys,[/^connection.?status$/i,/connection.?status/i]);
     var dk2=findKey(keys,[/^dt.?id$/i,/^dtid$/i]);
     var dssKeys=keys.filter(function(k){ return /^dss_/i.test(String(k).trim()); }).sort(function(a,b){ return (/^dss_fdr/i.test(b)?1:0)-(/^dss_fdr/i.test(a)?1:0); });
     function dtIdx(r){
@@ -11050,7 +11078,11 @@ document.addEventListener('DOMContentLoaded', () => {
       // column, rows outside the report's date range are left out of the spool.
       if(dt && from && (rdk<from || rdk>to)) return;
       var f=fe? String(r[fe]||'').trim():''; try{ if(f && feederLookup && feederLookup[f]) f=feederLookup[f]; }catch(e){}
-      out.push([Math.round(lat*1e6)/1e6, Math.round(lng*1e6)/1e6, us?String(r[us]||'').trim():'', f, rdk, fi?String(r[fi]||''):'', bk?String(r[bk]==null?'':r[bk]).trim():'', dtIdx(r)]);
+      /* v20.7: tuple extended additively — [8]=customer_no,
+         [9]=connection_status (Not Connected points identified
+         on the map; customer number in the point popup). Older
+         spools without them remain readable. */
+      out.push([Math.round(lat*1e6)/1e6, Math.round(lng*1e6)/1e6, us?String(r[us]||'').trim():'', f, rdk, fi?String(r[fi]||''):'', bk?String(r[bk]==null?'':r[bk]).trim():'', dtIdx(r), cn?String(r[cn]==null?'':r[cn]).trim():'', cs?String(r[cs]==null?'':r[cs]).trim():'']);
     });
     return out;
   }

@@ -37,13 +37,14 @@ function Index() {
   if (search.date) params.set("date", search.date);
   if (search.view) params.set("view", search.view);
   const qs = params.toString();
+  const shareClean = !!search.date && !!search.view;
   return (
     <div>
       <iframe
         id="dashboard-iframe"
         src={qs ? `/legacy/index.html?${qs}` : "/legacy/index.html"}
         title="AEDC GIS Enumeration Performance Report Dashboard"
-        className="block h-[calc(100vh-3.5rem)] w-full border-0"
+        className={shareClean ? "block h-screen w-full border-0" : "block h-[calc(100vh-3.5rem)] w-full border-0"}
       />
     </div>
   );

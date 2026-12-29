@@ -447,6 +447,8 @@
             : '<b>' + esc(typeLabel) + '</b>';
         return '<div style="font:13px/1.45 sans-serif;min-width:170px">' + head +
             (pt.dtId ? '<br>DT ID: ' + esc(pt.dtId) : '<br>No DT ID recorded (no line)') +
+            (pt.customerNo ? '<br>Customer No: <b>' + esc(pt.customerNo) + '</b>' : '') +
+            (pt.connStatus ? '<br>Connection: ' + esc(pt.connStatus) : '') +
             (pt.feeder ? '<br>Feeder: ' + esc(pt.feeder) : '') +
             (pt.user ? '<br>Enumerator: ' + esc(pt.user) : '') +
             (pt.building ? '<br>Building: ' + esc(pt.building) : '') + '</div>';
@@ -1000,6 +1002,9 @@
     /* Individual capture points for the selected date, by layer.
        Real spool coordinates only. Points with no DT ID are kept
        as points (they are real captures) but can have no line. */
+    function isNotConnectedStatus(v) {
+        return /not\s*connected/i.test(String(v == null ? '' : v));
+    }
     function extractMapPoints(payload, opts) {
         opts = opts || {};
         var selected = null;
@@ -1007,8 +1012,9 @@
             selected = {};
             opts.selectedFeeders.forEach(function (f) { selected[f] = true; });
         }
-        var out = { points: [], counts: { cust: 0, lt: 0, ht: 0, issues: 0 },
-            noDt: 0, badCoord: 0, outsideSelected: 0, hasIssuesCategory: false };
+        var out = { points: [], counts: { cust: 0, lt: 0, ht: 0, issues: 0, notConn: 0 },
+            noDt: 0, badCoord: 0, outsideSelected: 0, hasIssuesCategory: false,
+            hasPointDetail: false };
         if (!payload || !payload.points) return out;
         out.hasIssuesCategory = Array.isArray(payload.points.issues);
         var dts = payload.dts || [];
@@ -1024,10 +1030,23 @@
                     ? String(dts[p[7]] || '').trim() : '';
                 if (!dtId) out.noDt++;
                 out.counts[type]++;
+                /* v20.7 spool extension: tuple[8]=customer_no,
+                   tuple[9]=connection_status (additive; older
+                   spools lack them and stay backward compatible).
+                   Not Connected captures were always spooled with
+                   the customer points — now they are identified
+                   so they plot in their own colour/layer. */
+                var customerNo = p[8] == null ? '' : String(p[8]).trim();
+                var connStatus = p[9] == null ? '' : String(p[9]).trim();
+                if (customerNo || connStatus) out.hasPointDetail = true;
+                var notConn = type === 'cust' && isNotConnectedStatus(connStatus);
+                if (notConn) out.counts.notConn++;
                 out.points.push({ type: type, lat: lat, lng: lng,
                     user: String(p[2] || ''), feeder: feeder,
                     fid: p[5] == null ? '' : String(p[5]),
-                    building: String(p[6] || ''), dtId: dtId });
+                    building: String(p[6] || ''), dtId: dtId,
+                    customerNo: customerNo, connStatus: connStatus,
+                    notConn: notConn });
             });
         });
         return out;
@@ -1063,7 +1082,7 @@
     /* Robust concentration framing (v20.2): fit where captures
        are concentrated, not where a few mistaken GPS points flew
        away to. Method: Tukey IQR fence per axis
-       (Q1 - 1.5*IQR .. Q3 + 1.5*IQR) over plotted coordinates,
+       (Q1 - 1.0*IQR .. Q3 + 1.0*IQR; tightened v20.7) over plotted coordinates,
        intersected with the data range. With fewer than 20
        coordinates everything is framed (no trimming). Outliers
        stay plotted and viewable by panning / Show all points;
@@ -1089,10 +1108,10 @@
             var latQ1 = quantile(lats, 0.25), latQ3 = quantile(lats, 0.75);
             var lngQ1 = quantile(lngs, 0.25), lngQ3 = quantile(lngs, 0.75);
             var latIqr = latQ3 - latQ1, lngIqr = lngQ3 - lngQ1;
-            minLat = Math.max(minLat, latQ1 - 1.5 * latIqr);
-            maxLat = Math.min(maxLat, latQ3 + 1.5 * latIqr);
-            minLng = Math.max(minLng, lngQ1 - 1.5 * lngIqr);
-            maxLng = Math.min(maxLng, lngQ3 + 1.5 * lngIqr);
+            minLat = Math.max(minLat, latQ1 - 1.0 * latIqr);
+            maxLat = Math.min(maxLat, latQ3 + 1.0 * latIqr);
+            minLng = Math.max(minLng, lngQ1 - 1.0 * lngIqr);
+            maxLng = Math.min(maxLng, lngQ3 + 1.0 * lngIqr);
         }
         if (maxLat - minLat < 0.001) { minLat -= 0.0005; maxLat += 0.0005; }
         if (maxLng - minLng < 0.001) { minLng -= 0.0005; maxLng += 0.0005; }
@@ -1110,7 +1129,7 @@
        when map tiles are blocked (WhatsApp's restricted viewer)
        or offline, so the exported file never shows a blank map.
        Framed on the concentration area like the live map. */
-    var POINT_COLOURS = { cust: '#22d3ee', lt: '#f59e0b', ht: '#a78bfa',
+    var POINT_COLOURS = { cust: '#22d3ee', notConn: '#f472b6', lt: '#f59e0b', ht: '#a78bfa',
         issues: '#ef4444', dss: '#facc15' };
     function staticMapSvg(markers, points, opts) {
         opts = opts || {};
@@ -1169,11 +1188,13 @@
                 '" stroke="' + lineStroke + '" stroke-width="0.7"/>';
         });
         var drawnPoints = 0;
-        points.forEach(function (p) {
+        points.slice().sort(function (a, b) {
+            return (a.notConn ? 1 : 0) - (b.notConn ? 1 : 0);
+        }).forEach(function (p) {
             if (drawnPoints >= 2500 || !inside(p)) return;
             var xy = proj(p);
             svg += '<circle cx="' + xy[0].toFixed(1) + '" cy="' + xy[1].toFixed(1) +
-                '" r="2.4" fill="' + (POINT_COLOURS[p.type] || POINT_COLOURS.cust) +
+                '" r="2.4" fill="' + (p.notConn ? POINT_COLOURS.notConn : (POINT_COLOURS[p.type] || POINT_COLOURS.cust)) +
                 '" fill-opacity="0.85"/>';
             drawnPoints++;
         });
@@ -1211,6 +1232,7 @@
         mergeLookupMarkers: mergeLookupMarkers,
         parseCoordCsv: parseCoordCsv, filterMarkers: filterMarkers,
         extractMapPoints: extractMapPoints, buildDateDtMarkers: buildDateDtMarkers,
+        isNotConnectedStatus: isNotConnectedStatus,
         buildMapLines: buildMapLines,
         filterMapPoints: filterMapPoints, concentrationBounds: concentrationBounds,
         canonicaliseFeeders: canonicaliseFeeders, normFeederKey: normFeederKey,
@@ -1311,6 +1333,11 @@
         '#liveOpsRoot .lo-card h3{font-size:12px;letter-spacing:.7px;text-transform:uppercase;color:var(--lo-mu2);margin:0 0 11px}',
         '#liveOpsRoot .lo-mapbox{height:380px;border-radius:10px;overflow:hidden;border:1px solid var(--lo-line);position:relative;background:#182e3c}',
         '#liveOpsRoot .lo-map{height:100%;width:100%}',
+        /* v20.7: the export mobile CSS `img,svg,canvas{max-width:100%}`
+           collapsed Leaflet's canvas to width 0 (its pane has no
+           width), hiding every capture point/lines in exported HTML
+           while DT divIcons still showed. Never cap the map canvas. */
+        '#liveOpsRoot .lo-map .leaflet-pane canvas{max-width:none!important}',
         '#liveOpsRoot .lo-mapsnapshot{position:absolute;inset:0;display:none;z-index:450}',
         '#liveOpsRoot .lo-mapsnapshot svg{display:block;width:100%;height:100%}',
         '#liveOpsRoot .lo-mapsnapshot-note{position:absolute;left:10px;right:10px;bottom:9px;background:rgba(11,29,44,.94);color:#d4e6f6;padding:7px 9px;border-radius:7px;font-size:10.5px}',
@@ -1471,7 +1498,9 @@
         var cards = [
             ['Total captures', fmt(k.captures), k.staff + ' counted active staff' + (k.perfExcluded ? ' · ' + k.perfExcluded + ' excluded from count' : ''), 'loLeaderCard'],
             ['Customers enumerated', fmt(k.customers),
-                k.hasSplit ? 'Direct ' + fmt(k.custDirect) + ' · Indirect ' + fmt(k.custIndirect) : '', 'loRegisters'],
+                k.hasSplit ? 'Direct ' + fmt(k.custDirect) + ' · Indirect ' + fmt(k.custIndirect) +
+                    ' · Not Connected ' + fmt(k.notConnApproved) +
+                    (k.notConnPending ? ' (+' + fmt(k.notConnPending) + ' pending approval)' : '') : '', 'loRegisters'],
             ['DT / DSS poles', fmt(k.dss), '', 'loMapCard'],
             ['HT poles', fmt(k.ht), '', 'loMapCard'],
             ['LT poles', fmt(k.lt), '', 'loMapCard'],
@@ -1492,7 +1521,7 @@
 
     function renderMapCard(model, state) {
         state = state || {};
-        var layersState = state.mapLayers || { dt: true, cust: true, lt: false, ht: false, issues: false, lines: true };
+        var layersState = state.mapLayers || { dt: true, cust: true, notconn: true, lt: false, ht: false, issues: false, lines: true };
         var feedersWithMarkers = {};
         (model.markers || []).forEach(function (m) { if (m.feeder) feedersWithMarkers[m.feeder] = 1; });
         (model.mapPoints || []).forEach(function (pt) { if (pt.feeder) feedersWithMarkers[pt.feeder] = 1; });
@@ -1509,6 +1538,7 @@
         var legendItems = [
             ['dt', '⚡ DT (transformer)', counts.dt || (model.markers || []).length, '#facc15'],
             ['cust', 'Customer points', pointCounts.cust || 0, '#22d3ee'],
+            ['notconn', 'Not Connected points', pointCounts.notConn || 0, '#f472b6'],
             ['lt', 'LT poles', pointCounts.lt || 0, '#f59e0b'],
             ['ht', 'HT poles', pointCounts.ht || 0, '#a78bfa'],
             ['issues', 'Issue log points', pointCounts.issues || 0, '#f87171'],
@@ -1927,7 +1957,7 @@
         theme: 'dark', feederSet: 'submissions', showAll: {},
         expandedFeeder: '', mapLayer: 'hyb', feederFilter: '',
         dtSearch: '', banner: null, nyscSaving: false, csvMarkers: [],
-        mapLayers: { dt: true, cust: true, lt: false, ht: false, issues: false, lines: true },
+        mapLayers: { dt: true, cust: true, notconn: true, lt: false, ht: false, issues: false, lines: true },
         mapExpanded: false
     };
     /* v20.2 operational settings (RTDB settings/* + mirrors) */
@@ -2508,15 +2538,23 @@
         var markers = rawMarkers;
         if (loState.csvMarkers.length) markers = markers.concat(loState.csvMarkers);
         var lineInfo = buildMapLines(mapPoints, markers, 5000);
-        var pointCounts = { cust: 0, lt: 0, ht: 0, issues: 0 };
-        mapPoints.forEach(function (pt) { if (pointCounts[pt.type] !== undefined) pointCounts[pt.type]++; });
+        var pointCounts = { cust: 0, lt: 0, ht: 0, issues: 0, notConn: 0 };
+        mapPoints.forEach(function (pt) {
+            if (pointCounts[pt.type] !== undefined) pointCounts[pt.type]++;
+            if (pt.notConn) pointCounts.notConn++;
+        });
         var mapNote = spool ? spool.note : (s ? 'Loading saved DT coordinates for ' + s + '…' : '');
         if (spool) {
             mapNote += ' · DT layer: ' + markers.length + ' DTs from ' +
                 (report.formattedDate || s || 'the selected date') + ' captures only' +
                 ' · points: ' + fmt(mapPoints.length) + ' selected-date captures' +
-                ' (customers ' + fmt(pointCounts.cust) + ', LT ' + fmt(pointCounts.lt) +
+                ' (customers ' + fmt(pointCounts.cust) +
+                (pointCounts.notConn ? ' incl. Not Connected ' + fmt(pointCounts.notConn) : '') +
+                ', LT ' + fmt(pointCounts.lt) +
                 ', HT ' + fmt(pointCounts.ht) + ', issues ' + fmt(pointCounts.issues) + ')' +
+                (spool.hasPointDetail === false && pointCounts.cust
+                    ? ' · older saved points carry no customer number / connection status — regenerate and save this date again to add them (Not Connected points still plot with the customer points meanwhile)'
+                    : '') +
                 ' · lines to DT: ' + fmt(lineInfo.lines.length) + (lineInfo.capped ? ' of ' + fmt(lineInfo.total) + ' (capped)' : '') +
                 (spool.noDtPoints ? ' · ' + fmt(spool.noDtPoints) + ' points have no DT ID (plotted, no line)' : '') +
                 (spool.hasIssuesCategory === false ? ' · issue-log points are not in older saved spools; they appear after this date is generated/saved again' : '');
@@ -2588,6 +2626,27 @@
         }
     }
 
+    function loDestroyMap() {
+        if (!loMap) return;
+        try { loMap.stop(); } catch (e) {}
+        /* Cancel any queued canvas redraw: it would otherwise fire
+           after remove() deleted the renderer context. */
+        try {
+            var cancelRedraw = function (l) {
+                var r = l && l._renderer;
+                if (r && r._redrawRequest && typeof L !== 'undefined' && L.Util && L.Util.cancelAnimFrame) {
+                    L.Util.cancelAnimFrame(r._redrawRequest);
+                    r._redrawRequest = null;
+                }
+                if (l && l.eachLayer) l.eachLayer(cancelRedraw);
+            };
+            loMap.eachLayer(cancelRedraw);
+        } catch (e) {}
+        try { if (loMarkerLayer) loMarkerLayer.clearLayers(); } catch (e) {}
+        try { loMap.eachLayer(function (l) { try { loMap.removeLayer(l); } catch (e) {} }); } catch (e) {}
+        try { loMap.remove(); } catch (e) {}
+        loMap = null; loMarkerLayer = null;
+    }
     function loRender(force) {
         var root = loEl('liveOpsRoot');
         if (!root) return;
@@ -2602,7 +2661,7 @@
                 loMapView = { lat: c.lat, lng: c.lng, zoom: loMap.getZoom() };
             } catch (e) {}
         }
-        if (loMap) { try { loMap.remove(); } catch (e) {} loMap = null; loMarkerLayer = null; }
+        loDestroyMap();
         root.innerHTML = renderLiveOps(loModel, loState);
         if (loViewOn) loInitMap();
     }
@@ -2736,7 +2795,8 @@
                   ' date DT(s) have no coordinates anywhere (not plotted)'
                 : '');
         loSpoolCache[dateKey] = { markers: built.markers, mapPoints: extracted.points,
-            noDtPoints: extracted.noDt, hasIssuesCategory: extracted.hasIssuesCategory, note: note };
+            noDtPoints: extracted.noDt, hasIssuesCategory: extracted.hasIssuesCategory,
+            hasPointDetail: extracted.hasPointDetail, note: note };
         loSpoolLoading[dateKey] = false;
         loSignature = '';
         if (loViewOn) loRender(true);
@@ -2828,6 +2888,10 @@
                 '<path d="M12 6 L10.4 12 L12.6 12 L11 18" fill="none" stroke="#713f12" stroke-width="1.6"/></svg></div>'
         });
     }
+    function loPointLayerOn(pt, layers) {
+        if (pt.notConn) return layers.notconn !== false;
+        return layers[pt.type] !== false && !!layers[pt.type];
+    }
     function loDrawMarkers(fitMode) {
         if (!loMap || typeof L === 'undefined' || !loModel) return [];
         if (loMarkerLayer && loMap.hasLayer(loMarkerLayer)) {
@@ -2838,7 +2902,7 @@
         var allMarkers = filterMarkers(loModel.markers || [], loState.feederFilter, loState.dtSearch);
         var shownMarkers = layers.dt === false ? [] : allMarkers.slice(0, MAP_RENDER_CAP);
         var allPoints = filterMapPoints(loModel.mapPoints || [], loState.feederFilter, loState.dtSearch)
-            .filter(function (pt) { return layers[pt.type] !== false && layers[pt.type]; });
+            .filter(function (pt) { return loPointLayerOn(pt, layers); });
         var pointCap = 10000;
         var shownPoints = allPoints.slice(0, pointCap);
         var bounds = [];
@@ -2851,10 +2915,14 @@
             loModel._linesTotal = lineInfo.total;
         }
         var colours = { cust: '#22d3ee', lt: '#f59e0b', ht: '#a78bfa', issues: '#f87171' };
-        shownPoints.forEach(function (pt) {
+        /* Not Connected points drawn last so they stay visible
+           on top of overlapping customer points. */
+        shownPoints.slice().sort(function (a, b) {
+            return (a.notConn ? 1 : 0) - (b.notConn ? 1 : 0);
+        }).forEach(function (pt) {
             L.circleMarker([pt.lat, pt.lng], {
                 radius: pt.type === 'cust' ? 3.2 : 4.2, color: '#ffffff', weight: 0.7,
-                fillColor: colours[pt.type] || '#22d3ee', fillOpacity: 0.92
+                fillColor: pt.notConn ? '#f472b6' : (colours[pt.type] || '#22d3ee'), fillOpacity: 0.92
             }).bindPopup(loPointPopup(pt)).addTo(loMarkerLayer);
             bounds.push([pt.lat, pt.lng]);
         });
@@ -2890,17 +2958,29 @@
             if (fitMode === 'all') loFitBounds(bounds);
             else {
                 var concFit = concentrationBounds(bounds);
-                if (concFit.bounds) loFitBounds(concFit.bounds);
+                if (concFit.bounds) loFitBounds(concFit.bounds, true);
             }
             loMapFitKey = scopeKey;
         }
         return bounds;
     }
-    function loFitBounds(bounds) {
+    function loFitBounds(bounds, tight) {
         if (!loMap || !bounds || !bounds.length) return;
         try {
             if (bounds.length === 1) loMap.setView(bounds[0], 18);
-            else loMap.fitBounds(bounds, { padding: [18, 18], maxZoom: 19 });
+            else {
+                loMap.fitBounds(bounds, { padding: [8, 8], maxZoom: 19, animate: false });
+                /* v20.7: a tall, narrow cluster in a wide map box
+                   left a big empty gap beside it (fitBounds must
+                   fit the height). Zoom a little further in,
+                   centred on the cluster, so the framed area hugs
+                   the captures. Show all points stays exact. */
+                if (tight) {
+                    var b = L.latLngBounds(bounds);
+                    var z = loMap.getZoom();
+                    if (z < 19) loMap.setView(b.getCenter(), Math.min(19, z + 0.5), { animate: false });
+                }
+            }
         } catch (e) {}
     }
     function loFitCoverage() {
@@ -2912,10 +2992,10 @@
                 .slice(0, MAP_RENDER_CAP).forEach(function (m) { bounds.push([m.lat, m.lng]); });
         }
         filterMapPoints(loModel.mapPoints || [], loState.feederFilter, loState.dtSearch)
-            .filter(function (pt) { return !!layers[pt.type]; })
+            .filter(function (pt) { return loPointLayerOn(pt, layers); })
             .slice(0, 10000).forEach(function (pt) { bounds.push([pt.lat, pt.lng]); });
         var conc = concentrationBounds(bounds);
-        if (conc.bounds) loFitBounds(conc.bounds);
+        if (conc.bounds) loFitBounds(conc.bounds, true);
         loMapFitKey = loMapScopeKey();
     }
     function loShowAllPoints() {
@@ -2927,7 +3007,7 @@
                 .slice(0, MAP_RENDER_CAP).forEach(function (m) { bounds.push([m.lat, m.lng]); });
         }
         filterMapPoints(loModel.mapPoints || [], loState.feederFilter, loState.dtSearch)
-            .filter(function (pt) { return !!layers[pt.type]; })
+            .filter(function (pt) { return loPointLayerOn(pt, layers); })
             .slice(0, 10000).forEach(function (pt) { bounds.push([pt.lat, pt.lng]); });
         loFitBounds(bounds);
     }
@@ -2998,16 +3078,35 @@
             }
             return;
         }
-        if (loMap) { try { loMap.remove(); } catch (e) {} loMap = null; }
-        loMap = L.map(el, { renderer: L.canvas(), zoomControl: true });
+        /* A canvas redraw queued before a re-render tears the map
+           down can fire after Leaflet deleted the renderer
+           context; guard the clear so it is a no-op then. */
+        try {
+            if (L.Canvas && L.Canvas.prototype && !L.Canvas.prototype._loGuarded) {
+                var origRedraw = L.Canvas.prototype._redraw;
+                L.Canvas.prototype._redraw = function () {
+                    if (!this._ctx) return;
+                    return origRedraw.apply(this, arguments);
+                };
+                L.Canvas.prototype._loGuarded = true;
+            }
+        } catch (e) {}
+        loDestroyMap();
+        loMap = L.map(el, { renderer: L.canvas(), zoomControl: true, zoomSnap: 0.25 });
         loTileLayers = {
             sat: loTileLayer('sat'), hyb: loTileLayer('hyb'), street: loTileLayer('street')
         };
         loTileLayers[loState.mapLayer || 'hyb'].addTo(loMap);
         loWatchTiles(loTileLayers[loState.mapLayer || 'hyb']);
         var scopeKey = loMapScopeKey();
-        var bounds = loDrawMarkers(scopeKey !== loMapFitKey);
-        if (scopeKey === loMapFitKey && loMapView) loMap.setView([loMapView.lat, loMapView.lng], loMapView.zoom);
+        var scopeChanged = scopeKey !== loMapFitKey;
+        var bounds = loDrawMarkers(scopeChanged);
+        /* v20.7: only restore the previous pan/zoom when the scope
+           was already framed before this draw. loDrawMarkers sets
+           loMapFitKey when it fits, so testing it afterwards
+           always restored the old view and undid the fit — the
+           cluster sat small with a big empty gap beside it. */
+        if (!scopeChanged && loMapView) loMap.setView([loMapView.lat, loMapView.lng], loMapView.zoom);
         else if (!bounds || !bounds.length) loMap.setView([9.08, 7.48], 11);
         setTimeout(function () { try { loMap.invalidateSize(); } catch (e) {} }, 60);
     }
@@ -3113,7 +3212,7 @@
         h.innerHTML = '📡 ' + esc(d || 'Enumeration') + ' · Live Operations Room';
     }
     function loExitLiveOps() {
-        if (loMap) { try { loMap.remove(); } catch (e) {} loMap = null; loMarkerLayer = null; }
+        loDestroyMap();
         var cap = loEl('dashboardCapture');
         if (cap) cap.classList.remove('lo-on');
         loViewOn = false;
@@ -3648,16 +3747,16 @@
                 'document.addEventListener("DOMContentLoaded",function(){' +
                 'var el=document.getElementById("loMap");if(!el)return;' +
                 'if(typeof L==="undefined"){var box=document.querySelector(".lo-mapbox");if(box&&box.querySelector(".lo-mapsnapshot"))box.classList.add("tiles-failed");return;}' +
-                'var map=L.map(el,{renderer:L.canvas()}).setView([9.08,7.48],11);' +
+                'var map=L.map(el,{renderer:L.canvas(),zoomSnap:0.25}).setView([9.08,7.48],11);' +
                 'var tl=L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,maxNativeZoom:19,attribution:"Tiles © Esri"});tl.addTo(map);' +
                 'var loaded=0,errs=0;function snap(){var box=document.querySelector(".lo-mapbox");if(box&&box.querySelector(".lo-mapsnapshot"))box.classList.add("tiles-failed");}' +
                 'tl.on("tileload",function(){loaded++;});tl.on("tileerror",function(){errs++;if(!loaded&&errs>=3)snap();});' +
                 'setTimeout(function(){if(!loaded)snap();},5000);' +
                 'L.tileLayer("https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png",{subdomains:"abcd",maxZoom:19,attribution:"Labels © CARTO"}).addTo(map);' +
                 'var b=[],by={};(window.LO_EXPORT.markers||[]).forEach(function(m){if(m.dtId)by[String(m.dtId).toLowerCase()]=m;L.circleMarker([m.lat,m.lng],{radius:7,color:"#713f12",weight:2,fillColor:"#facc15",fillOpacity:.95}).bindPopup("<b>"+(m.name||m.dtId||"DT")+"</b>"+(m.name&&m.dtId?"<br>DT ID: "+m.dtId:"")+(m.feeder?"<br>Feeder: "+m.feeder:"")+(m.counts&&m.counts.total?"<br>Captures: <b>"+m.counts.total+"</b>":"")).addTo(map);b.push([m.lat,m.lng]);});' +
-                '(window.LO_EXPORT.mapPoints||[]).forEach(function(p){var m=p.dtId&&by[String(p.dtId).toLowerCase()];if(m)L.polyline([[p.lat,p.lng],[m.lat,m.lng]],{color:"#e7eef8",weight:1,opacity:.28}).addTo(map);L.circleMarker([p.lat,p.lng],{radius:3.2,color:"#fff",weight:.7,fillColor:"#22d3ee",fillOpacity:.92}).bindPopup((p.dtName?"<b>"+p.dtName+"</b><br>":"")+(p.dtId?"DT ID: "+p.dtId+"<br>":"")+(p.feeder?"Feeder: "+p.feeder+"<br>":"")+(p.user?"Enumerator: "+p.user:"")).addTo(map);b.push([p.lat,p.lng]);});' +
+                '(window.LO_EXPORT.mapPoints||[]).slice().sort(function(a,b){return (a.notConn?1:0)-(b.notConn?1:0)}).forEach(function(p){var m=p.dtId&&by[String(p.dtId).toLowerCase()];if(m)L.polyline([[p.lat,p.lng],[m.lat,m.lng]],{color:"#e7eef8",weight:1,opacity:.28}).addTo(map);L.circleMarker([p.lat,p.lng],{radius:3.2,color:"#fff",weight:.7,fillColor:(p.notConn?"#f472b6":"#22d3ee"),fillOpacity:.92}).bindPopup((p.dtName?"<b>"+p.dtName+"</b><br>":"")+(p.dtId?"DT ID: "+p.dtId+"<br>":"")+(p.customerNo?"Customer No: <b>"+p.customerNo+"</b><br>":"")+(p.connStatus?"Connection: "+p.connStatus+"<br>":"")+(p.feeder?"Feeder: "+p.feeder+"<br>":"")+(p.user?"Enumerator: "+p.user:"")).addTo(map);b.push([p.lat,p.lng]);});' +
                 'function q(a,x){var p=(a.length-1)*x,i=Math.floor(p),r=p-i;return a[i+1]!==undefined?a[i]+r*(a[i+1]-a[i]):a[i];}' +
-                'if(b.length===1)map.setView(b[0],18);else if(b.length){var la=b.map(function(c){return c[0]}).sort(function(x,y){return x-y}),lo=b.map(function(c){return c[1]}).sort(function(x,y){return x-y});var bd=b;if(b.length>=20){var a1=q(la,.25),a3=q(la,.75),o1=q(lo,.25),o3=q(lo,.75);bd=[[Math.max(la[0],a1-1.5*(a3-a1)),Math.max(lo[0],o1-1.5*(o3-o1))],[Math.min(la[la.length-1],a3+1.5*(a3-a1)),Math.min(lo[lo.length-1],o3+1.5*(o3-o1))]];}map.fitBounds(bd,{padding:[18,18],maxZoom:19});}});';
+                'if(b.length===1)map.setView(b[0],18);else if(b.length){var la=b.map(function(c){return c[0]}).sort(function(x,y){return x-y}),lo=b.map(function(c){return c[1]}).sort(function(x,y){return x-y});var bd=b;if(b.length>=20){var a1=q(la,.25),a3=q(la,.75),o1=q(lo,.25),o3=q(lo,.75);bd=[[Math.max(la[0],a1-(a3-a1)),Math.max(lo[0],o1-(o3-o1))],[Math.min(la[la.length-1],a3+(a3-a1)),Math.min(lo[lo.length-1],o3+(o3-o1))]];}map.fitBounds(bd,{padding:[8,8],maxZoom:19});if(map.getZoom()<19)map.setView(L.latLngBounds(bd).getCenter(),Math.min(19,map.getZoom()+0.5),{animate:false});}});';
             return head + '<script>' + fallback + '</' + 'script>';
         } catch (err) {
             try { console.error('liveOpsExportScript', err); } catch (e) {}

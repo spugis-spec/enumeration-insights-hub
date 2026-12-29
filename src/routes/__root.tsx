@@ -4,6 +4,7 @@ import {
   Link,
   createRootRouteWithContext,
   useRouter,
+  useRouterState,
   HeadContent,
   Scripts,
   type ErrorComponentProps,
@@ -120,12 +121,23 @@ function RootShell({ children }: { children: ReactNode }) {
 
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
+  // Share-link clean view (v20.7): ?date=&view= on the dashboard
+  // shows ONLY the shared dashboard, like the exported HTML —
+  // no app navigation, Cloud, Admin sign in or menus. Normal
+  // access without share params keeps the full header.
+  const shareClean = useRouterState({
+    select: (st) => {
+      if (st.location.pathname !== "/") return false;
+      const q = new URLSearchParams(st.location.searchStr || "");
+      return /^\d{4}-\d{2}-\d{2}$/.test(q.get("date") || "") && !!q.get("view");
+    },
+  });
 
   return (
     <QueryClientProvider client={queryClient}>
       {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
       <AuthProvider>
-        <AppHeader />
+        {shareClean ? null : <AppHeader />}
         <Outlet />
         <DashboardBridge />
         <Toaster richColors position="top-right" />
