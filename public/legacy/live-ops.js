@@ -1002,8 +1002,15 @@
     /* Individual capture points for the selected date, by layer.
        Real spool coordinates only. Points with no DT ID are kept
        as points (they are real captures) but can have no line. */
+    /* "Not Connected" however it was typed: trim, case-insensitive,
+       spaces/hyphens/underscores collapsed ("Not-Connected",
+       "NOT_CONNECTED", "not  connected " all count). Classic's
+       counting uses the exact trimmed value; the map must never
+       show fewer NC points than the dashboard counted. */
     function isNotConnectedStatus(v) {
-        return /not\s*connected/i.test(String(v == null ? '' : v));
+        var s = String(v == null ? '' : v).trim().toLowerCase()
+            .replace(/[\s\-_]+/g, ' ');
+        return s === 'not connected' || /(^| )not connected( |$)/.test(s);
     }
     function extractMapPoints(payload, opts) {
         opts = opts || {};
@@ -1014,7 +1021,7 @@
         }
         var out = { points: [], counts: { cust: 0, lt: 0, ht: 0, issues: 0, notConn: 0 },
             noDt: 0, badCoord: 0, outsideSelected: 0, hasIssuesCategory: false,
-            hasPointDetail: false };
+            hasPointDetail: false, hasCustomerNo: false, hasConnStatus: false };
         if (!payload || !payload.points) return out;
         out.hasIssuesCategory = Array.isArray(payload.points.issues);
         var dts = payload.dts || [];
@@ -1038,7 +1045,8 @@
                    so they plot in their own colour/layer. */
                 var customerNo = p[8] == null ? '' : String(p[8]).trim();
                 var connStatus = p[9] == null ? '' : String(p[9]).trim();
-                if (customerNo || connStatus) out.hasPointDetail = true;
+                if (customerNo) { out.hasPointDetail = true; out.hasCustomerNo = true; }
+                if (connStatus) { out.hasPointDetail = true; out.hasConnStatus = true; }
                 var notConn = type === 'cust' && isNotConnectedStatus(connStatus);
                 if (notConn) out.counts.notConn++;
                 out.points.push({ type: type, lat: lat, lng: lng,
@@ -1321,7 +1329,7 @@
         '#liveOpsRoot .lo-banner{border-radius:10px;padding:10px 12px;margin-bottom:12px;font-size:12.5px;font-weight:600}',
         '#liveOpsRoot .lo-banner.err{background:var(--lo-badbg);color:var(--lo-bad);border:1px solid var(--lo-bad)}',
         '#liveOpsRoot .lo-banner.ok{background:var(--lo-okbg);color:var(--lo-ok);border:1px solid var(--lo-ok)}',
-        '#liveOpsRoot .lo-kpis{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:9px;margin-bottom:12px}',
+        '#liveOpsRoot .lo-kpis{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:9px;margin-bottom:12px}',
         '#liveOpsRoot .lo-kpi{background:var(--lo-panel);border:1px solid var(--lo-line);border-radius:12px;padding:12px;cursor:pointer;text-align:left;color:var(--lo-tx);font:inherit}',
         '#liveOpsRoot .lo-kpi:hover{border-color:var(--lo-teal)}',
         '#liveOpsRoot .lo-kpi b{display:block;font-size:23px;color:var(--lo-teal2);line-height:1.15}',
@@ -1501,16 +1509,16 @@
                 k.hasSplit ? 'Direct ' + fmt(k.custDirect) + ' · Indirect ' + fmt(k.custIndirect) +
                     ' · Not Connected ' + fmt(k.notConnApproved) +
                     (k.notConnPending ? ' (+' + fmt(k.notConnPending) + ' pending approval)' : '') : '', 'loRegisters'],
-            ['DT / DSS poles', fmt(k.dss), '', 'loMapCard'],
+            ['DT / DSS', fmt(k.dss), '', 'loMapCard'],
             ['HT poles', fmt(k.ht), '', 'loMapCard'],
             ['LT poles', fmt(k.lt), '', 'loMapCard'],
             ['Enumeration issues', fmt(k.issues), '', 'loCompliance'],
             ['Met target', k.met + ' / ' + k.working,
                 k.compliancePct + '% · target ' + model.target + '/staff' +
-                (model.targetDays > 1 ? ' (' + model.targetDays + ' days)' : ''), 'loGroupsCard'],
-            ['Not Connected', fmt(k.notConnTotal),
-                (k.notConnApproved ? '✓ ' + k.notConnApproved + ' approved · ' : '') +
-                (k.notConnPending ? k.notConnPending + ' pending approval' : 'none pending'), 'loCompliance']
+                (model.targetDays > 1 ? ' (' + model.targetDays + ' days)' : ''), 'loGroupsCard']
+            /* v20.8: no standalone Not Connected card — it is
+               already inside Customers enumerated above, with the
+               count distinguished in that card's subline. */
         ];
         return '<section class="lo-kpis" id="loKpis">' + cards.map(function (c) {
             return '<button type="button" class="lo-kpi" onclick="loJump(\'' + c[3] + '\')" title="Inspect">' +
@@ -2552,8 +2560,11 @@
                 (pointCounts.notConn ? ' incl. Not Connected ' + fmt(pointCounts.notConn) : '') +
                 ', LT ' + fmt(pointCounts.lt) +
                 ', HT ' + fmt(pointCounts.ht) + ', issues ' + fmt(pointCounts.issues) + ')' +
-                (spool.hasPointDetail === false && pointCounts.cust
-                    ? ' · older saved points carry no customer number / connection status — regenerate and save this date again to add them (Not Connected points still plot with the customer points meanwhile)'
+                (pointCounts.cust && spool.hasConnStatus === false
+                    ? ' · these saved points carry no connection status, so Not Connected points cannot be identified yet (they plot with the customer points) — regenerate and save this date again to add them'
+                    : '') +
+                (pointCounts.cust && spool.hasCustomerNo === false
+                    ? ' · older saved points carry no customer number — regenerate and save this date again to add it'
                     : '') +
                 ' · lines to DT: ' + fmt(lineInfo.lines.length) + (lineInfo.capped ? ' of ' + fmt(lineInfo.total) + ' (capped)' : '') +
                 (spool.noDtPoints ? ' · ' + fmt(spool.noDtPoints) + ' points have no DT ID (plotted, no line)' : '') +
@@ -2606,6 +2617,9 @@
             loState.nyscSaving ? 1 : 0,
             JSON.stringify(model.opsSettings || {}),
             (model.mapPoints || []).length,
+            (model.mapCounts && model.mapCounts.points
+                ? model.mapCounts.points.notConn || 0 : 0),
+            (model.mapPoints || []).filter(function (p) { return p.customerNo; }).length,
             JSON.stringify(loState.mapLayers || {}),
             (model.markers || []).map(function (m) { return m.name || ''; }).join(','),
             (model.mapPoints || []).map(function (p) { return p.dtName || ''; }).join(','),
@@ -2778,7 +2792,7 @@
         } catch (e) {}
         return out;
     }
-    function loSetSpool(dateKey, payload, sourceLabel) {
+    function loSetSpool(dateKey, payload, sourceLabel, stamp) {
         var nameIndex = loDtNameIndex(null);
         var built = buildDateDtMarkers(payload, loLookupEntries(), {
             nameOf: function (id) { return nameIndex[normDtKey(id)] || ''; }
@@ -2796,27 +2810,61 @@
                 : '');
         loSpoolCache[dateKey] = { markers: built.markers, mapPoints: extracted.points,
             noDtPoints: extracted.noDt, hasIssuesCategory: extracted.hasIssuesCategory,
-            hasPointDetail: extracted.hasPointDetail, note: note };
+            hasPointDetail: extracted.hasPointDetail,
+            hasCustomerNo: extracted.hasCustomerNo,
+            hasConnStatus: extracted.hasConnStatus,
+            source: sourceLabel, stamp: stamp || '',
+            savedAt: (payload && payload.savedAt) || 0, note: note };
         loSpoolLoading[dateKey] = false;
         loSignature = '';
         if (loViewOn) loRender(true);
+    }
+    /* Stamp of this session's uploaded files for the viewed date.
+       When it changes (new upload / regenerate), the map spool
+       must rebuild from the session files instead of serving the
+       device/cloud copy cached earlier — otherwise a regenerated
+       date keeps showing the old points (v20.8: Not Connected
+       points stayed 0 after regenerating 17 Dec). */
+    function loUploadStamp(dk) {
+        try {
+            if (typeof uploadedData === 'undefined' || !uploadedData) return '';
+            var parts = [dk], any = false;
+            ['dss', 'ht', 'lt', 'cust', 'issues'].forEach(function (t) {
+                var a = uploadedData[t];
+                if (Array.isArray(a) && a.length) {
+                    any = true;
+                    var first = a[0] || {}, last = a[a.length - 1] || {};
+                    parts.push(t + ':' + a.length + ':' +
+                        (first.FID != null ? first.FID : (first.fid != null ? first.fid : '')) + ':' +
+                        (last.FID != null ? last.FID : (last.fid != null ? last.fid : '')));
+                }
+            });
+            return any ? parts.join('|') : '';
+        } catch (e) { return ''; }
     }
     function loEnsureSpool() {
         if (LO_EXPORT_MODE) return;
         var dk = '';
         try { dk = (typeof reportResults !== 'undefined' && reportResults && reportResults.dateKey) || ''; } catch (e) {}
-        if (!dk || loSpoolCache[dk] || loSpoolLoading[dk]) return;
-        loSpoolLoading[dk] = true;
+        if (!dk) return;
         /* 1) This session's uploaded files, through the existing
-              spool builder (same payload the GIS Map reads). */
-        try {
-            var hasUploads = typeof uploadedData !== 'undefined' && uploadedData &&
-                Object.keys(uploadedData).some(function (t) { return uploadedData[t]; });
-            if (hasUploads && typeof eihSpoolPoints === 'function') {
+              spool builder (same payload the GIS Map reads).
+              Rebuilt whenever the uploads change, even if an
+              older device/cloud spool is already cached. */
+        var stamp = loUploadStamp(dk);
+        if (stamp && typeof eihSpoolPoints === 'function') {
+            var cached = loSpoolCache[dk];
+            if (cached && cached.stamp === stamp) return;
+            try {
                 var payload = eihSpoolPoints();
-                if (payload) { loSetSpool(dk, payload, 'this session\'s uploaded files'); return; }
-            }
-        } catch (e) {}
+                if (payload) {
+                    loSetSpool(dk, payload, 'this session\'s uploaded files', stamp);
+                    return;
+                }
+            } catch (e) {}
+        }
+        if (loSpoolCache[dk] || loSpoolLoading[dk]) return;
+        loSpoolLoading[dk] = true;
         /* 2) Device spool, then 3) cloud spool. */
         loIdbGet(dk).then(function (local) {
             if (local) { loSetSpool(dk, local, 'saved on this device'); return; }
@@ -3876,6 +3924,29 @@
                 };
                 wrappedCr._loWrapped = true;
                 global.ccRefresh = wrappedCr;
+            }
+        } catch (e) {}
+        /* Any spool write (generate report / Save to Cloud, via
+           the legacy eihSpoolPoints) refreshes the map cache for
+           that date at once — regenerating a date must update
+           the map without a page reload (v20.8). */
+        try {
+            if (typeof eihSpoolPoints === 'function' && !eihSpoolPoints._loWrapped) {
+                var origSp = eihSpoolPoints;
+                var wrappedSp = function () {
+                    var payload = origSp.apply(this, arguments);
+                    try {
+                        var dk2 = (typeof reportResults !== 'undefined' &&
+                            reportResults && reportResults.dateKey) || '';
+                        if (payload && dk2 && !LO_EXPORT_MODE) {
+                            loSetSpool(dk2, payload,
+                                'this session\'s uploaded files', loUploadStamp(dk2));
+                        }
+                    } catch (e) {}
+                    return payload;
+                };
+                wrappedSp._loWrapped = true;
+                global.eihSpoolPoints = wrappedSp;
             }
         } catch (e) {}
         try {

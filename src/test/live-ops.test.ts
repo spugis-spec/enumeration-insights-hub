@@ -1106,3 +1106,73 @@ describe("Live Ops v20.7 — Not Connected in KPI/map, customer no, share clean,
     expect(spool).toContain("connStatus");
   });
 });
+
+describe("Live Ops v20.8 — NC card removed, NC points, DT/DSS label", () => {
+  const rows526 = [{ group: "bss", username: "x", fullname: "X", dss: 0, ht: 0,
+    cust: 526, custDirect: 265, custIndirect: 177, notConnTotal: 84,
+    notConnApproved: 84, notConnPending: 0, lt: 74, issues: 2, total: 602,
+    status: "present", feeder: "DAWAKI", perfExcluded: false,
+    customStatus: "", customRemark: "" }];
+
+  it("no standalone Not Connected KPI card; 7 cards; DT / DSS label", () => {
+    const kpi = lo.renderKpis({ rows: rows526, target: 30, targetDays: 1 }, {});
+    expect(kpi).toContain("Direct 265 · Indirect 177 · Not Connected 84");
+    expect((kpi.match(/class="lo-kpi"/g) || []).length).toBe(7);
+    expect(kpi).not.toContain("<span>Not Connected</span>");
+    expect(kpi).not.toContain("none pending");
+    expect(kpi).toContain("<span>DT / DSS</span>");
+    expect(kpi).not.toContain("DT / DSS poles");
+    expect(kpi).toContain("<span>HT poles</span>");
+    expect(kpi).toContain("<span>LT poles</span>");
+    expect(moduleSrc).toContain("repeat(7,minmax(0,1fr))");
+    expect(moduleSrc).not.toContain("DSS poles");
+  });
+
+  it("Not Connected matching tolerates typed variants", () => {
+    for (const v of ["Not Connected", "Not connected", "NOT CONNECTED",
+      " not connected ", "Not-Connected", "NOT_CONNECTED", "not  connected"]) {
+      expect(lo.isNotConnectedStatus(v)).toBe(true);
+    }
+    for (const v of ["Direct", "Indirect", "", null, undefined, "Connected"]) {
+      expect(lo.isNotConnectedStatus(v)).toBe(false);
+    }
+  });
+
+  it("regenerated spool: NC points counted incl. variants, detail flags split", () => {
+    const cust: any[] = [];
+    for (let i = 0; i < 442; i++)
+      cust.push([9.1 + i * 1e-5, 7.37, "ada", "DAWAKI", "2026-12-17",
+        String(i), "B", 0, "CUST-" + i, i % 2 ? "Direct" : "Indirect"]);
+    const variants = ["Not Connected", "Not connected", "NOT CONNECTED",
+      "Not-Connected", " not connected "];
+    for (let i = 0; i < 84; i++)
+      cust.push([9.11 + i * 1e-5, 7.38, "bola", "DAWAKI", "2026-12-17",
+        String(1000 + i), "B", 0, "CUST-N" + i, variants[i % variants.length]]);
+    const ex = lo.extractMapPoints({ dts: ["DT1"], points: { cust } }, {});
+    expect(ex.counts.cust).toBe(526);
+    expect(ex.counts.notConn).toBe(84);
+    expect(ex.hasCustomerNo).toBe(true);
+    expect(ex.hasConnStatus).toBe(true);
+    expect(ex.points.filter((p: any) => p.notConn)).toHaveLength(84);
+    const card = lo.renderMapCard({ markers: [], mapPoints: ex.points,
+      mapCounts: { dt: 0, points: ex.counts, lines: 0 }, mapNote: "", exportMode: false },
+      { mapLayers: { dt: true, cust: true, notconn: true, lt: false, ht: false, issues: false, lines: true } });
+    expect(card).toContain("Not Connected points <b>(84)</b>");
+    // customer_no present but connection status absent: flags say so
+    const partial = lo.extractMapPoints({ dts: [], points: { cust: [
+      [9.1, 7.37, "ada", "F", "2026-12-17", "1", "B", 0, "CUST-1", ""],
+    ] } }, {});
+    expect(partial.hasCustomerNo).toBe(true);
+    expect(partial.hasConnStatus).toBe(false);
+    expect(partial.counts.notConn).toBe(0);
+  });
+
+  it("spool cache refreshes on regenerate/upload instead of serving stale points", () => {
+    // Root cause of NC (0): cache was write-once per date, so a
+    // regenerated date kept the pre-extension device spool.
+    expect(moduleSrc).toContain("function loUploadStamp");
+    expect(moduleSrc).toContain("cached.stamp === stamp");
+    expect(moduleSrc).toContain("eihSpoolPoints._loWrapped");
+    expect(moduleSrc).toContain("cannot be identified yet");
+  });
+});
